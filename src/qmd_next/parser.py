@@ -197,7 +197,28 @@ def _classify_heading_kind(heading: str, line_no: int, total_lines: int, next_no
         if rel_pos < 0.65:
             return None
         return "index"
+    # Looser back-of-book headings, e.g. OCR'd "SELECT BIBLIOGRAPHY OP SECONDARY SOURCES"
+    if _LOOSE_BIB_RE.search(h) and len(h) <= 90 and rel_pos >= 0.5:
+        return "bibliography"
     return None
+
+
+_LOOSE_BIB_RE = re.compile(r"\bbibliograph(?:y|ie|ies)\b", re.IGNORECASE)
+# An index locator: ", 21" / ", 105-06" / ", 148-^49" (page numbers, never 4-digit years)
+_INDEX_LOCATOR_RE = re.compile(r",\s+\d{1,3}(?:\s*[-–—]\s*\^?\d{1,3})?(?![\d.])")
+_BRACKETED_RE = re.compile(r"\[[^\]]*\]")
+
+
+def looks_like_index(text: str) -> bool:
+    """A back-of-book index paragraph: dense runs of comma-separated page locators.
+
+    Ignores numeric citation lists in brackets ([184, 130, 185]) and tables, and requires a space
+    after the comma so thousands separators (4,860) never count.
+    """
+    if "<table" in text or "<td" in text or text.lstrip().startswith("|"):
+        return False
+    n = len(_INDEX_LOCATOR_RE.findall(_BRACKETED_RE.sub(" ", text)))
+    return n >= 6 and len(text) / n <= 40
 
 
 def _line_char_offsets(lines: list[str]) -> list[int]:
@@ -484,6 +505,25 @@ def parse_markdown_text(raw_text: str, fallback_title: str, source_type: str = "
 
     if p_start is not None:
         paragraphs.append((p_start, total_lines - 1, p_sec, p_kind, p_page))
+
+    # Unheaded index: in the last quarter of a long document, the first index-like paragraph
+    # outside the notes starts an index that runs to the end of its section.
+    if total_lines > 400:
+        index_from: int | None = None
+        index_until = total_lines - 1
+        for ps, pe, psec, pk, _ in paragraphs:
+            if ps / total_lines < 0.75 or pk not in ("body", "bibliography"):
+                continue
+            if looks_like_index("\n".join(lines[ps : pe + 1])):
+                index_from = ps
+                if psec is not None:
+                    index_until = sections[psec].line_end - 1
+                break
+        if index_from is not None:
+            paragraphs = [
+                (ps, pe, psec, "index" if index_from <= ps <= index_until and pk != "footnote" else pk, ppg)
+                for ps, pe, psec, pk, ppg in paragraphs
+            ]
 
     # Pack paragraphs into size-bounded chunks with soft overlap within the same (sec_idx, kind, page)
     cur_paras: list[tuple[int, int, int | None, str, int | None, int]] = []
