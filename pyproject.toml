@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qmd-next"
+version = "3.0.0"
+description = "Chunk-first, BibTeX-aware local literature & markdown hybrid search CLI with warm Metal llama-server daemon"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "PyYAML>=6.0",
+    "PyMuPDF>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+qmd = "qmd_next.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qmd_next"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
