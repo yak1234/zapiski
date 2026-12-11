@@ -7,7 +7,6 @@ import csv
 import fnmatch
 import io
 import json
-import os
 import shutil
 import sys
 import time
@@ -958,12 +957,14 @@ def _cmd_daemon(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 2
 
 
-def _cmd_mcp_passthrough(extra_args: list[str]) -> int:
-    upstream = Path("/opt/homebrew/bin/qmd")
-    if upstream.exists():
-        os.execv(str(upstream), [str(upstream), "mcp", *extra_args])
-    print("Error: upstream /opt/homebrew/bin/qmd not found for `mcp` passthrough.", file=sys.stderr)
-    return 2
+def _cmd_mcp(cfg: QmdConfig, args: argparse.Namespace) -> int:
+    if args.http:
+        print("Error: qmd-next serves MCP over stdio only (`qmd mcp`).", file=sys.stderr)
+        return 2
+    from .mcp_server import build_server
+
+    build_server(cfg).run("stdio")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1087,14 +1088,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--role", choices=["embed", "rerank"], default=None)
     p_dm.add_argument("--json", dest="json_out", action="store_true")
 
+    # mcp
+    p_mcp = sub.add_parser("mcp", help="Serve this index over MCP (stdio) with upstream QMD's tool names")
+    p_mcp.add_argument("--http", action="store_true", help="(Not supported; stdio only)")
+    p_mcp.add_argument("--port", type=int, default=None, help="(Not supported; stdio only)")
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "mcp":
-        return _cmd_mcp_passthrough(raw_argv[1:])
-
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     if not args.command:
@@ -1122,6 +1125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "doctor": _cmd_doctor,
         "cleanup": _cmd_cleanup,
         "daemon": _cmd_daemon,
+        "mcp": _cmd_mcp,
     }
     fn = dispatch.get(args.command)
     if fn is None:

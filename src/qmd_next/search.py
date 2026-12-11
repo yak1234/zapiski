@@ -483,6 +483,7 @@ def search_hybrid(
     filters: SearchFilters,
     limit: int = 10,
     daemon: LlamaDaemonManager | None = None,
+    candidate_limit: int | None = None,
 ) -> list[SearchHit]:
     """Full hybrid retrieval: chunk BM25 + trigram OCR fallback + vector cosine -> RRF -> Qwen3 rerank."""
     dm = daemon or LlamaDaemonManager(cfg)
@@ -552,7 +553,8 @@ def search_hybrid(
     uniq_hl = [t for t in hl_terms if not (t in seen_hl or seen_hl.add(t))]
 
     # 3. Cross-encoder reranking with Qwen3-Reranker-0.6B
-    rerank_pool_size = min(len(pre_ranked), max(limit, 24) if limit <= 24 else 32)
+    default_pool = max(limit, 24) if limit <= 24 else 32
+    rerank_pool_size = min(len(pre_ranked), candidate_limit or default_pool)
     pool = pre_ranked[:rerank_pool_size]
     chunk_rows = _fetch_chunk_rows(con, [cid for cid, _ in pool])
 
