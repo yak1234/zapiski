@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import sys
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import CollectionConfig, QmdConfig
-from .daemon import LlamaDaemonManager
+from .daemon import DaemonError, LlamaDaemonManager
 from .db import delete_document
 from .parser import (
     BibEntry,
@@ -389,7 +390,14 @@ def embed_missing(
                 hdr = f"{hdr} — {r['heading_path']}"
             formatted.append(daemon.format_document(r["text"], hdr))
 
-        vecs = daemon.embed_texts(formatted, batch_size=24)
+        try:
+            vecs = daemon.embed_texts(formatted, batch_size=24)
+        except DaemonError as exc:
+            m = re.search(r"input (\d+)", str(exc))
+            if m and int(m.group(1)) < len(batch):
+                cid = int(batch[int(m.group(1))]["chunk_id"])
+                raise DaemonError(f"chunk {cid}: {exc}. Nothing was shortened; this chunk is not embedded.") from exc
+            raise
         dim = int(vecs.shape[1])
         vecs_f16 = vecs.astype(np.float16)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from typing import Sequence
 
@@ -130,6 +131,10 @@ def _build_where_clause(filters: SearchFilters) -> tuple[str, list[object]]:
     if not clauses:
         return "", params
     return " AND " + " AND ".join(clauses), params
+
+
+def _warn(msg: str) -> None:
+    print(f"[qmd] warning: {msg}", file=sys.stderr)
 
 
 def _kind_multiplier(kind: str, filters: SearchFilters) -> float:
@@ -530,9 +535,9 @@ def search_hybrid(
                 q_vec = dm.embed_texts([dm.format_document(hq, None)], batch_size=1)[0]
                 vec_list = _vector_candidates(con, cfg, q_vec, filters, limit=cand_cap)
                 add_ranking(vec_list, "hyde", weight=1.1)
-        except DaemonError:
-            # Graceful degradation to lexical+trigram if daemon unavailable
-            pass
+        except DaemonError as exc:
+            # Degrade to lexical+trigram, but say so: results are not semantic
+            _warn(f"vector search skipped, results are lexical only: {exc}")
 
     if not rrf_scores:
         return []
@@ -580,8 +585,9 @@ def search_hybrid(
                     det["rrf"] = norm_rrf
                     det["rerank"] = rrs
                     final_ranked.append((cid, blended, det))
-        except DaemonError:
+        except DaemonError as exc:
             rerank_ok = False
+            _warn(f"rerank skipped, results use fused retrieval scores only: {exc}")
 
     if not rerank_ok:
         for cid, rrf in pre_ranked:

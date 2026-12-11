@@ -20,8 +20,6 @@ import numpy as np
 from .config import QmdConfig, resolve_gguf_path
 
 DEFAULT_IDLE_SECONDS = 600
-EMBED_MAX_CHARS = 4800
-RERANK_MAX_CHARS = 1600
 
 
 class DaemonError(RuntimeError):
@@ -308,43 +306,36 @@ class LlamaDaemonManager:
         return f"task: search result | query: {query}"
 
     def format_document(self, text: str, title: str | None = None) -> str:
-        clipped = text[:EMBED_MAX_CHARS]
         if "qwen3-embedding" in self.cfg.embed_model.lower():
-            return f"{title}\n{clipped}" if title else clipped
-        return f"title: {title or 'none'} | text: {clipped}"
+            return f"{title}\n{text}" if title else text
+        return f"title: {title or 'none'} | text: {text}"
 
     def embed_texts(self, texts: Sequence[str], *, batch_size: int = 24) -> np.ndarray:
-        """Embed a sequence of pre-formatted strings into L2-normalized float32 vectors."""
+        """Embed pre-formatted strings into L2-normalized float32 vectors.
+
+        Text is never shortened. If a batch fails, its inputs are retried one at a time at full
+        length; an input the model still rejects raises DaemonError naming its position.
+        """
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
         sock = self.ensure_running("embed")
         all_vecs: list[list[float]] = []
 
         for i in range(0, len(texts), batch_size):
-            batch = [t[:EMBED_MAX_CHARS] for t in texts[i : i + batch_size]]
+            batch = list(texts[i : i + batch_size])
             status, body = _unix_request(sock, "POST", "/v1/embeddings", {"input": batch}, timeout=120.0)
-            if status != 200:
-                # Fallback: embed one-by-one with tighter truncation if a dense Unicode chunk overflowed context
-                batch_vecs: list[list[float]] = []
-                for item in batch:
-                    ok = False
-                    for limit in (2400, 1400, 800, 450, 250):
-                        st2, b2 = _unix_request(
-                            sock, "POST", "/v1/embeddings", {"input": [item[:limit]]}, timeout=60.0
-                        )
-                        if st2 == 200:
-                            d2 = json.loads(b2)
-                            batch_vecs.append(d2["data"][0]["embedding"])
-                            ok = True
-                            break
-                    if not ok:
-                        raise DaemonError(f"Embedding failed (HTTP {status}): {body[:300]}")
-                all_vecs.extend(batch_vecs)
+            if status == 200:
+                parsed = json.loads(body)
+                data = sorted(parsed["data"], key=lambda x: x["index"])
+                all_vecs.extend(item["embedding"] for item in data)
                 continue
-
-            parsed = json.loads(body)
-            data = sorted(parsed["data"], key=lambda x: x["index"])
-            all_vecs.extend(item["embedding"] for item in data)
+            for offset, item in enumerate(batch):
+                st2, b2 = _unix_request(sock, "POST", "/v1/embeddings", {"input": [item]}, timeout=120.0)
+                if st2 != 200:
+                    raise DaemonError(
+                        f"Embedding failed for input {i + offset} ({len(item)} chars, HTTP {st2}): {b2[:300]}"
+                    )
+                all_vecs.append(json.loads(b2)["data"][0]["embedding"])
 
         arr = np.asarray(all_vecs, dtype=np.float32)
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
@@ -355,42 +346,36 @@ class LlamaDaemonManager:
         return self.embed_texts([self.format_query(query)], batch_size=1)[0]
 
     def rerank(self, query: str, documents: Sequence[str], *, batch_size: int = 16) -> list[float]:
-        """Score (query, document) pairs using Qwen3-Reranker via `/v1/rerank`."""
+        """Score (query, document) pairs using Qwen3-Reranker via `/v1/rerank`.
+
+        Query and documents are sent in full. A failed batch is retried one document at a time;
+        a document the model still rejects raises DaemonError.
+        """
         if not documents:
             return []
         sock = self.ensure_running("rerank")
         scores = [0.0] * len(documents)
-        clipped_query = query[:1000]
 
         for start in range(0, len(documents), batch_size):
-            batch = [d[:RERANK_MAX_CHARS] for d in documents[start : start + batch_size]]
+            batch = list(documents[start : start + batch_size])
             status, body = _unix_request(
-                sock,
-                "POST",
-                "/v1/rerank",
-                {"query": clipped_query, "documents": batch},
-                timeout=120.0,
+                sock, "POST", "/v1/rerank", {"query": query, "documents": batch}, timeout=120.0
             )
-            if status != 200:
-                # Retry individually with tighter clipping
-                for offset, doc_txt in enumerate(batch):
-                    st2, b2 = _unix_request(
-                        sock,
-                        "POST",
-                        "/v1/rerank",
-                        {"query": clipped_query, "documents": [doc_txt[:1200]]},
-                        timeout=60.0,
-                    )
-                    if st2 == 200:
-                        res = json.loads(b2).get("results") or []
-                        if res:
-                            scores[start + offset] = float(res[0].get("relevance_score", 0.0))
+            if status == 200:
+                for item in json.loads(body).get("results") or []:
+                    idx = int(item["index"])
+                    if 0 <= idx < len(batch):
+                        scores[start + idx] = float(item.get("relevance_score", 0.0))
                 continue
-
-            parsed = json.loads(body)
-            for item in parsed.get("results") or []:
-                idx = int(item["index"])
-                if 0 <= idx < len(batch):
-                    scores[start + idx] = float(item.get("relevance_score", 0.0))
+            for offset, doc_txt in enumerate(batch):
+                st2, b2 = _unix_request(
+                    sock, "POST", "/v1/rerank", {"query": query, "documents": [doc_txt]}, timeout=120.0
+                )
+                res = json.loads(b2).get("results") if st2 == 200 else None
+                if not res:
+                    raise DaemonError(
+                        f"Rerank failed for document {start + offset} ({len(doc_txt)} chars, HTTP {st2}): {b2[:300]}"
+                    )
+                scores[start + offset] = float(res[0].get("relevance_score", 0.0))
 
         return scores
