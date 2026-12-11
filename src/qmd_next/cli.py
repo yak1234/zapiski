@@ -48,19 +48,81 @@ def _format_anchor(hit: SearchHit) -> str:
     return " | ".join(parts)
 
 
-def _render_hits(hits: list[SearchHit], fmt: str, *, full_chunk: bool = False) -> str:
-    if fmt == "json":
-        return json.dumps([h.to_json_dict() for h in hits], ensure_ascii=False, indent=2)
+def _disk_path(abs_path: str) -> str:
+    """`./rel` when the file is under the current directory, else its absolute realpath."""
+    real = Path(abs_path).resolve()
+    try:
+        return "./" + real.relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return str(real)
 
-    if fmt == "jsonl":
-        return "\n".join(json.dumps(h.to_json_dict(), ensure_ascii=False) for h in hits)
+
+def _apply_full_path(hits: list[SearchHit]) -> None:
+    """Replace qmd:// URIs with on-disk paths; the path becomes the identifier, so docids are dropped."""
+    for h in hits:
+        if h.abs_path:
+            h.file = _disk_path(h.abs_path)
+            h.docid = ""
+
+
+def _explain_line(h: SearchHit) -> str:
+    return "scores: " + " ".join(f"{k}={v:.3f}" for k, v in h.scores.items())
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    )
+
+
+def _render_hits(
+    hits: list[SearchHit],
+    fmt: str,
+    *,
+    full_chunk: bool = False,
+    full_path: bool = False,
+    explain: bool = False,
+) -> str:
+    if full_path:
+        _apply_full_path(hits)
+    if fmt == "cli":
+        fmt = "compact"
+
+    if fmt in ("json", "jsonl"):
+        items = []
+        for h in hits:
+            d = h.to_json_dict()
+            if not h.docid:
+                d.pop("docid")
+            items.append(d)
+        if fmt == "json":
+            return json.dumps(items, ensure_ascii=False, indent=2)
+        return "\n".join(json.dumps(d, ensure_ascii=False) for d in items)
 
     if fmt == "files":
         lines = []
         for h in hits:
-            ck = f"\t{h.citekey}" if h.citekey else ""
-            lines.append(f"{h.docid}\t{h.score:.3f}\t{h.file}:{h.line}\t[{h.kind}]{ck}")
+            fields = [h.docid] if h.docid else []
+            fields += [f"{h.score:.3f}", f"{h.file}:{h.line}", f"[{h.kind}]"]
+            if h.citekey:
+                fields.append(h.citekey)
+            if explain:
+                fields.append(_explain_line(h))
+            lines.append("\t".join(fields))
         return "\n".join(lines)
+
+    if fmt == "xml":
+        blocks = []
+        for h in hits:
+            attrs = f' docid="{_xml_escape(h.docid)}"' if h.docid else ""
+            attrs += f' name="{_xml_escape(h.file)}" title="{_xml_escape(h.title)}"'
+            if h.context:
+                attrs += f' context="{_xml_escape(h.context)}"'
+            if explain:
+                attrs += f' scores="{_xml_escape(_explain_line(h)[8:])}"'
+            body = h.chunk_text if full_chunk else h.snippet
+            blocks.append(f"<file{attrs}>\n{_xml_escape(body)}\n</file>")
+        return "\n\n".join(blocks)
 
     if fmt == "csv":
         buf = io.StringIO()
@@ -77,9 +139,11 @@ def _render_hits(hits: list[SearchHit], fmt: str, *, full_chunk: bool = False) -
         for idx, h in enumerate(hits, 1):
             sec = f" — § {h.section}" if h.section else ""
             body = h.chunk_text if full_chunk else h.snippet
+            ident = f"{h.docid}, " if h.docid else ""
+            expl = f"\n{_explain_line(h)}" if explain else ""
             blocks.append(
                 f"### {idx}. [{h.score:.2f}] {_format_anchor(h)}\n"
-                f"`{h.file}:{h.line}` ({h.docid}, `{h.kind}`){sec}\n\n"
+                f"`{h.file}:{h.line}` ({ident}`{h.kind}`){sec}{expl}\n\n"
                 f"```text\n{body}\n```"
             )
         return "\n\n".join(blocks)
@@ -92,7 +156,10 @@ def _render_hits(hits: list[SearchHit], fmt: str, *, full_chunk: bool = False) -
         anchor = _format_anchor(h)
         sec_part = f"§ {h.section}  " if h.section else ""
         header = f"{idx}. [{h.score:.2f}] {anchor}"
-        meta = f"   {sec_part}[{h.kind}]  {h.docid}  {h.file}:{h.line}"
+        ident = f"{h.docid}  " if h.docid else ""
+        meta = f"   {sec_part}[{h.kind}]  {ident}{h.file}:{h.line}"
+        if explain:
+            meta += f"\n   {_explain_line(h)}"
         body_src = h.chunk_text if full_chunk else h.snippet
         indented = "\n".join(f"   │ {ln}" for ln in body_src.splitlines())
         out_blocks.append(f"{header}\n{meta}\n{indented}")
@@ -155,7 +222,11 @@ def _add_search_flags(p: argparse.ArgumentParser, *, with_structured: bool = Fal
     p.add_argument("--all-kinds", action="store_true", help="Disable downweighting of footnotes/bibliography")
     p.add_argument("--fuzzy", action="store_true", help="Always include trigram OCR-typo substring matches")
     p.add_argument("--full", action="store_true", help="Print full chunk text instead of centered snippet")
-    p.add_argument("--format", choices=["compact", "json", "jsonl", "files", "md", "csv"], default=None)
+    p.add_argument(
+        "--format", choices=["compact", "cli", "json", "jsonl", "files", "md", "csv", "xml"], default=None
+    )
+    p.add_argument("--full-path", action="store_true", help="Show on-disk paths instead of qmd:// URIs and docids")
+    p.add_argument("--explain", action="store_true", help="Show per-retriever score breakdown for each hit")
     p.add_argument("--json", dest="json_out", action="store_true", help="Output JSON array")
     p.add_argument("--jsonl", dest="jsonl_out", action="store_true", help="Output newline-delimited JSON")
     p.add_argument("--files", dest="files_out", action="store_true", help="Output compact tab-separated file list")
@@ -175,6 +246,16 @@ def _add_search_flags(p: argparse.ArgumentParser, *, with_structured: bool = Fal
         p.add_argument("--no-rerank", action="store_true", help="Skip Qwen3 cross-encoder reranking")
 
 
+def _render_output(hits: list[SearchHit], args: argparse.Namespace) -> str:
+    return _render_hits(
+        hits,
+        _resolve_format(args),
+        full_chunk=args.full,
+        full_path=bool(getattr(args, "full_path", False)),
+        explain=bool(getattr(args, "explain", False)),
+    )
+
+
 def _cmd_search(cfg: QmdConfig, args: argparse.Namespace) -> int:
     query = " ".join(args.query).strip()
     if not query:
@@ -184,7 +265,7 @@ def _cmd_search(cfg: QmdConfig, args: argparse.Namespace) -> int:
     try:
         filters = _build_filters(cfg, args)
         hits = search_bm25(con, cfg, query, filters, limit=args.limit)
-        print(_render_hits(hits, _resolve_format(args), full_chunk=args.full))
+        print(_render_output(hits, args))
         return 0
     finally:
         con.close()
@@ -199,7 +280,7 @@ def _cmd_vsearch(cfg: QmdConfig, args: argparse.Namespace) -> int:
     try:
         filters = _build_filters(cfg, args)
         hits = search_vector(con, cfg, query, filters, limit=args.limit)
-        print(_render_hits(hits, _resolve_format(args), full_chunk=args.full))
+        print(_render_output(hits, args))
         return 0
     except DaemonError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -234,7 +315,7 @@ def _cmd_query(cfg: QmdConfig, args: argparse.Namespace) -> int:
             hits = search_vector(con, cfg, sq.vec_queries[0] if sq.vec_queries else sq.raw, filters, limit=args.limit)
         else:
             hits = search_hybrid(con, cfg, sq, filters, limit=args.limit)
-        print(_render_hits(hits, _resolve_format(args), full_chunk=args.full))
+        print(_render_output(hits, args))
         return 0
     except DaemonError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -302,46 +383,155 @@ def _cmd_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
         con.close()
 
 
+def _number_lines(text: str, start: int = 1) -> str:
+    return "\n".join(f"{start + i}: {ln}" for i, ln in enumerate(text.split("\n")))
+
+
+def _multi_get_targets(con, pattern: str) -> list[str]:
+    pattern = pattern.strip()
+    if "," in pattern and not any(ch in pattern for ch in "*?[]"):
+        return [t.strip() for t in pattern.split(",") if t.strip()]
+    if not any(ch in pattern for ch in "*?[]"):
+        return [pattern]
+    targets = []
+    rows = con.execute("SELECT collection, rel_path FROM documents ORDER BY collection, rel_path").fetchall()
+    for r in rows:
+        full_p = f"{r['collection']}/{r['rel_path']}"
+        if fnmatch.fnmatch(r["rel_path"], pattern) or fnmatch.fnmatch(full_p, pattern):
+            targets.append(f"qmd://{full_p}")
+    return targets
+
+
+def collect_documents(
+    con,
+    cfg: QmdConfig,
+    pattern: str,
+    *,
+    max_lines: int | None = None,
+    max_bytes: int | None = None,
+    line_numbers: bool = True,
+) -> tuple[list[dict], list[str]]:
+    """Resolve a multi-get pattern into document dicts. Anything left out is stated in the output:
+    a line limit appends `[... truncated N more lines]`, a byte limit marks the document skipped."""
+    docs: list[dict] = []
+    errors: list[str] = []
+    for tgt in _multi_get_targets(con, pattern):
+        res = get_document_passage(con, cfg, tgt, full=True)
+        if res is None:
+            errors.append(f"Document not found: {tgt}")
+            continue
+        item = {
+            "docid": res.docid,
+            "file": res.file,
+            "abs_path": res.abs_path,
+            "title": res.title,
+            "citekey": res.citekey,
+            "context": res.context,
+            "total_lines": res.total_lines,
+            "skipped": False,
+        }
+        size = len(res.text.encode("utf-8"))
+        if max_bytes is not None and size > max_bytes:
+            item["skipped"] = True
+            item["reason"] = f"File too large ({size // 1024}KB > {max_bytes // 1024}KB)"
+            docs.append(item)
+            continue
+        lines = res.text.split("\n")
+        text = "\n".join(lines[:max_lines]) if max_lines is not None else res.text
+        if line_numbers:
+            text = _number_lines(text)
+        if max_lines is not None and len(lines) > max_lines:
+            text += f"\n\n[... truncated {len(lines) - max_lines} more lines]"
+        item["text"] = text
+        docs.append(item)
+    return docs, errors
+
+
 def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
     con = connect(cfg.db_path)
     try:
-        pattern = args.pattern.strip()
-        targets: list[str] = []
-        if "," in pattern and not any(ch in pattern for ch in "*?[]"):
-            targets = [t.strip() for t in pattern.split(",") if t.strip()]
-        else:
-            rows = con.execute("SELECT collection, rel_path, docid_short FROM documents ORDER BY collection, rel_path").fetchall()
-            for r in rows:
-                full_p = f"{r['collection']}/{r['rel_path']}"
-                if fnmatch.fnmatch(r["rel_path"], pattern) or fnmatch.fnmatch(full_p, pattern):
-                    targets.append(f"qmd://{full_p}")
-
-        if not targets:
-            print("No matching documents.", file=sys.stderr)
+        docs, errors = collect_documents(
+            con,
+            cfg,
+            args.pattern,
+            max_lines=args.lines,
+            max_bytes=args.max_bytes,
+            line_numbers=not args.no_line_numbers,
+        )
+        if not docs:
+            print("\n".join(errors) or "No matching documents.", file=sys.stderr)
             return 1
+        for e in errors:
+            print(e, file=sys.stderr)
 
-        out_items = []
-        for tgt in targets:
-            res = get_document_passage(con, cfg, tgt, max_lines=args.lines, full=(args.lines is None))
-            if res is None:
+        fmt = "json" if args.json_out else (args.format or "cli")
+        if args.full_path:
+            for d in docs:
+                d["file"] = _disk_path(d["abs_path"])
+                d["docid"] = ""
+
+        if fmt == "json":
+            out = []
+            for d in docs:
+                d = {k: v for k, v in d.items() if k != "abs_path" and not (k == "docid" and not v)}
+                out.append(d)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+
+        if fmt == "files":
+            for d in docs:
+                status = "skipped" if d["skipped"] else f"{d['total_lines']}L"
+                print("\t".join(x for x in (d["docid"], d["file"], status) if x))
+            return 0
+
+        if fmt == "xml":
+            blocks = []
+            for d in docs:
+                attr = f' docid="{_xml_escape(d["docid"])}"' if d["docid"] else ""
+                b = f"  <document{attr}>\n    <file>{_xml_escape(d['file'])}</file>\n"
+                b += f"    <title>{_xml_escape(d['title'])}</title>\n"
+                if d["context"]:
+                    b += f"    <context>{_xml_escape(d['context'])}</context>\n"
+                if d["skipped"]:
+                    b += f"    <skipped>true</skipped>\n    <reason>{_xml_escape(d['reason'])}</reason>\n"
+                else:
+                    b += f"    <body>{_xml_escape(d['text'])}</body>\n"
+                blocks.append(b + "  </document>")
+            print('<?xml version="1.0" encoding="UTF-8"?>\n<documents>\n' + "\n".join(blocks) + "\n</documents>")
+            return 0
+
+        if fmt == "md":
+            blocks = []
+            for d in docs:
+                b = f"## {d['file']}\n\n"
+                if d["docid"]:
+                    b += f"**docid:** `{d['docid']}`\n\n"
+                if d["citekey"]:
+                    b += f"**citekey:** `{d['citekey']}`\n\n"
+                b += f"**Title:** {d['title']}\n\n"
+                if d["context"]:
+                    b += f"**Context:** {d['context']}\n\n"
+                if d["skipped"]:
+                    b += f"> {d['reason']}. Use 'qmd get {d['file']}' to retrieve."
+                else:
+                    b += f"```\n{d['text']}\n```"
+                blocks.append(b)
+            print("\n\n".join(blocks))
+            return 0
+
+        # cli (default): upstream-style banner per document
+        blocks = []
+        for d in docs:
+            if d["skipped"]:
+                blocks.append(f"[SKIPPED: {d['file']} - {d['reason']}. Use 'qmd get {d['file']}' to retrieve.]")
                 continue
-            if args.json_out:
-                out_items.append(
-                    {
-                        "docid": res.docid,
-                        "file": res.file,
-                        "title": res.title,
-                        "citekey": res.citekey,
-                        "text": res.text,
-                    }
-                )
-            else:
-                out_items.append(f"=== {res.file} ({res.docid}) ===\n{res.text}")
-
-        if args.json_out:
-            print(json.dumps(out_items, ensure_ascii=False, indent=2))
-        else:
-            print("\n\n".join(out_items))
+            ident = f"  {d['docid']}" if d["docid"] else ""
+            ck = f"  [{d['citekey']}]" if d["citekey"] else ""
+            head = "=" * 60 + f"\nFile: {d['file']}{ident}{ck}\n" + "=" * 60 + "\n\n"
+            if d["context"]:
+                head += f"Folder Context: {d['context']}\n"
+            blocks.append(head + "---\n\n" + d["text"])
+        print("\n\n".join(blocks))
         return 0
     finally:
         con.close()
@@ -818,7 +1008,13 @@ def build_parser() -> argparse.ArgumentParser:
     # multi-get
     p_mget = sub.add_parser("multi-get", help="Retrieve multiple documents by glob or comma-separated list")
     p_mget.add_argument("pattern", help="Glob pattern or comma-separated targets")
-    p_mget.add_argument("-l", "--lines", type=int, default=None, help="Max lines per document")
+    p_mget.add_argument("-l", "--lines", type=int, default=None, help="Max lines per document (notes what was left out)")
+    p_mget.add_argument(
+        "--max-bytes", type=int, default=None, help="Skip documents larger than this, with a notice (default: no limit)"
+    )
+    p_mget.add_argument("--format", choices=["cli", "json", "md", "xml", "files"], default=None)
+    p_mget.add_argument("--no-line-numbers", action="store_true", help="Omit line numbers")
+    p_mget.add_argument("--full-path", action="store_true", help="Show on-disk paths instead of qmd:// URIs")
     p_mget.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 
     # ls

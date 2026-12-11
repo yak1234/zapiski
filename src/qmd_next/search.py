@@ -66,6 +66,7 @@ class SearchHit:
     chunk_text: str
     context: str
     scores: dict[str, float] = field(default_factory=dict)
+    abs_path: str = ""
 
     def to_json_dict(self) -> dict[str, object]:
         """Upstream-QMD compatible JSON payload with rich structured fields."""
@@ -202,7 +203,7 @@ def _fetch_chunk_rows(con: sqlite3.Connection, chunk_ids: Sequence[int]) -> dict
         f"""
         SELECT c.chunk_id, c.doc_id, c.kind, c.heading_path, c.text,
                c.line_start, c.line_end, c.page_num,
-               d.collection, d.rel_path, d.docid_short, d.title,
+               d.collection, d.rel_path, d.abs_path, d.docid_short, d.title,
                d.citekey, d.authors, d.year
         FROM chunks c
         JOIN documents d ON d.doc_id = c.doc_id
@@ -414,6 +415,7 @@ def _assemble_hits(
                 chunk_text=row["text"],
                 context=resolve_context_for_file(cfg, col_name, rel_path),
                 scores=detail_scores,
+                abs_path=row["abs_path"],
             )
         )
         if len(hits) >= limit:
