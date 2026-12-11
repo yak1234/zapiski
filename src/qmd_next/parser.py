@@ -110,6 +110,41 @@ def clean_latex_str(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_SENTENCE_END_RE = re.compile(r"[.!?؟。](?=\s)")
+
+
+def split_long_line(line: str, max_chars: int, overlap: int) -> list[tuple[int, int]]:
+    """Split one over-long line into (lo, hi) char ranges of at most `max_chars`, covering all text.
+
+    Cuts at the last sentence end inside the window, else the last whitespace, else hard at
+    `max_chars`. Consecutive pieces overlap by up to `overlap` chars, starting on a word boundary.
+    """
+    n = len(line)
+    pieces: list[tuple[int, int]] = []
+    lo = 0
+    while lo < n:
+        hi = min(n, lo + max_chars)
+        if hi < n:
+            window = line[lo:hi]
+            min_cut = len(window) // 2
+            sentence_cuts = [m.end() for m in _SENTENCE_END_RE.finditer(window) if m.end() >= min_cut]
+            if sentence_cuts:
+                hi = lo + sentence_cuts[-1]
+            else:
+                ws = window.rfind(" ", min_cut)
+                if ws > 0:
+                    hi = lo + ws
+        pieces.append((lo, hi))
+        if hi >= n:
+            break
+        nxt = max(lo + 1, hi - overlap)
+        if nxt < hi:
+            sp = line.find(" ", nxt, hi)
+            nxt = sp + 1 if sp != -1 else hi
+        lo = nxt
+    return pieces
+
+
 def _clean_heading_text(raw: str) -> str:
     text = re.sub(r"[*_`]+", "", raw).strip()
     text = re.sub(r"\s+", " ", text)
@@ -368,9 +403,18 @@ def parse_markdown_text(raw_text: str, fallback_title: str, source_type: str = "
         end_idx: int,
         sec_idx: int | None,
         kind: str,
+        line_slice: tuple[int, int] | None = None,
     ) -> None:
-        chunk_lines = lines[start_idx : end_idx + 1]
-        chunk_text = "\n".join(chunk_lines).strip()
+        """Emit lines start_idx..end_idx, or only chars `line_slice` of a single line."""
+        if line_slice is not None:
+            lo, hi = line_slice
+            chunk_text = lines[start_idx][lo:hi].strip()
+            c_start = offsets[start_idx] + lo
+            c_end = offsets[start_idx] + hi
+        else:
+            chunk_text = "\n".join(lines[start_idx : end_idx + 1]).strip()
+            c_start = offsets[start_idx]
+            c_end = offsets[end_idx] + len(lines[end_idx])
         if not chunk_text:
             return
         hpath = sections[sec_idx].heading_path if sec_idx is not None else ""
@@ -387,10 +431,14 @@ def parse_markdown_text(raw_text: str, fallback_title: str, source_type: str = "
                 line_start=start_idx + 1,
                 line_end=end_idx + 1,
                 page_num=pnum,
-                char_start=offsets[start_idx],
-                char_end=offsets[end_idx] + len(lines[end_idx]),
+                char_start=c_start,
+                char_end=c_end,
             )
         )
+
+    def span_len(start_idx: int, end_idx: int) -> int:
+        """Length of the text lines start_idx..end_idx span in the source (blank lines included)."""
+        return offsets[end_idx] + len(lines[end_idx]) - offsets[start_idx]
 
     # Emit frontmatter as a single chunk if non-empty
     if body_start > 0:
@@ -459,16 +507,29 @@ def parse_markdown_text(raw_text: str, fallback_title: str, source_type: str = "
             win_len = 0
             for k in range(ps, pe + 1):
                 ll = len(lines[k]) + 1
+                if ll - 1 > MAX_CHUNK_CHARS:
+                    # A single line longer than a chunk (e.g. a whole reference list on one line):
+                    # close the current window, then split the line itself without dropping text.
+                    if k > win_start:
+                        emit_chunk(win_start, k - 1, psec, pk)
+                    for lo, hi in split_long_line(lines[k], MAX_CHUNK_CHARS, OVERLAP_CHARS):
+                        emit_chunk(k, k, psec, pk, line_slice=(lo, hi))
+                    win_start = k + 1
+                    win_len = 0
+                    continue
                 if win_len + ll > MAX_CHUNK_CHARS and k > win_start:
                     emit_chunk(win_start, k - 1, psec, pk)
-                    # Backtrack 1-2 lines for overlap
+                    # Backtrack whole lines for overlap, only while the next window still fits
                     ov = 0
                     new_start = k
                     while new_start > win_start and ov < OVERLAP_CHARS:
+                        cand = len(lines[new_start - 1]) + 1
+                        if ov + cand + ll > MAX_CHUNK_CHARS:
+                            break
                         new_start -= 1
-                        ov += len(lines[new_start]) + 1
-                    win_start = new_start if new_start < k else k
-                    win_len = sum(len(lines[j]) + 1 for j in range(win_start, k))
+                        ov += cand
+                    win_start = new_start
+                    win_len = ov
                 win_len += ll
             if win_start <= pe:
                 emit_chunk(win_start, pe, psec, pk)
@@ -477,7 +538,7 @@ def parse_markdown_text(raw_text: str, fallback_title: str, source_type: str = "
         if cur_paras and (cur_paras[0][2] != psec or cur_paras[0][3] != pk or cur_paras[0][4] != ppg):
             flush_cur()
 
-        if cur_paras and cur_len + plen > TARGET_CHUNK_CHARS:
+        if cur_paras and span_len(cur_paras[0][0], pe) > TARGET_CHUNK_CHARS:
             emit_chunk(cur_paras[0][0], cur_paras[-1][1], cur_paras[0][2], cur_paras[0][3])
             # Keep tail paragraph(s) up to OVERLAP_CHARS for continuity
             overlap_paras: list[tuple[int, int, int | None, str, int | None, int]] = []
@@ -492,6 +553,10 @@ def parse_markdown_text(raw_text: str, fallback_title: str, source_type: str = "
                 else:
                     break
             overlap_paras.reverse()
+            # Drop the overlap when carrying it would push the next chunk past MAX_CHUNK_CHARS
+            if overlap_paras and span_len(overlap_paras[0][0], pe) > MAX_CHUNK_CHARS:
+                overlap_paras = []
+                ov_len = 0
             cur_paras = overlap_paras
             cur_len = ov_len
 
