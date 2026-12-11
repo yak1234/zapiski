@@ -714,7 +714,7 @@ def get_document_passage(
     total_lines = len(all_lines)
     s_idx = max(0, start_line - 1)
     if count is None:
-        e_idx = total_lines if full else min(total_lines, s_idx + 120)
+        e_idx = total_lines
     else:
         e_idx = min(total_lines, s_idx + max(1, count))
 
