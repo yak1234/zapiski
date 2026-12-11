@@ -379,10 +379,8 @@ def _assemble_hits(
         if row is None:
             continue
         doc_id = int(row["doc_id"])
-        if filters.per_doc is not None:
-            if per_doc_counts.get(doc_id, 0) >= filters.per_doc:
-                continue
-            per_doc_counts[doc_id] = per_doc_counts.get(doc_id, 0) + 1
+        if filters.per_doc is not None and per_doc_counts.get(doc_id, 0) >= filters.per_doc:
+            continue
 
         best_line, snippet = _center_snippet(
             row["text"],
@@ -390,6 +388,11 @@ def _assemble_hits(
             highlight_terms,
             context_lines=filters.context_lines,
         )
+        # Overlapping chunks can match on the same passage: keep only the higher-ranked hit
+        # when this one's best line is already inside an earlier hit's snippet window.
+        if any(h.doc_id == doc_id and abs(h.line - best_line) <= filters.context_lines for h in hits):
+            continue
+        per_doc_counts[doc_id] = per_doc_counts.get(doc_id, 0) + 1
         col_name = row["collection"]
         rel_path = row["rel_path"]
         hits.append(
