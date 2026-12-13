@@ -1100,6 +1100,37 @@ def _cmd_daemon(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_migrate(cfg: QmdConfig, args: argparse.Namespace) -> int:
+    from .migrate import MigrationError, migrate_sqlite
+
+    src = Path(args.from_path).expanduser() if args.from_path else cfg.db_path
+    try:
+        with _open_store(cfg) as store:
+            rep = migrate_sqlite(src, store, cfg, force=args.force)
+    except MigrationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"Migrated {src} -> {cfg.store_path}: {rep.documents} documents, {rep.chunks} chunks, "
+        f"{rep.vectors} vectors, {rep.aliases} aliases, {rep.sections} sections, {rep.bib_entries} bib entries "
+        f"(previous state tagged {rep.tag})."
+    )
+    if rep.missing_vectors:
+        print(f"{rep.missing_vectors} chunk(s) had no embedding and have no vector (run `qmd embed`):", file=sys.stderr)
+        for label in rep.missing_vector_chunks:
+            print(f"  {label}", file=sys.stderr)
+    if rep.bad_dim_vectors:
+        print(f"{rep.bad_dim_vectors} embedding(s) were not 768-dimensional and were not copied (run `qmd embed`):", file=sys.stderr)
+        for label in rep.bad_dim_chunks:
+            print(f"  {label}", file=sys.stderr)
+    if rep.unconfigured_collections:
+        print(
+            "Warning: these migrated collections are not in the config: " + ", ".join(rep.unconfigured_collections),
+            file=sys.stderr,
+        )
+    return 0
+
+
 def _cmd_mcp(cfg: QmdConfig, args: argparse.Namespace) -> int:
     if args.http:
         print("Error: qmd-next serves MCP over stdio only (`qmd mcp`).", file=sys.stderr)
@@ -1239,6 +1270,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--restore", type=int, default=None, metavar="N", help="Restore the store to version N")
     p_ver.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 
+    # migrate
+    p_mig = sub.add_parser("migrate", help="Move a legacy index-v2.sqlite into the LanceDB store (no re-embedding)")
+    p_mig.add_argument("--from", dest="from_path", default=None, help="Legacy SQLite index (default: the configured db_path)")
+    p_mig.add_argument("-f", "--force", action="store_true", help="Replace the store's existing documents (tagged first)")
+
     # daemon
     p_dm = sub.add_parser("daemon", help="Manage warm Metal llama-server Unix-socket daemons")
     p_dm.add_argument("daemon_action", choices=["status", "start", "stop"])
@@ -1286,6 +1322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "doctor": _cmd_doctor,
         "cleanup": _cmd_cleanup,
         "versions": _cmd_versions,
+        "migrate": _cmd_migrate,
         "daemon": _cmd_daemon,
         "mcp": _cmd_mcp,
         "serve": _cmd_serve,
