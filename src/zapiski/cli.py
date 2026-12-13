@@ -1300,7 +1300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_meta = sub.add_parser("meta", help="Resolve clean paper names (bib, Crossref, arXiv, OpenAlex) or set one by hand")
     p_meta.add_argument("--refresh", action="store_true", help="Resolve every document again (manual overrides are kept)")
     p_meta.add_argument("--doc", default=None, metavar="REF", help="Only this document (#docid, citekey, zapiski:// URI or path)")
-    p_meta.add_argument("--set", dest="set_ref", default=None, metavar="REF", help="Record a manual override for REF")
+    p_meta.add_argument("--set", dest="set_ref", default=None, metavar="REF", help="Record a manual override for REF (kept by --refresh and update; `migrate --force` rebuilds the store and drops it)")
     p_meta.add_argument("assignments", nargs="*", metavar="key=value", help='With --set: title=… creators="A; B" year=… container=… doi=… arxiv=…')
     p_meta.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 

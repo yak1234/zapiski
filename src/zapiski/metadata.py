@@ -44,6 +44,7 @@ from .store import META_FIELDS, Store, uri_for
 TIMEOUT = 10.0
 HEAD_LINES = 200
 OPENALEX_MIN_SIMILARITY = 0.9
+OPENALEX_TITLE_LINES = 60
 
 CROSSREF_URL = "https://api.crossref.org/works/{doi}"
 ARXIV_URL = "https://export.arxiv.org/api/query?id_list={id}"
@@ -94,6 +95,42 @@ class UrllibHttp:
 
     def get_text(self, url: str, timeout: float) -> str:
         return self._get(url, timeout, "application/atom+xml, text/xml").decode("utf-8")
+
+
+class Offline(OSError):
+    """A lookup skipped because an earlier request in this run failed at the network level."""
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """Connection refused, DNS failure, timeout... (an HTTP error status is not one)."""
+    return isinstance(exc, OSError) and not isinstance(exc, urllib.error.HTTPError)
+
+
+class CircuitBreakerHttp:
+    """Wraps an Http for one run: after the first network-level failure every later request
+    fails at once with `Offline`, so an offline machine waits for one timeout, not one per lookup."""
+
+    def __init__(self, inner: Http) -> None:
+        self.inner = inner
+        self.tripped: str | None = None
+
+    def _call(self, fn, url: str, timeout: float):
+        if self.tripped is not None:
+            raise Offline(f"skipped: an earlier lookup failed ({self.tripped})")
+        try:
+            return fn(url, timeout)
+        except NotFound:
+            raise
+        except Exception as exc:
+            if is_network_error(exc):
+                self.tripped = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def get_json(self, url: str, timeout: float) -> dict:
+        return self._call(self.inner.get_json, url, timeout)
+
+    def get_text(self, url: str, timeout: float) -> str:
+        return self._call(self.inner.get_text, url, timeout)
 
 
 def default_http() -> Http:
@@ -193,6 +230,8 @@ def family_name(author: str) -> str:
     tokens = a.split(" ")
     while len(tokens) > 1 and tokens[-1].casefold() in _SUFFIXES:
         tokens.pop()
+    if len(tokens) == 2 and tokens[0].casefold() in _PARTICLES:
+        return " ".join(tokens)  # "El Aidi", "Al Ghazali": the whole name is the family name
     i = len(tokens) - 1
     while i > 1 and tokens[i - 1].casefold() in _PARTICLES:
         i -= 1
@@ -210,6 +249,9 @@ def is_machine_name(author: str) -> bool:
     return bool(a) and " " not in a and "," not in a and bool(_MACHINE_RE.search(a))
 
 
+_INITIALS_RE = re.compile(r"^(?:[^\W\d_]\.\s?-?)+$")
+
+
 def split_authors(authors: str | None) -> list[str]:
     """Split an author string (`A and B`, `A; B`, `A, B`, or one `Last, First`) into names."""
     s = re.sub(r"\s+", " ", authors or "").strip()
@@ -224,6 +266,8 @@ def split_authors(authors: str | None) -> list[str]:
         parts = [p.strip() for p in s.split(",")]
         if len(parts) == 2 and len(parts[0].split()) == 1 and len(parts[1].split()) <= 2:
             parts = [s]  # one "Last, First"
+        elif len(parts) % 2 == 0 and all(_INITIALS_RE.match(p) for p in parts[1::2]):
+            parts = [f"{parts[i]}, {parts[i + 1]}" for i in range(0, len(parts), 2)]  # "Smith, J., Jones, K."
     else:
         parts = [s]
     return [p.strip() for p in parts if p.strip()]
@@ -314,6 +358,23 @@ def _front_matter(text: str) -> dict:
     return {}
 
 
+_BACKMATTER_RE = re.compile(
+    r"^\s*(?:#+\s*)?(?:[\dIVX]+\.?\s+)?(?:references|bibliography|works cited|literature cited|notes|endnotes|"
+    r"sources|bibliographie|références|notes et références)\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _head_before_references(raw: str) -> str:
+    """The first 200 lines, cut at a References / Bibliography / Works Cited / Notes heading (ids
+    after it belong to cited works)."""
+    lines = raw.split("\n")[:HEAD_LINES]
+    for i, line in enumerate(lines):
+        if _BACKMATTER_RE.match(line):
+            return "\n".join(lines[:i])
+    return "\n".join(lines)
+
+
 def find_identifiers(doc: dict) -> list[tuple[str, str, bool]]:
     """(kind, id, trusted) candidates, most reliable first: front matter, title, file name, then
     the first 200 lines (untrusted: an id there may belong to a cited paper)."""
@@ -343,7 +404,7 @@ def find_identifiers(doc: dict) -> list[tuple[str, str, bool]]:
             add("arxiv", m.group(1), True)
         for m in _ARXIV_BARE_RE.finditer(source):
             add("arxiv", m.group(1), True)
-    head = "\n".join(raw.split("\n")[:HEAD_LINES])
+    head = _head_before_references(raw)
     for m in _DOI_RE.finditer(head):
         add("doi", m.group(1), False)
     for m in _ARXIV_CONTEXT_RE.finditer(head):
@@ -425,8 +486,14 @@ def _openalex_accepts(doc: dict, parsed: Meta, result: dict) -> bool:
     if parsed.meta_creators:
         if not rnames or _fold_name(family_name(rnames[0])) != _fold_name(parsed.meta_creators[0]):
             return False
-    if not parsed.meta_creators and parsed.meta_year is None and len(_norm(parsed.meta_title).split()) < 4:
-        return False
+    if not parsed.meta_creators:
+        # No author to check: the result's own title must appear near the top of the document
+        # ("Attention Is Not All You Need" is 0.93 similar to "Attention Is All You Need").
+        top = "\n".join((doc.get("raw_text") or "").split("\n")[:OPENALEX_TITLE_LINES])
+        if not _title_in_text(rtitle, top):
+            return False
+        if parsed.meta_year is None and len(_norm(parsed.meta_title).split()) < 4:
+            return False
     return True
 
 
@@ -467,7 +534,6 @@ def resolve(doc: dict, bib: dict | None, http: Http) -> Meta:
 
     errors: list[str] = []
     ids = find_identifiers(doc)
-    head = "\n".join((doc.get("raw_text") or "").split("\n")[:HEAD_LINES])
     for kind, value, trusted in ids:
         try:
             found = _lookup_crossref(value, http) if kind == "doi" else _lookup_arxiv(value, http)
@@ -478,10 +544,8 @@ def resolve(doc: dict, bib: dict | None, http: Http) -> Meta:
             continue
         if found is None:
             continue
-        if not trusted and not (
-            _title_in_text(found.meta_title, head)
-            or title_similarity(found.meta_title, parsed.meta_title) >= OPENALEX_MIN_SIMILARITY
-        ):
+        # An id from the body text may be a cited work's: applied only when its title is the document's.
+        if not trusted and title_similarity(found.meta_title, parsed.meta_title) < OPENALEX_MIN_SIMILARITY:
             continue
         found.meta_checked_at = now
         return found
@@ -580,7 +644,7 @@ def resolve_all(
     `refresh`), one document (`doc`, a reference as `get` takes), or the given doc `keys` (the
     indexer's new/changed documents). Manual overrides are skipped. Prints each label to stdout
     unless `quiet`; always prints a warning to stderr naming documents whose lookup failed."""
-    http = http or default_http()
+    http = CircuitBreakerHttp(http or default_http())
     if doc is not None:
         row = store.find_document(doc)
         if row is None:

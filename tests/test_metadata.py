@@ -140,6 +140,15 @@ def test_family_name():
     assert family_name("رشيد المعقالي") == "المعقالي"
     assert family_name("Ludwig van der Waals") == "van der Waals"
     assert family_name("Asseraf") == "Asseraf"
+    assert family_name("El Aidi") == "El Aidi"
+    assert family_name("Al Ghazali") == "Al Ghazali"
+
+
+def test_split_authors_initials():
+    assert metadata.split_authors("Smith, J., Jones, K.") == ["Smith, J.", "Jones, K."]
+    assert metadata.creators_from("Smith, J., Jones, K.") == ["Smith", "Jones"]
+    assert metadata.split_authors("Grootendorst, Maarten") == ["Grootendorst, Maarten"]
+    assert metadata.split_authors("Maciej Janicki, Antti Kanner, Eetu Mäkelä") == ["Maciej Janicki", "Antti Kanner", "Eetu Mäkelä"]
 
 
 def test_machine_name_author_is_unknown_when_bib_supplies_authors():
@@ -194,7 +203,7 @@ def test_resolve_doi_from_text_via_crossref():
         }
     }
     http = StubHttp({"api.crossref.org/works/10.1017/S0020743819000123": crossref})
-    meta = resolve(_doc(title="untitled", raw_text=text), None, http)
+    meta = resolve(_doc(title="A STUDY OF COLONIAL TELEGRAPHY", raw_text=text), None, http)
     assert meta.meta_source == "crossref"
     assert meta.meta_doi == "10.1017/S0020743819000123"
     assert meta.label == "Asseraf 2019 — A Study of Colonial Telegraphy"
@@ -214,6 +223,47 @@ def test_doi_in_body_text_for_another_paper_is_not_applied():
     meta = resolve(_doc(title="On Stance Detection", authors="Jane Roe", raw_text=text), None, StubHttp({"crossref": crossref}))
     assert meta.meta_source == "parsed"
     assert meta.label == "Roe n.d. — On Stance Detection"
+
+
+def test_cited_doi_in_references_is_not_applied():
+    raw = (
+        "# Reading notes on telegraphy\n\nSome notes.\n\n## References\n\nAsseraf, A. (2019). Electric News in "
+        "Colonial Algeria. Oxford UP. https://doi.org/10.1093/oso/9780198834724.001.0001\n"
+    )
+    doc = _doc(title="Reading notes on telegraphy", rel_path="notes/telegraph.md", source_type="md", raw_text=raw)
+    assert metadata.find_identifiers(doc) == []  # ids after a References heading are ignored
+    crossref = {"message": {"title": ["Electric News in Colonial Algeria"], "author": [{"family": "Asseraf"}], "issued": {"date-parts": [[2019]]}}}
+    meta = resolve(doc, None, StubHttp({"crossref": crossref}))
+    assert meta.meta_source == "parsed" and meta.label == "Reading notes on telegraphy"
+    # The same DOI in the body (before any References heading) is still not the document's own:
+    # its title does not match the parsed title.
+    body = "# Reading notes on telegraphy\n\nSee https://doi.org/10.1093/oso/9780198834724.001.0001 and the book.\n"
+    meta = resolve(_doc(title="Reading notes on telegraphy", source_type="md", raw_text=body), None, StubHttp({"crossref": crossref}))
+    assert meta.meta_source == "parsed"
+
+
+@pytest.mark.parametrize(
+    "doc_title, result_title",
+    [
+        ("Attention Is All You Need", "Attention Is Not All You Need"),
+        ("Large Language Models for Stance Detection", "Large Language Models for Stance Detection: A Survey"),
+    ],
+)
+def test_openalex_without_author_rejects_near_title(doc_title, result_title):
+    assert metadata.title_similarity(doc_title, result_title) >= 0.9  # the similarity gate alone would pass
+    raw = f"# {doc_title}\n\nAbstract. We study things.\n"
+    doc = _doc(title=doc_title, year="2024", raw_text=raw)
+    meta = resolve(doc, None, StubHttp({"openalex": {"results": [_openalex_result(result_title, 2024, ["Ann Other"])]}}))
+    assert meta.meta_source == "parsed"
+
+
+def test_openalex_without_author_accepts_title_on_first_page():
+    raw = "<!-- page 1 -->\nAttention Is All You\nNeed\nAshish Vaswani Noam Shazeer\nAbstract\n"
+    doc = _doc(title="Attention is all you need", year="2023", raw_text=raw)
+    right = _openalex_result("Attention Is All You Need", 2017, ["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"])
+    meta = resolve(doc, None, StubHttp({"openalex": {"results": [right]}}))
+    assert meta.meta_source == "openalex"
+    assert meta.label == "Vaswani et al. 2017 — Attention Is All You Need"
 
 
 def test_openalex_gate_rejects_wrong_match():
@@ -379,6 +429,63 @@ def test_manual_override_wins(meta_env, monkeypatch, capsys):
     finally:
         store.close()
     assert not any("LABEL" in c or "Label" in c for c in http.calls)  # manual docs are not looked up
+
+
+class HangingHttp:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def get_json(self, url: str, timeout: float) -> dict:
+        self.calls += 1
+        raise TimeoutError("timed out")
+
+    get_text = get_json
+
+
+def test_circuit_breaker_stops_after_first_network_failure(tmp_path: Path, capsys):
+    col = tmp_path / "docs"
+    col.mkdir()
+    for name in ("a", "b", "c"):
+        (col / f"{name}.md").write_text(f"# Paper {name.upper()} Title Words\n\nText.\n", encoding="utf-8")
+    cfg = _cfg(tmp_path, col)
+    store = Store.open(cfg.store_path)
+    try:
+        hanging = HangingHttp()
+        sync_all(store, cfg, quiet=True, http=hanging)
+        assert hanging.calls == 1
+        err = capsys.readouterr().err
+        for name in ("a", "b", "c"):
+            assert f"zapiski://lit/{name}.md" in err
+            row = store.document_by_key(f"lit/{name}")
+            assert row["meta_source"] == "parsed" and row["meta_checked_at"] is None
+        hanging = HangingHttp()
+        rep = resolve_all(store, cfg, http=hanging, quiet=True)
+        assert hanging.calls == 1 and len(rep.unresolved) == 3
+    finally:
+        store.close()
+
+
+def test_newly_linked_bib_entry_is_resolved(tmp_path: Path):
+    col = tmp_path / "docs"
+    col.mkdir()
+    (col / "asseraf.md").write_text("# Electric News in Colonial Algeria\n\nText.\n", encoding="utf-8")
+    bib = tmp_path / "refs.bib"
+    cfg = _cfg(tmp_path, col, bib)
+    store = Store.open(cfg.store_path)
+    try:
+        sync_all(store, cfg, quiet=True, http=StubHttp())
+        assert store.document_by_key("lit/asseraf")["meta_source"] == "parsed"
+        bib.write_text(
+            "@book{asseraf2019,\n  title = {Electric News in Colonial Algeria},\n  author = {Asseraf, Arthur},\n  year = {2019}\n}\n",
+            encoding="utf-8",
+        )
+        sync_all(store, cfg, quiet=True, http=StubHttp())  # the file itself is unchanged
+        row = store.document_by_key("lit/asseraf")
+        assert row["citekey"] == "asseraf2019"
+        assert row["meta_source"] == "bib"
+        assert row["label"] == "Asseraf 2019 — Electric News in Colonial Algeria"
+    finally:
+        store.close()
 
 
 def test_resolve_all_report(tmp_path: Path):

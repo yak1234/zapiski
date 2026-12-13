@@ -183,6 +183,7 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
                     store.update_document_fields(
                         prev["doc_key"], {"citekey": new_ck, "authors": new_auth, "year": new_year}
                     )
+                    report.changed.append(prev["doc_key"])  # newly linked: resolve its metadata again
                 if new_ck:
                     report.bib_linked += 1
                 report.unchanged += 1
