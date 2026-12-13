@@ -12,6 +12,7 @@ import numpy as np
 
 from .config import QmdConfig, resolve_context_for_file
 from .daemon import DaemonError, LlamaDaemonManager
+from .filters import SearchFilters
 from .query_parser import (
     StructuredQuery,
     build_fts_query,
@@ -27,20 +28,6 @@ KIND_WEIGHTS: dict[str, float] = {
     "bibliography": 0.45,
     "index": 0.35,
 }
-
-
-@dataclass
-class SearchFilters:
-    collections: list[str] | None = None
-    doc_filter: str | None = None  # citekey, docid (#abc123), or path substring
-    exclude_kinds: set[str] = field(default_factory=set)
-    include_kinds: set[str] | None = None
-    per_doc: int | None = None
-    min_score: float = 0.0
-    context_lines: int = 3
-    fuzzy: bool = False
-    rerank: bool = True
-    no_kind_penalty: bool = False
 
 
 @dataclass

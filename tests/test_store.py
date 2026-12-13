@@ -1,0 +1,178 @@
+"""LanceDB Store: tables, stable doc ids, writes, reads, filters and versions."""
+
+from __future__ import annotations
+
+import hashlib
+
+from qmd_next.filters import SearchFilters
+from qmd_next.store import Store, docid_for, stable_doc_key
+
+
+def _doc(collection: str, rel_path: str, *, citekey: str | None = None, title: str = "A Title") -> dict:
+    return {
+        "doc_key": stable_doc_key(collection, rel_path),
+        "docid": docid_for(collection, rel_path),
+        "collection": collection,
+        "rel_path": rel_path,
+        "abs_path": f"/abs/{collection}/{rel_path}",
+        "source_type": "md",
+        "sha256": hashlib.sha256(rel_path.encode()).hexdigest(),
+        "mtime_ns": 1,
+        "size_bytes": 10,
+        "title": title,
+        "citekey": citekey,
+        "authors": "Doe, J.",
+        "year": "2020",
+        "page_count": None,
+        "line_count": 3,
+        "raw_text": "line one\nline two\nline three",
+        "updated_at": 1.0,
+    }
+
+
+def _sections(n: int) -> list[dict]:
+    return [
+        {
+            "section_seq": i,
+            "parent_seq": None,
+            "level": 1,
+            "heading": f"H{i}",
+            "heading_path": f"H{i}",
+            "line_start": i + 1,
+            "line_end": i + 1,
+            "page_start": None,
+            "page_end": None,
+        }
+        for i in range(n)
+    ]
+
+
+def _chunks(n: int, kind: str = "body") -> list[dict]:
+    return [
+        {
+            "seq": i,
+            "kind": kind,
+            "title": "",
+            "heading_path": "H0",
+            "text": f"chunk text {i}",
+            "line_start": 1,
+            "line_end": 1,
+            "page_num": None,
+            "char_start": 0,
+            "char_end": 12,
+        }
+        for i in range(n)
+    ]
+
+
+def _add(store: Store, collection: str, rel_path: str, n_chunks: int = 3, **kw) -> dict:
+    doc = _doc(collection, rel_path, **kw)
+    store.replace_document(doc, _sections(2), _chunks(n_chunks))
+    return doc
+
+
+def test_docid_is_stable_across_content_and_extension():
+    a = docid_for("lit", "a/x.md")
+    assert a == docid_for("lit", "a/x.pdf")
+    assert a.startswith("#")
+    assert len(a) == 7
+    assert stable_doc_key("lit", "a/x.md") == "lit/a/x"
+    assert a == "#" + hashlib.sha256(b"lit/a/x").hexdigest()[:6]
+
+
+def test_replace_document_roundtrip(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    doc = _add(store, "lit", "x.md", n_chunks=3)
+    assert store.stats()["chunks"] == 3
+    assert store.stats()["documents"] == 1
+    ids = [c["chunk_id"] for c in store._chunks_for(doc["doc_key"])]
+    rows = store.chunks_by_ids(ids)
+    assert set(rows) == set(ids)
+    for row in rows.values():
+        assert row["collection"] == "lit"
+        assert row["docid"] == doc["docid"]
+        assert row["kind"] == "body"
+        assert row["doc_title"] == "A Title"
+    store.replace_document(doc, _sections(1), _chunks(2))
+    st = store.stats()
+    assert st["chunks"] == 2
+    assert st["documents"] == 1
+    assert st["unembedded_chunks"] == 2
+    assert store.document_by_key(doc["doc_key"])["raw_text"] == doc["raw_text"]
+    assert store.integrity()["ok"] is True
+    # new chunk ids never reuse ids below the current max
+    assert min(store.next_chunk_ids(2)) > max(c["chunk_id"] for c in store._chunks_for(doc["doc_key"])) - 1
+    store.close()
+
+
+def test_find_document_precedence(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    doc = _add(store, "lit", "x.md", citekey="smith2020", title="On Things")
+    other = _add(store, "lit", "deep/folder/other_paper.md", title="Something Else")
+
+    assert store.find_document(doc["docid"])["doc_key"] == doc["doc_key"]
+    store.add_alias("#abc123", doc["doc_key"])
+    assert store.find_document("#abc123")["doc_key"] == doc["doc_key"]
+    assert store.find_document("qmd://lit/x.md")["doc_key"] == doc["doc_key"]
+    assert store.find_document("Smith2020")["doc_key"] == doc["doc_key"]
+    assert store.find_document("other_pap")["doc_key"] == other["doc_key"]
+    assert store.find_document("lit/deep/folder/other_paper.md")["doc_key"] == other["doc_key"]
+    assert store.find_document("x.md", collections=["nope"]) is None
+    assert store.find_document("#ffffff") is None
+    store.close()
+
+
+def test_delete_collection_leaves_nothing(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    _add(store, "a", "one.md")
+    _add(store, "a", "two.md")
+    _add(store, "b", "three.md")
+    store.add_bib_entries([{"collection": "a", "citekey": "k1", "title": "T", "authors": "", "year": "", "entry_type": "misc"}])
+    assert store.delete_collection("a") == 2
+    assert store.stats(["a"])["chunks"] == 0
+    assert store.stats(["a"])["documents"] == 0
+    assert store.stats(["b"])["chunks"] == 3
+    chunks = store.db.open_table("chunks")
+    assert chunks.count_rows("collection = 'a'") == 0
+    assert store.db.open_table("sections").count_rows() == 2
+    assert store.db.open_table("bib_entries").count_rows("collection = 'a'") == 0
+    assert store.integrity()["ok"] is True
+    store.close()
+
+
+def test_filter_sql_quotes_values(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    _add(store, "lit", "x.md", citekey="o'brien")
+    _add(store, "lit", "y.md")
+    chunks = store.db.open_table("chunks")
+
+    where = store.filter_sql(SearchFilters(doc_filter="o'brien"))
+    assert chunks.count_rows(where) == 3
+
+    where = store.filter_sql(SearchFilters(collections=["lit", "it's"], exclude_kinds={"index"}))
+    assert chunks.count_rows(where) == 6
+
+    doc = store.find_document("x.md")
+    assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter=doc["docid"]))) == 3
+    store.add_alias("#00aa11", doc["doc_key"])
+    assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter="#00aa11"))) == 3
+    assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter="qmd://lit/y.md"))) == 3
+    assert chunks.count_rows(store.filter_sql(SearchFilters(include_kinds={"footnote"}))) == 0
+    assert store.filter_sql(SearchFilters()) == ""
+    store.close()
+
+
+def test_versions_tag_and_restore(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    _add(store, "lit", "x.md", n_chunks=3)
+    store.tag("t1")
+    v1 = next(v["version"] for v in store.list_versions() if "t1" in v["tags"])
+    _add(store, "lit", "y.md", n_chunks=4)
+    assert store.stats()["chunks"] == 7
+    assert store.version() > v1
+    store.restore(v1)
+    assert store.stats()["chunks"] == 3
+    assert store.stats()["documents"] == 1
+    store.optimize()
+    assert store.stats()["chunks"] == 3
+    store.close()

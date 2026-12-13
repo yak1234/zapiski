@@ -26,7 +26,7 @@ class CollectionConfig:
 @dataclass
 class QmdConfig:
     config_path: Path
-    db_path: Path
+    db_path: Path  # legacy SQLite index, read only by migration
     run_dir: Path
     models_dir: Path
     is_project_local: bool = False
@@ -34,6 +34,11 @@ class QmdConfig:
     embed_model: str = DEFAULT_EMBED_MODEL
     rerank_model: str = DEFAULT_RERANK_MODEL
     global_context: str = ""
+    store_path: Path = None  # type: ignore[assignment]  # LanceDB store; set in __post_init__ when omitted
+
+    def __post_init__(self) -> None:
+        if self.store_path is None:
+            self.store_path = self.db_path.parent / "qmd.lancedb"
 
 
 def default_config_dir() -> Path:
@@ -49,7 +54,11 @@ def find_project_qmd_dir(start: Path | None = None) -> Path | None:
     cur = (start or Path.cwd()).resolve()
     for candidate in (cur, *cur.parents):
         qmd_dir = candidate / ".qmd"
-        if qmd_dir.is_dir() and ((qmd_dir / "config.yml").exists() or (qmd_dir / "index.sqlite").exists()):
+        if qmd_dir.is_dir() and (
+            (qmd_dir / "config.yml").exists()
+            or (qmd_dir / "index.sqlite").exists()
+            or (qmd_dir / "qmd.lancedb").exists()
+        ):
             return qmd_dir
     return None
 
@@ -90,12 +99,15 @@ def load_config(
     if local_dir is not None:
         config_path = local_dir / "config.yml"
         db_path = local_dir / "index.sqlite"
+        store_path = local_dir / "qmd.lancedb"
         is_local = True
     else:
         cfg_name = index_name or "index"
         config_path = default_config_dir() / f"{cfg_name}.yml"
         db_name = f"{cfg_name}-v2.sqlite"
         db_path = Path(os.environ.get("QMD_DB_PATH", str(cache_dir / db_name))).expanduser()
+        store_name = "qmd.lancedb" if cfg_name == "index" else f"{cfg_name}.lancedb"
+        store_path = cache_dir / store_name
         is_local = False
 
     data = _parse_yaml_config(config_path)
@@ -125,6 +137,7 @@ def load_config(
     return QmdConfig(
         config_path=config_path,
         db_path=db_path,
+        store_path=store_path,
         run_dir=run_dir,
         models_dir=models_dir,
         is_project_local=is_local,

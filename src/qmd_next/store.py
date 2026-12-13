@@ -1,0 +1,535 @@
+"""One LanceDB store for the QMD index: tables, writes, reads, filters and store-wide versions.
+
+LanceDB has no joins, so every chunk row carries the document fields that search filters on
+(collection, docid, rel_path, abs_path, doc_title, citekey, authors, year).
+
+Versions. LanceDB versions each table separately. A *store version* is one row of the
+`store_log` table: it records, after every Store write operation, the version of each data
+table at that moment. `version()` is the latest store version, `restore(n)` restores every data
+table to the version recorded in store version `n` (and logs the result as a new store
+version), and `tag(name)` puts a LanceDB tag with that same name on every data table at its
+current version, so `optimize()` never prunes a tagged state.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections import Counter, defaultdict
+from datetime import timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any, Sequence
+
+import lancedb
+import pyarrow as pa
+
+from .filters import SearchFilters
+
+EMBED_DIM = 768
+RETENTION = timedelta(days=30)
+
+DOCUMENTS_SCHEMA = pa.schema(
+    [
+        pa.field("doc_key", pa.string(), nullable=False),
+        pa.field("docid", pa.string(), nullable=False),
+        pa.field("collection", pa.string(), nullable=False),
+        pa.field("rel_path", pa.string(), nullable=False),
+        pa.field("abs_path", pa.string(), nullable=False),
+        pa.field("source_type", pa.string(), nullable=False),
+        pa.field("sha256", pa.string(), nullable=False),
+        pa.field("mtime_ns", pa.int64(), nullable=False),
+        pa.field("size_bytes", pa.int64(), nullable=False),
+        pa.field("title", pa.string(), nullable=False),
+        pa.field("citekey", pa.string(), nullable=True),
+        pa.field("authors", pa.string(), nullable=True),
+        pa.field("year", pa.string(), nullable=True),
+        pa.field("page_count", pa.int64(), nullable=True),
+        pa.field("line_count", pa.int64(), nullable=False),
+        pa.field("raw_text", pa.large_string(), nullable=False),
+        pa.field("updated_at", pa.float64(), nullable=False),
+    ]
+)
+
+SECTIONS_SCHEMA = pa.schema(
+    [
+        pa.field("doc_key", pa.string(), nullable=False),
+        pa.field("section_seq", pa.int64(), nullable=False),
+        pa.field("parent_seq", pa.int64(), nullable=True),
+        pa.field("level", pa.int64(), nullable=False),
+        pa.field("heading", pa.string(), nullable=False),
+        pa.field("heading_path", pa.string(), nullable=False),
+        pa.field("line_start", pa.int64(), nullable=False),
+        pa.field("line_end", pa.int64(), nullable=False),
+        pa.field("page_start", pa.int64(), nullable=True),
+        pa.field("page_end", pa.int64(), nullable=True),
+    ]
+)
+
+CHUNKS_SCHEMA = pa.schema(
+    [
+        pa.field("chunk_id", pa.int64(), nullable=False),
+        pa.field("doc_key", pa.string(), nullable=False),
+        pa.field("docid", pa.string(), nullable=False),
+        pa.field("collection", pa.string(), nullable=False),
+        pa.field("rel_path", pa.string(), nullable=False),
+        pa.field("abs_path", pa.string(), nullable=False),
+        pa.field("doc_title", pa.string(), nullable=False),
+        pa.field("citekey", pa.string(), nullable=True),
+        pa.field("authors", pa.string(), nullable=True),
+        pa.field("year", pa.string(), nullable=True),
+        pa.field("seq", pa.int64(), nullable=False),
+        pa.field("kind", pa.string(), nullable=False),
+        pa.field("title", pa.string(), nullable=False),
+        pa.field("heading_path", pa.string(), nullable=False),
+        pa.field("text", pa.string(), nullable=False),
+        pa.field("line_start", pa.int64(), nullable=False),
+        pa.field("line_end", pa.int64(), nullable=False),
+        pa.field("page_num", pa.int64(), nullable=True),
+        pa.field("char_start", pa.int64(), nullable=False),
+        pa.field("char_end", pa.int64(), nullable=False),
+        pa.field("vector", pa.list_(pa.float32(), EMBED_DIM), nullable=True),
+        pa.field("embed_model", pa.string(), nullable=True),
+    ]
+)
+
+BIB_ENTRIES_SCHEMA = pa.schema(
+    [
+        pa.field("collection", pa.string(), nullable=False),
+        pa.field("citekey", pa.string(), nullable=False),
+        pa.field("title", pa.string(), nullable=False),
+        pa.field("authors", pa.string(), nullable=False),
+        pa.field("year", pa.string(), nullable=False),
+        pa.field("entry_type", pa.string(), nullable=False),
+    ]
+)
+
+DOC_ALIASES_SCHEMA = pa.schema(
+    [
+        pa.field("old_docid", pa.string(), nullable=False),
+        pa.field("doc_key", pa.string(), nullable=False),
+    ]
+)
+
+TABLE_SCHEMAS: dict[str, pa.Schema] = {
+    "documents": DOCUMENTS_SCHEMA,
+    "sections": SECTIONS_SCHEMA,
+    "chunks": CHUNKS_SCHEMA,
+    "bib_entries": BIB_ENTRIES_SCHEMA,
+    "doc_aliases": DOC_ALIASES_SCHEMA,
+}
+DATA_TABLES: tuple[str, ...] = tuple(TABLE_SCHEMAS)
+
+LOG_TABLE = "store_log"
+LOG_SCHEMA = pa.schema(
+    [
+        pa.field("store_version", pa.int64(), nullable=False),
+        pa.field("created_at", pa.float64(), nullable=False),
+        pa.field("op", pa.string(), nullable=False),
+        *[pa.field(f"{name}_version", pa.int64(), nullable=False) for name in DATA_TABLES],
+    ]
+)
+
+# Chunk fields copied from the parent document row (LanceDB has no joins).
+_DOC_FIELDS_ON_CHUNK = ("doc_key", "docid", "collection", "rel_path", "abs_path", "citekey", "authors", "year")
+
+
+def stable_doc_key(collection: str, rel_path: str) -> str:
+    """`collection/rel_path` without the file extension: same key for `x.md` and `x.pdf`."""
+    stem = str(PurePosixPath(rel_path).with_suffix(""))
+    return f"{collection}/{stem}"
+
+
+def docid_for(collection: str, rel_path: str) -> str:
+    """Short docid `#xxxxxx` from the stable doc key (not the content hash)."""
+    return "#" + hashlib.sha256(stable_doc_key(collection, rel_path).encode("utf-8")).hexdigest()[:6]
+
+
+def sql_str(value: str) -> str:
+    """Quote a value as a SQL string literal for a LanceDB `where` clause."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _sql_in(values: Sequence[str]) -> str:
+    return "(" + ", ".join(sql_str(v) for v in values) + ")"
+
+
+class Store:
+    """The QMD LanceDB database. Open with `Store.open(path)`."""
+
+    def __init__(self, path: Path, db: Any) -> None:
+        self.path = path
+        self.db = db
+        self._tables: dict[str, Any] = {}
+
+    # ------------------------------------------------------------------ lifecycle
+
+    @classmethod
+    def open(cls, path: Path) -> Store:
+        path = Path(path).expanduser()
+        path.mkdir(parents=True, exist_ok=True)
+        db = lancedb.connect(str(path), read_consistency_interval=timedelta(0))
+        store = cls(path, db)
+        existing = set(db.list_tables())
+        created = False
+        for name, schema in TABLE_SCHEMAS.items():
+            if name not in existing:
+                db.create_table(name, schema=schema)
+                created = True
+        if LOG_TABLE not in existing:
+            db.create_table(LOG_TABLE, schema=LOG_SCHEMA)
+            created = True
+        if created or store._log_table().count_rows() == 0:
+            store._log("create")
+        return store
+
+    def close(self) -> None:
+        self._tables.clear()
+        self.db = None
+
+    def _table(self, name: str) -> Any:
+        if self.db is None:
+            raise RuntimeError("Store is closed")
+        tbl = self._tables.get(name)
+        if tbl is None:
+            tbl = self.db.open_table(name)
+            self._tables[name] = tbl
+        return tbl
+
+    def _log_table(self) -> Any:
+        return self._table(LOG_TABLE)
+
+    # ------------------------------------------------------------------ helpers
+
+    def _rows(self, name: str, where: str | None = None, columns: Sequence[str] | None = None) -> list[dict]:
+        q = self._table(name).search().limit(None)
+        if where:
+            q = q.where(where)
+        if columns is not None:
+            q = q.select(list(columns))
+        return q.to_arrow().to_pylist()
+
+    def _column(self, name: str, column: str, where: str | None = None) -> list[Any]:
+        q = self._table(name).search().limit(None).select([column])
+        if where:
+            q = q.where(where)
+        return q.to_arrow().column(column).to_pylist()
+
+    def _add(self, name: str, rows: list[dict]) -> None:
+        if rows:
+            self._table(name).add(pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS[name]))
+
+    def _chunks_for(self, doc_key: str) -> list[dict]:
+        rows = self._rows("chunks", f"doc_key = {sql_str(doc_key)}")
+        return sorted(rows, key=lambda r: r["seq"])
+
+    # ------------------------------------------------------------------ writes
+
+    def next_chunk_ids(self, n: int) -> list[int]:
+        ids = self._column("chunks", "chunk_id")
+        start = (max(ids) + 1) if ids else 1
+        return list(range(start, start + n))
+
+    def replace_document(self, doc: dict, sections: list[dict], chunks: list[dict]) -> None:
+        """Delete the document's rows in documents/sections/chunks, then add the new ones."""
+        doc = dict(doc)
+        key = stable_doc_key(doc["collection"], doc["rel_path"])
+        did = docid_for(doc["collection"], doc["rel_path"])
+        if doc.setdefault("doc_key", key) != key:
+            raise ValueError(f"doc_key {doc['doc_key']!r} does not match {key!r}")
+        if doc.setdefault("docid", did) != did:
+            raise ValueError(f"docid {doc['docid']!r} does not match {did!r}")
+        missing = [f for f in DOCUMENTS_SCHEMA.names if f not in doc]
+        if missing:
+            raise ValueError(f"document row is missing fields: {missing}")
+
+        section_rows = [{**s, "doc_key": key} for s in sections]
+        ids = self.next_chunk_ids(len(chunks))
+        chunk_rows: list[dict] = []
+        for new_id, c in zip(ids, chunks):
+            row = {"vector": None, "embed_model": None, **c}
+            row.setdefault("chunk_id", new_id)
+            for f in _DOC_FIELDS_ON_CHUNK:
+                row[f] = doc[f]
+            row["doc_title"] = doc["title"]
+            chunk_rows.append(row)
+
+        where = f"doc_key = {sql_str(key)}"
+        self._table("chunks").delete(where)
+        self._table("sections").delete(where)
+        self._table("documents").delete(where)
+        self._add("documents", [{f: doc[f] for f in DOCUMENTS_SCHEMA.names}])
+        self._add("sections", section_rows)
+        self._add("chunks", chunk_rows)
+        self._log("replace_document")
+
+    def delete_document(self, doc_key: str) -> None:
+        where = f"doc_key = {sql_str(doc_key)}"
+        self._table("chunks").delete(where)
+        self._table("sections").delete(where)
+        self._table("documents").delete(where)
+        self._log("delete_document")
+
+    def delete_collection(self, collection: str) -> int:
+        """Delete every row of a collection in all tables; returns the number of documents removed."""
+        col = f"collection = {sql_str(collection)}"
+        keys = self._column("documents", "doc_key", col)
+        self._table("chunks").delete(col)
+        if keys:
+            key_in = f"doc_key IN {_sql_in(keys)}"
+            self._table("sections").delete(key_in)
+            self._table("doc_aliases").delete(key_in)
+        self._table("bib_entries").delete(col)
+        self._table("documents").delete(col)
+        self._log("delete_collection")
+        return len(keys)
+
+    def add_alias(self, old_docid: str, doc_key: str) -> None:
+        self._add("doc_aliases", [{"old_docid": old_docid, "doc_key": doc_key}])
+        self._log("add_alias")
+
+    def add_bib_entries(self, entries: list[dict]) -> None:
+        self._add("bib_entries", entries)
+        self._log("add_bib_entries")
+
+    # ------------------------------------------------------------------ reads
+
+    def documents(self, collection: str | None = None) -> list[dict]:
+        where = f"collection = {sql_str(collection)}" if collection is not None else None
+        return sorted(self._rows("documents", where), key=lambda r: (r["collection"], r["rel_path"]))
+
+    def document_by_key(self, doc_key: str) -> dict | None:
+        rows = self._rows("documents", f"doc_key = {sql_str(doc_key)}")
+        return rows[0] if rows else None
+
+    def chunks_by_ids(self, ids: Sequence[int]) -> dict[int, dict]:
+        ids = [int(i) for i in ids]
+        if not ids:
+            return {}
+        rows = self._rows("chunks", f"chunk_id IN ({', '.join(str(i) for i in ids)})")
+        return {r["chunk_id"]: r for r in rows}
+
+    def _first_doc(self, where: str) -> dict | None:
+        rows = self._rows("documents", where)
+        if not rows:
+            return None
+        return min(rows, key=lambda r: (r["collection"], r["rel_path"]))
+
+    def _alias_keys(self, docid: str) -> list[str]:
+        return self._column("doc_aliases", "doc_key", f"old_docid = {sql_str(docid)}")
+
+    def find_document(self, ref: str, collections: list[str] | None = None) -> dict | None:
+        """Resolve `#docid` (or an alias), `qmd://col/path`, citekey, `col/path`, path, or substring.
+
+        Same precedence as the SQLite `get_document_passage`.
+        """
+        ref = ref.strip()
+        col_sql = f" AND collection IN {_sql_in(collections)}" if collections else ""
+
+        if ref.startswith("#"):
+            row = self._first_doc(f"docid = {sql_str(ref)}{col_sql}")
+            if row is None:
+                keys = self._alias_keys(ref)
+                if keys:
+                    row = self._first_doc(f"doc_key IN {_sql_in(keys)}{col_sql}")
+            return row
+
+        if ref.startswith("qmd://"):
+            rest = ref[len("qmd://") :]
+            if "/" not in rest:
+                return None
+            col_name, rel_path = rest.split("/", 1)
+            return self._first_doc(f"collection = {sql_str(col_name)} AND rel_path = {sql_str(rel_path)}")
+
+        # 1. exact citekey (case-insensitive)
+        row = self._first_doc(f"lower(coalesce(citekey, '')) = lower({sql_str(ref)}){col_sql}")
+        # 2. collection/rel_path
+        if row is None and "/" in ref:
+            col_name, rel_path = ref.split("/", 1)
+            row = self._first_doc(f"collection = {sql_str(col_name)} AND rel_path = {sql_str(rel_path)}")
+        # 3. exact rel_path
+        if row is None:
+            row = self._first_doc(f"rel_path = {sql_str(ref)}{col_sql}")
+        # 4. literal substring of rel_path or title (no LIKE wildcards)
+        if row is None:
+            needle = ref.lower()
+            where = f"collection IN {_sql_in(collections)}" if collections else None
+            cands = sorted(
+                self._rows("documents", where, ["doc_key", "collection", "rel_path", "title"]),
+                key=lambda r: (r["collection"], r["rel_path"]),
+            )
+            for cand in cands:
+                if needle in cand["rel_path"].lower() or needle in cand["title"].lower():
+                    row = self.document_by_key(cand["doc_key"])
+                    break
+        return row
+
+    # ------------------------------------------------------------------ filters
+
+    def filter_sql(self, filters: SearchFilters) -> str:
+        """LanceDB `where` string over chunk columns, equivalent to the SQLite `_build_where_clause`."""
+        clauses: list[str] = []
+        if filters.collections:
+            clauses.append(f"collection IN {_sql_in(filters.collections)}")
+
+        if filters.doc_filter:
+            df = filters.doc_filter.strip()
+            if df.startswith("#"):
+                alias_keys = self._alias_keys(df)
+                if alias_keys:
+                    clauses.append(f"(docid = {sql_str(df)} OR doc_key IN {_sql_in(alias_keys)})")
+                else:
+                    clauses.append(f"docid = {sql_str(df)}")
+            elif df.startswith("qmd://"):
+                rest = df[len("qmd://") :]
+                if "/" in rest:
+                    col_part, path_part = rest.split("/", 1)
+                    clauses.append(f"(collection = {sql_str(col_part)} AND rel_path = {sql_str(path_part)})")
+                else:
+                    clauses.append(f"collection = {sql_str(rest)}")
+            else:
+                like = sql_str(f"%{df}%")
+                clauses.append(
+                    f"(lower(coalesce(citekey, '')) = lower({sql_str(df)})"
+                    f" OR lower(rel_path) LIKE lower({like})"
+                    f" OR lower(doc_title) LIKE lower({like}))"
+                )
+
+        if filters.include_kinds:
+            clauses.append(f"kind IN {_sql_in(sorted(filters.include_kinds))}")
+        if filters.exclude_kinds:
+            clauses.append(f"kind NOT IN {_sql_in(sorted(filters.exclude_kinds))}")
+
+        return " AND ".join(clauses)
+
+    # ------------------------------------------------------------------ stats / integrity
+
+    def stats(self, collections: list[str] | None = None) -> dict[str, object]:
+        """Counts with the same keys and meaning as the SQLite `db.stats`."""
+        col_where = f"collection IN {_sql_in(collections)}" if collections else None
+
+        def _and(extra: str) -> str:
+            return f"({col_where}) AND {extra}" if col_where else extra
+
+        docs_tbl = self._table("documents")
+        chunks_tbl = self._table("chunks")
+        doc_count = docs_tbl.count_rows(col_where) if col_where else docs_tbl.count_rows()
+        chunk_count = chunks_tbl.count_rows(col_where) if col_where else chunks_tbl.count_rows()
+        emb_count = chunks_tbl.count_rows(_and("vector IS NOT NULL"))
+        linked = docs_tbl.count_rows(_and("citekey IS NOT NULL"))
+        by_kind = dict(Counter(self._column("chunks", "kind", col_where)))
+
+        # Per-collection rows always cover every collection (as in SQLite).
+        doc_rows = self._rows("documents", None, ["doc_key", "collection", "citekey"])
+        chunk_rows = self._rows("chunks", None, ["doc_key", "collection"])
+        chunks_per_doc = Counter(r["doc_key"] for r in chunk_rows)
+        per_col: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {"docs": 0, "chunks": 0, "embedded": 0, "docs_with_citekey_chunks": 0}
+        )
+        doc_keys = set()
+        for d in doc_rows:
+            entry = per_col[d["collection"]]
+            entry["docs"] += 1
+            doc_keys.add(d["doc_key"])
+            if d["citekey"] is not None:
+                # SQLite summed one per joined row: one per chunk, or one for a doc without chunks.
+                entry["docs_with_citekey_chunks"] += max(1, chunks_per_doc[d["doc_key"]])
+        for r in chunk_rows:
+            if r["doc_key"] in doc_keys:
+                per_col[r["collection"]]["chunks"] += 1
+        for name in per_col:
+            per_col[name]["embedded"] = chunks_tbl.count_rows(
+                f"collection = {sql_str(name)} AND vector IS NOT NULL"
+            )
+
+        return {
+            "documents": doc_count,
+            "chunks": chunk_count,
+            "embedded_chunks": emb_count,
+            "unembedded_chunks": chunk_count - emb_count,
+            "linked_citekeys": linked,
+            "by_kind": by_kind,
+            "collections": [{"collection": name, **per_col[name]} for name in sorted(per_col)],
+        }
+
+    def integrity(self) -> dict[str, object]:
+        doc_keys = set(self._column("documents", "doc_key"))
+        orphan_chunks = sum(1 for k in self._column("chunks", "doc_key") if k not in doc_keys)
+        orphan_sections = sum(1 for k in self._column("sections", "doc_key") if k not in doc_keys)
+        return {
+            "ok": orphan_chunks == 0 and orphan_sections == 0,
+            "orphan_chunks": orphan_chunks,
+            "orphan_embeddings": 0,  # vectors live in chunk rows
+            "orphan_sections": orphan_sections,
+        }
+
+    # ------------------------------------------------------------------ versions
+
+    def _table_versions(self) -> dict[str, int]:
+        return {name: int(self._table(name).version) for name in DATA_TABLES}
+
+    def _log(self, op: str) -> int:
+        log = self._log_table()
+        versions = self._column(LOG_TABLE, "store_version")
+        store_version = (max(versions) + 1) if versions else 1
+        row: dict[str, Any] = {"store_version": store_version, "created_at": time.time(), "op": op}
+        for name, v in self._table_versions().items():
+            row[f"{name}_version"] = v
+        log.add(pa.Table.from_pylist([row], schema=LOG_SCHEMA))
+        return store_version
+
+    def _log_rows(self) -> list[dict]:
+        return sorted(self._rows(LOG_TABLE), key=lambda r: r["store_version"])
+
+    def version(self) -> int:
+        versions = self._column(LOG_TABLE, "store_version")
+        if not versions:
+            raise RuntimeError("store_log is empty")
+        return max(versions)
+
+    def tag(self, name: str) -> None:
+        """Tag every data table with `name` at its current version (tagged versions are never pruned)."""
+        current = self._table_versions()
+        logged = self._log_rows()[-1]
+        if any(logged[f"{t}_version"] != v for t, v in current.items()):
+            # A write outside the Store API; record it so the tag maps to a store version.
+            self._log("sync")
+        for t, v in current.items():
+            self._table(t).tags.create(name, v)
+
+    def _tags_by_table(self) -> dict[str, dict[str, int]]:
+        return {t: {n: int(info["version"]) for n, info in self._table(t).tags.list().items()} for t in DATA_TABLES}
+
+    def list_versions(self) -> list[dict]:
+        """Store versions, oldest first: `{version, timestamp, op, tags, tables}`."""
+        tags = self._tags_by_table()
+        all_names = set().union(*(set(v) for v in tags.values()))
+        out = []
+        for r in self._log_rows():
+            tables = {t: r[f"{t}_version"] for t in DATA_TABLES}
+            row_tags = sorted(n for n in all_names if all(tags[t].get(n) == tables[t] for t in DATA_TABLES))
+            out.append(
+                {
+                    "version": r["store_version"],
+                    "timestamp": r["created_at"],
+                    "op": r["op"],
+                    "tags": row_tags,
+                    "tables": tables,
+                }
+            )
+        return out
+
+    def restore(self, version: int) -> None:
+        """Restore every data table to its version recorded at store version `version`."""
+        rows = [r for r in self._log_rows() if r["store_version"] == version]
+        if not rows:
+            raise ValueError(f"no store version {version}")
+        target = rows[0]
+        for t in DATA_TABLES:
+            self._table(t).restore(int(target[f"{t}_version"]))
+        self._log(f"restore:{version}")
+
+    def optimize(self) -> None:
+        """Compact all tables and prune untagged versions older than 30 days."""
+        for t in (*DATA_TABLES, LOG_TABLE):
+            self._table(t).optimize(cleanup_older_than=RETENTION)
+        self._log("optimize")
