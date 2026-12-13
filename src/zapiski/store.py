@@ -59,8 +59,32 @@ DOCUMENTS_SCHEMA = pa.schema(
         pa.field("line_count", pa.int64(), nullable=False),
         pa.field("raw_text", pa.large_string(), nullable=False),
         pa.field("updated_at", pa.float64(), nullable=False),
+        # Clean paper metadata (metadata.py). Null until resolved; `label` is the Zotero-style name.
+        pa.field("meta_title", pa.string(), nullable=True),
+        pa.field("meta_creators", pa.list_(pa.string()), nullable=True),
+        pa.field("meta_year", pa.int32(), nullable=True),
+        pa.field("meta_container", pa.string(), nullable=True),
+        pa.field("meta_doi", pa.string(), nullable=True),
+        pa.field("meta_arxiv", pa.string(), nullable=True),
+        pa.field("meta_source", pa.string(), nullable=True),
+        pa.field("meta_checked_at", pa.float64(), nullable=True),
+        pa.field("label", pa.string(), nullable=True),
     ]
 )
+
+# Document columns written only by `set_metadata` (and kept across `replace_document`).
+META_FIELDS: tuple[str, ...] = (
+    "meta_title",
+    "meta_creators",
+    "meta_year",
+    "meta_container",
+    "meta_doi",
+    "meta_arxiv",
+    "meta_source",
+    "meta_checked_at",
+    "label",
+)
+META_SOURCES = ("bib", "crossref", "arxiv", "openalex", "parsed", "manual")
 
 SECTIONS_SCHEMA = pa.schema(
     [
@@ -154,6 +178,14 @@ FOLDED_CHUNK_FIELDS = ("title", "heading_path", "text")
 _DOC_FIELDS_ON_CHUNK = ("doc_key", "docid", "collection", "rel_path", "abs_path", "citekey", "authors", "year")
 
 
+def title_search_text(title: str, meta_title: str | None) -> str:
+    """The text the chunk `title_folded` search field is built from: the parsed title plus the
+    clean metadata title when there is one, so either finds the paper."""
+    if meta_title and fold_for_index(meta_title) != fold_for_index(title):
+        return f"{title} {meta_title}"
+    return title
+
+
 def stable_doc_key(collection: str, rel_path: str) -> str:
     """`collection/rel_path` without the file extension: same key for `x.md` and `x.pdf`."""
     stem = str(PurePosixPath(rel_path).with_suffix(""))
@@ -210,6 +242,13 @@ def _arrow_rows(name: str, rows: list[dict]) -> pa.Table:
     return tbl
 
 
+def _check_meta(values: dict) -> None:
+    """Value checks the schema cannot express: `meta_source` is one of META_SOURCES."""
+    src = values.get("meta_source")
+    if src is not None and src not in META_SOURCES:
+        raise ValueError(f"meta_source {src!r} is not one of {list(META_SOURCES)}")
+
+
 class RollbackError(RuntimeError):
     """A failed write could not be fully undone; the message names the tables left changed."""
 
@@ -245,7 +284,27 @@ class Store:
                         db.create_table(name, schema=schema)
                 if store._log_table().count_rows() == 0:
                     store._log("create")
+        if store._missing_document_columns():
+            with store.writing():
+                if store._add_missing_document_columns():
+                    store._log("upgrade_schema")
         return store
+
+    def _missing_document_columns(self) -> list[pa.Field]:
+        have = set(self._table("documents").schema.names)
+        return [f for f in DOCUMENTS_SCHEMA if f.name not in have]
+
+    def _add_missing_document_columns(self) -> bool:
+        """Add the nullable documents columns an older store lacks (existing rows get nulls).
+        Caller holds `writing()`. Returns whether any column was added."""
+        missing = self._missing_document_columns()
+        if not missing:
+            return False
+        bad = [f.name for f in missing if not f.nullable]
+        if bad:
+            raise RuntimeError(f"documents table lacks required columns {bad}; it cannot be upgraded in place")
+        self._table("documents").add_columns(missing)
+        return True
 
     @contextmanager
     def writing(self) -> Iterator[Store]:
@@ -334,7 +393,7 @@ class Store:
             raise ValueError(f"doc_key {doc['doc_key']!r} does not match {key!r}")
         if doc.setdefault("docid", did) != did:
             raise ValueError(f"docid {doc['docid']!r} does not match {did!r}")
-        missing = [f for f in DOCUMENTS_SCHEMA.names if f not in doc]
+        missing = [f for f in DOCUMENTS_SCHEMA.names if f not in doc and f not in META_FIELDS]
         if missing:
             raise ValueError(f"document row is missing fields: {missing}")
 
@@ -342,10 +401,18 @@ class Store:
             raise ValueError("chunk_id is allocated by the Store; do not pass it in chunk rows")
         if any(f"{f}_folded" in c for c in chunks for f in FOLDED_CHUNK_FIELDS):
             raise ValueError("*_folded columns are computed by the Store; do not pass them in chunk rows")
-        doc_tbl = _arrow_rows("documents", [{f: doc[f] for f in DOCUMENTS_SCHEMA.names}])
+        _check_meta(doc)
+        _arrow_rows("documents", [{f: doc.get(f) for f in DOCUMENTS_SCHEMA.names}])  # validate early
         section_tbl = _arrow_rows("sections", [{**s, "doc_key": key} for s in sections])
 
         with self.writing():
+            # Metadata columns not given are kept from the current row (a manual override or a
+            # resolved name survives a re-index); the indexer re-resolves changed documents.
+            if any(f not in doc for f in META_FIELDS):
+                prev = self._rows("documents", f"doc_key = {sql_str(key)}", META_FIELDS)
+                for f in META_FIELDS:
+                    doc.setdefault(f, prev[0][f] if prev else None)
+            doc_tbl = _arrow_rows("documents", [{f: doc[f] for f in DOCUMENTS_SCHEMA.names}])
             ids = self.next_chunk_ids(len(chunks))
             chunk_rows: list[dict] = []
             for new_id, c in zip(ids, chunks):
@@ -355,6 +422,8 @@ class Store:
                 row["doc_title"] = doc["title"]
                 for f in FOLDED_CHUNK_FIELDS:
                     value = row.get(f)
+                    if f == "title" and isinstance(value, str):
+                        value = title_search_text(value, doc["meta_title"])
                     row[f"{f}_folded"] = fold_for_index(value) if isinstance(value, str) else None
                 chunk_rows.append(row)
             chunk_tbl = _arrow_rows("chunks", chunk_rows)
@@ -513,10 +582,10 @@ class Store:
     def update_document_fields(self, doc_key: str, values: dict[str, Any]) -> None:
         """Change fields of one document row; the fields chunks carry (abs_path, citekey, authors,
         year, and title as `doc_title`) are also changed on its chunk rows."""
-        allowed = set(DOCUMENTS_SCHEMA.names) - {"doc_key", "docid", "collection", "rel_path"}
+        allowed = set(DOCUMENTS_SCHEMA.names) - {"doc_key", "docid", "collection", "rel_path"} - set(META_FIELDS)
         bad = sorted(set(values) - allowed)
         if bad:
-            raise ValueError(f"update_document_fields cannot change {bad}")
+            raise ValueError(f"update_document_fields cannot change {bad} (metadata goes through set_metadata)")
         if not values:
             return
         # Type-check the new values against the schema before writing.
@@ -536,6 +605,43 @@ class Store:
                 self._table("chunks").update(where=where, values=chunk_values)
             self._table("documents").update(where=where, values=values)
             self._log("update_document")
+
+    def set_metadata(self, doc_key: str, meta: dict[str, Any]) -> None:
+        """Write a document's clean metadata columns (any of META_FIELDS) and rebuild its chunks'
+        `title_folded` from the parsed title plus `meta_title`, so BM25 finds the clean title."""
+        meta = dict(meta)
+        bad = sorted(set(meta) - set(META_FIELDS))
+        if bad:
+            raise ValueError(f"set_metadata cannot change {bad}")
+        if not meta:
+            return
+        _check_meta(meta)
+        for name, value in meta.items():
+            pa.array([value], type=DOCUMENTS_SCHEMA.field(name).type)  # type check before writing
+        where = f"doc_key = {sql_str(doc_key)}"
+        with self.writing():
+            self._add_missing_document_columns()  # a table restored to a pre-metadata version
+            rows = self._rows("documents", where, ["meta_title"])
+            if len(rows) != 1:
+                raise ValueError(f"no document {doc_key!r}")
+            meta_title = meta["meta_title"] if "meta_title" in meta else rows[0]["meta_title"]
+            for t in sorted(set(self._column("chunks", "title", where))):
+                self._table("chunks").update(
+                    where=f"{where} AND title = {sql_str(t)}",
+                    values={"title_folded": fold_for_index(title_search_text(t, meta_title))},
+                )
+            src = pa.table(
+                {
+                    "doc_key": pa.array([doc_key], pa.string()),
+                    **{name: pa.array([value], DOCUMENTS_SCHEMA.field(name).type) for name, value in meta.items()},
+                }
+            )
+            self._table("documents").merge_insert("doc_key").when_matched_update_all().execute(src)
+            self._log("set_metadata")
+
+    def bib_entries(self, collection: str | None = None) -> list[dict]:
+        where = f"collection = {sql_str(collection)}" if collection is not None else None
+        return self._rows("bib_entries", where)
 
     def set_vectors(
         self,
@@ -883,6 +989,7 @@ class Store:
                     )
             for t in DATA_TABLES:
                 self._table(t).restore(int(target[f"{t}_version"]))
+            self._add_missing_document_columns()  # a version from before the metadata columns
             self._log(f"restore:{version}")
 
     def optimize(self) -> None:

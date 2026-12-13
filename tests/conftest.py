@@ -6,10 +6,34 @@ from pathlib import Path
 
 import pytest
 
+from zapiski import metadata
 from zapiski.cli import main as cli_main
 from zapiski.config import load_config
 from zapiski.indexer import sync_all
 from zapiski.store import Store
+
+
+class _NoMatchHttp:
+    """Metadata lookups in tests: every service answers "nothing found"; nothing goes on the network."""
+
+    def get_json(self, url: str, timeout: float) -> dict:
+        if "openalex" in url:
+            return {"results": []}
+        raise metadata.NotFound(url)
+
+    def get_text(self, url: str, timeout: float) -> str:
+        return '<feed xmlns="http://www.w3.org/2005/Atom"></feed>'
+
+
+@pytest.fixture(autouse=True)
+def _no_network_metadata(monkeypatch):
+    """No test reaches Crossref/arXiv/OpenAlex: the default client finds nothing, and urllib refuses."""
+    monkeypatch.setattr(metadata, "default_http", lambda: _NoMatchHttp())
+
+    def _refuse(*args, **kwargs):
+        raise AssertionError("tests must not open network connections for metadata")
+
+    monkeypatch.setattr(metadata.urllib.request, "urlopen", _refuse)
 
 
 @pytest.fixture

@@ -32,7 +32,7 @@ import numpy as np
 from . import lexical
 from .config import ZapiskiConfig
 from .indexer import _rebuild_tag
-from .store import EMBED_DIM, Store, stable_doc_key
+from .store import EMBED_DIM, META_FIELDS, Store, stable_doc_key
 
 # The legacy (schema version 2) SQLite schema, copied from the deleted db.py. Migration never
 # executes it against the source file; it documents what is read and builds test fixtures.
@@ -307,6 +307,7 @@ def migrate_sqlite(sqlite_path: Path, store: Store, cfg: ZapiskiConfig, *, force
     planned = []
     for d in docs:
         doc_row = {c: d[c] for c in _DOC_COLUMNS if c not in ("doc_id", "docid_short")}
+        doc_row.update({f: None for f in META_FIELDS})  # clean metadata is resolved later (`zapiski meta`)
         planned.append(
             (doc_row, _section_rows(d, sections.get(d["doc_id"], [])), _chunk_rows(d, chunks.get(d["doc_id"], []), report), d)
         )

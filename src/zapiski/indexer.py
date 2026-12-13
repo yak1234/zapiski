@@ -13,12 +13,12 @@ import hashlib
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import lexical
+from . import lexical, metadata
 from .config import CollectionConfig, ZapiskiConfig
 from .daemon import DaemonError, LlamaDaemonManager
 from .parser import (
@@ -41,6 +41,7 @@ class SyncReport:
     removed: int = 0
     bib_linked: int = 0
     errors: list[str] = None  # type: ignore[assignment]
+    changed: list[str] = field(default_factory=list)  # doc_keys added or re-indexed
 
     def __post_init__(self) -> None:
         if self.errors is None:
@@ -276,6 +277,7 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
                 chunks.append(row)
 
             store.replace_document(doc, sections, chunks)
+            report.changed.append(doc_key)
 
             if prev is None:
                 report.added += 1
@@ -299,6 +301,23 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
     return report
 
 
+def _resolve_changed(store: Store, cfg: ZapiskiConfig | None, reports: list[SyncReport], http) -> None:
+    """Clean metadata for the documents this sync added or re-indexed. Runs after the sync's write
+    lock is released (lookups can take seconds each) and never fails the sync: lookup failures are
+    reported by `resolve_all`; any other error is printed here."""
+    keys = [k for r in reports for k in r.changed]
+    if not keys:
+        return
+    try:
+        metadata.resolve_all(store, cfg, keys=keys, http=http, quiet=True)
+    except Exception as exc:
+        print(
+            f"[zapiski] warning: resolving paper metadata failed ({type(exc).__name__}: {exc}); "
+            f"{len(keys)} new/changed document(s) keep their previous names. Run `zapiski meta` to retry.",
+            file=sys.stderr,
+        )
+
+
 def _wrote(store: Store, before: int) -> bool:
     return store.version() != before
 
@@ -309,8 +328,11 @@ def sync_collection(
     *,
     force: bool = False,
     quiet: bool = False,
+    resolve_meta: bool = True,
+    http: metadata.Http | None = None,
 ) -> SyncReport:
-    """Incrementally sync one collection into the LanceDB store."""
+    """Incrementally sync one collection into the LanceDB store, then resolve clean metadata for
+    new/changed documents (`resolve_meta`)."""
     with store.writing():
         if force:
             _rebuild_tag(store)
@@ -318,6 +340,8 @@ def sync_collection(
         report = _sync_collection(store, col, force=force, quiet=quiet)
         if _wrote(store, before):
             _maintain(store)
+    if resolve_meta:
+        _resolve_changed(store, None, [report], http)
     return report
 
 
@@ -328,6 +352,8 @@ def sync_all(
     collections: list[str] | None = None,
     force: bool = False,
     quiet: bool = False,
+    resolve_meta: bool = True,
+    http: metadata.Http | None = None,
 ) -> list[SyncReport]:
     targets = collections or list(cfg.collections.keys())
     reports: list[SyncReport] = []
@@ -342,6 +368,8 @@ def sync_all(
             reports.append(_sync_collection(store, col, force=force, quiet=quiet))
         if _wrote(store, before):
             _maintain(store)
+    if resolve_meta:
+        _resolve_changed(store, cfg, reports, http)
     return reports
 
 

@@ -26,7 +26,7 @@ from .config import (
     resolve_gguf_path,
     save_config,
 )
-from . import lexical
+from . import lexical, metadata
 from .daemon import DaemonError, LlamaDaemonManager, gguf_embedding_length
 from .indexer import embed_missing, sync_all
 from .query_parser import parse_structured_query
@@ -655,6 +655,55 @@ def _cmd_update(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_meta(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
+    """Resolve clean paper metadata, or record a manual override with `--set REF key=value ...`."""
+    store = Store.open(cfg.store_path)
+    try:
+        if args.set_ref is not None:
+            assignments: dict[str, str] = {}
+            for item in args.assignments:
+                if "=" not in item:
+                    print(f"[zapiski] error: expected key=value, got {item!r}", file=sys.stderr)
+                    return 2
+                key, value = item.split("=", 1)
+                assignments[key.strip()] = value
+            if not assignments:
+                print("[zapiski] error: --set needs at least one key=value (title, creators, year, container, doi, arxiv)", file=sys.stderr)
+                return 2
+            row = store.find_document(args.set_ref)
+            if row is None:
+                print(f"[zapiski] error: no document matches {args.set_ref!r}", file=sys.stderr)
+                return 1
+            try:
+                meta = metadata.manual_meta(row, assignments)
+            except ValueError as exc:
+                print(f"[zapiski] error: {exc}", file=sys.stderr)
+                return 2
+            store.set_metadata(row["doc_key"], meta.row())
+            with store.writing():
+                from .indexer import _maintain
+
+                _maintain(store)
+            print(f"{meta.label}  [manual]  {uri_for(row['collection'], row['rel_path'])}")
+            return 0
+        if args.assignments:
+            print("[zapiski] error: key=value arguments need --set REF", file=sys.stderr)
+            return 2
+        try:
+            rep = metadata.resolve_all(store, cfg, refresh=args.refresh, doc=args.doc, quiet=args.json_out)
+        except ValueError as exc:
+            print(f"[zapiski] error: {exc}", file=sys.stderr)
+            return 1
+        if args.json_out:
+            print(json.dumps(dataclasses.asdict(rep), ensure_ascii=False, indent=2))
+        else:
+            counts = ", ".join(f"{k}={v}" for k, v in sorted(rep.by_source.items())) or "nothing to resolve"
+            print(f"[meta] resolved={rep.resolved} unresolved={len(rep.unresolved)} ({counts})", file=sys.stderr)
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_embed(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     store = Store.open(cfg.store_path)
     try:
@@ -1247,6 +1296,14 @@ def build_parser() -> argparse.ArgumentParser:
         p_upd.add_argument("--pull", action="store_true", help="(Accepted for compatibility)")
         p_upd.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 
+    # meta
+    p_meta = sub.add_parser("meta", help="Resolve clean paper names (bib, Crossref, arXiv, OpenAlex) or set one by hand")
+    p_meta.add_argument("--refresh", action="store_true", help="Resolve every document again (manual overrides are kept)")
+    p_meta.add_argument("--doc", default=None, metavar="REF", help="Only this document (#docid, citekey, zapiski:// URI or path)")
+    p_meta.add_argument("--set", dest="set_ref", default=None, metavar="REF", help="Record a manual override for REF")
+    p_meta.add_argument("assignments", nargs="*", metavar="key=value", help='With --set: title=… creators="A; B" year=… container=… doi=… arxiv=…')
+    p_meta.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
+
     # embed
     p_emb = sub.add_parser("embed", help="Embed missing chunks using warm Metal llama-server")
     p_emb.add_argument("-c", "--collection", action="append", help="Only embed specified collection(s)")
@@ -1344,6 +1401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "update": _cmd_update,
         "sync": _cmd_update,
         "embed": _cmd_embed,
+        "meta": _cmd_meta,
         "collection": _cmd_collection,
         "context": _cmd_context,
         "status": _cmd_status,
