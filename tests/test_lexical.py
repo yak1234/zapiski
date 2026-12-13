@@ -255,3 +255,62 @@ def test_lancedb_errors_propagate(store, monkeypatch):
     monkeypatch.setattr(lexical, "WORD_COLUMNS", ("title_folded", "heading_path_folded", "no_such_column"))
     with pytest.raises(RuntimeError, match="no_such_column"):
         _bm25(store, "radio")
+
+
+# ---------------------------------------------------------------------- ligatures (œ, æ, ß)
+
+
+@pytest.fixture(scope="module")
+def lig_store(tmp_path_factory) -> Store:
+    st = Store.open(tmp_path_factory.mktemp("lig") / "qmd.lancedb")
+    texts = [
+        "Une œuvre majeure du roman algérien.",
+        "Cette oeuvre fut publiée à Paris.",
+        "Il avait le cœur gros.",
+        "Le coeur de la ville battait.",
+        "ŒUVRES COMPLÈTES en deux tomes.",
+        "Ein Haus an der Straße.",
+        "The æther carried the signal.",
+        "Nothing relevant here.",
+    ]
+    st.replace_document(_doc("press", "lig.md", "Ligatures"), [], [_chunk(i, t, title="Ligatures") for i, t in enumerate(texts)])
+    lexical.ensure_indexes(st)
+    return st
+
+
+def test_fold_text_expands_ligatures_like_ascii_folding():
+    from qmd_next.query_parser import fold_for_index, fold_text
+
+    assert fold_text("œuvre Œuvre æther Æther Straße STRAẞE") == "oeuvre OEuvre aether AEther Strasse STRASSE"
+    assert fold_for_index("Cœur") == "coeur"
+
+
+def test_prefix_with_and_without_ligature_matches_the_same_chunks(lig_store):
+    a, _ = _bm25(lig_store, "oeuv*")
+    b, _ = _bm25(lig_store, "œuv*")
+    assert sorted(cid for cid, _ in a) == sorted(cid for cid, _ in b)
+    assert set(_texts(lig_store, a)) == {
+        "Une œuvre majeure du roman algérien.",
+        "Cette oeuvre fut publiée à Paris.",
+        "ŒUVRES COMPLÈTES en deux tomes.",
+    }
+
+
+def test_word_with_and_without_ligature_matches_both_spellings(lig_store):
+    both = {"Il avait le cœur gros.", "Le coeur de la ville battait."}
+    a, _ = _bm25(lig_store, "coeur")
+    b, _ = _bm25(lig_store, "cœur")
+    assert set(_texts(lig_store, a)) == both
+    assert set(_texts(lig_store, b)) == both
+    s, _ = _bm25(lig_store, "strasse")
+    assert _texts(lig_store, s) == ["Ein Haus an der Straße."]
+    e, _ = _bm25(lig_store, "aether")
+    assert _texts(lig_store, e) == ["The æther carried the signal."]
+
+
+def test_typo_pass_with_and_without_ligature_matches_both_spellings(lig_store):
+    both = {"Il avait le cœur gros.", "Le coeur de la ville battait."}
+    a = lexical.fuzzy_candidates(lig_store, "coeur", SearchFilters())
+    b = lexical.fuzzy_candidates(lig_store, "cœur", SearchFilters())
+    assert set(_texts(lig_store, a)) == both
+    assert set(_texts(lig_store, b)) == both

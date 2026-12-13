@@ -20,6 +20,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -37,6 +38,7 @@ from .query_parser import fold_for_index
 EMBED_DIM = 768
 RETENTION = timedelta(days=30)
 LOCK_FILE = ".qmd-write.lock"
+WAITING_MESSAGE = "waiting for another qmd write to finish…"
 
 DOCUMENTS_SCHEMA = pa.schema(
     [
@@ -207,7 +209,9 @@ class Store:
         db = lancedb.connect(str(path), read_consistency_interval=timedelta(0))
         store = cls(path, db)
         wanted = {**TABLE_SCHEMAS, LOG_TABLE: LOG_SCHEMA}
-        if set(wanted) - set(db.list_tables()):
+        # Also repair a store whose tables exist but whose store_log is empty (a crash between
+        # creating the tables and writing the first log row): version() needs at least one row.
+        if set(wanted) - set(db.list_tables()) or store._log_table().count_rows() == 0:
             with store.writing():
                 existing = set(db.list_tables())
                 for name, schema in wanted.items():
@@ -224,7 +228,13 @@ class Store:
             if self._lock_depth == 0:
                 fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o644)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        # Another process holds the lock (e.g. a long `qmd update`); say so once
+                        # instead of hanging silently, then wait for it.
+                        print(WAITING_MESSAGE, file=sys.stderr, flush=True)
+                        fcntl.flock(fd, fcntl.LOCK_EX)
                 except BaseException:
                     os.close(fd)
                     raise

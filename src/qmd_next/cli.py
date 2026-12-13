@@ -862,6 +862,7 @@ def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
         integ = store.integrity()
         store_version = store.version()
         size_mb = round(store.size_bytes() / (1024 * 1024), 2)
+    notice = _migrate_notice(cfg, st["documents"])
     dm = LlamaDaemonManager(cfg)
     dstat = [
         {
@@ -890,6 +891,7 @@ def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
             "sections": integ["orphan_sections"],
         },
         "daemons": dstat,
+        "migrate_notice": notice,
     }
     if args.json_out:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -909,10 +911,23 @@ def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
         f"  Health : {'OK' if integ['ok'] else 'NEEDS REPAIR'} "
         f"(orphans: {integ['orphan_chunks']} chunks / {integ['orphan_sections']} sections)"
     )
+    if notice:
+        print(f"  Notice : {notice}")
     for d in dstat:
         state = f"warm (pid {d['pid']})" if d["healthy"] else ("starting/unhealthy" if d["running"] else "idle")
         print(f"  Daemon : {d['role']:<7} {state}")
     return 0
+
+
+def _migrate_notice(cfg: QmdConfig, documents: int | None) -> str | None:
+    """One-line hint when the store is empty (or missing: `documents` None) but the legacy SQLite
+    index still exists, so its contents have not been moved into LanceDB yet."""
+    if (documents is None or documents == 0) and cfg.db_path.is_file():
+        return (
+            f"the store holds no documents but the legacy SQLite index {cfg.db_path} exists; "
+            "run `qmd migrate` to move it into LanceDB"
+        )
+    return None
 
 
 def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
@@ -929,6 +944,7 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
         "model_dim_error": None,
         "dim_ok": False,
         "integrity": None,
+        "documents": None,
     }
     if not cfg.store_path.is_dir():
         check["error"] = f"store {cfg.store_path} does not exist (run `qmd update` to create it)"
@@ -948,6 +964,7 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
         check["fts_missing"] = missing
         check["vector_dim"] = store.vector_dim()
         check["integrity"] = store.integrity()
+        check["documents"] = len(store.documents(columns=["doc_key"]))
     except Exception as exc:  # reported, not swallowed: doctor prints it and exits non-zero
         check["error"] = f"store opened but a check failed: {type(exc).__name__}: {exc}"
         return check
@@ -995,6 +1012,8 @@ def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
         "embed_model_gguf": str(emb_gguf) if emb_gguf else None,
         "rerank_model_gguf": str(rer_gguf) if rer_gguf else None,
         "daemons": dstat,
+        # No notice when the store opened but its checks failed before counting documents.
+        "migrate_notice": None if sc["opens"] and sc["documents"] is None else _migrate_notice(cfg, sc["documents"]),
     }
     if args.json_out:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1022,6 +1041,8 @@ def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
             f"  Integrity        : {'OK' if integ.get('ok') else 'FAILED'} "
             f"(orphans: chunks={integ.get('orphan_chunks')} sections={integ.get('orphan_sections')})"
         )
+    if report["migrate_notice"]:
+        print(f"Notice             : {report['migrate_notice']}")
     print(f"llama-server       : {llama_bin or 'MISSING'}")
     print(f"Embed GGUF         : {emb_gguf or 'MISSING'}")
     print(f"Rerank GGUF        : {rer_gguf or 'MISSING'}")
@@ -1047,11 +1068,16 @@ def _cmd_cleanup(cfg: QmdConfig, args: argparse.Namespace) -> int:
 def _cmd_versions(cfg: QmdConfig, args: argparse.Namespace) -> int:
     with _open_store(cfg) as store:
         if args.restore is not None:
-            try:
-                store.restore(args.restore)
-            except ValueError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
+            with store.writing():
+                try:
+                    store.restore(args.restore)
+                except ValueError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 1
+                # A version from before the FTS indexes existed brings back a `chunks` table
+                # without them; rebuild them so search, doctor and `qmd update` keep working.
+                if set(lexical.INDEX_NAMES) - set(store.index_names()):
+                    lexical.ensure_indexes(store)
             st = store.stats()
             print(
                 f"Restored the store to version {args.restore}; recorded as new version {store.version()} "

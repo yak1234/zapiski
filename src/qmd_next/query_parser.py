@@ -12,8 +12,16 @@ from dataclasses import dataclass, field
 _ARABIC_MARKS = frozenset(chr(c) for c in range(0x064B, 0x0660)) | {"\u0670"}
 
 
+# Letters NFKD does not decompose but LanceDB's (tantivy's) `ascii_folding` expands; folded the
+# same way here so the stored `*_folded` columns, prefix regexes and typo checks agree with the
+# word index (otherwise `oeuv*` misses `œuvre` and `coeur` fails the typo check on `cœur`).
+_LIGATURES = str.maketrans({"œ": "oe", "Œ": "OE", "æ": "ae", "Æ": "AE", "ß": "ss", "ẞ": "SS"})
+
+
 def fold_text(text: str) -> str:
-    """Fold Unicode diacritics (Latin accents, Arabic marks) and typographic quotes/dashes for matching."""
+    """Fold Unicode diacritics (Latin accents, Arabic marks), the ligatures œ/æ/ß and typographic
+    quotes/dashes for matching."""
+    text = text.translate(_LIGATURES)
     text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2014", "-").replace("\u2013", "-")
     nfkd = unicodedata.normalize("NFKD", text)

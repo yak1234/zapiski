@@ -507,3 +507,106 @@ def test_rename_rollback_names_tables_it_could_not_restore(cli_env):
         assert {r["collection"] for r in store._rows("chunks", None, ["collection"])} == {"lit"}
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------- final review fixes
+
+
+def test_versions_restore_to_before_indexes_rebuilds_them(cli_env, capsys):
+    from qmd_next import lexical
+
+    store = _open()
+    try:
+        rows = store.list_versions()
+        first_idx = next(i for i, r in enumerate(rows) if r["op"] == "ensure_indexes")
+        before = rows[first_idx - 1]["version"]
+        assert store.stats()["documents"] == 2
+    finally:
+        store.close()
+    assert cli_main(["versions", "--restore", str(before)]) == 0
+    capsys.readouterr()
+    store = _open()
+    try:
+        assert set(lexical.INDEX_NAMES) <= set(store.index_names())
+        assert store.list_versions()[-1]["op"] == "ensure_indexes"
+        assert store.list_versions()[-2]["op"] == f"restore:{before}"
+    finally:
+        store.close()
+
+
+def test_versions_restore_with_indexes_present_does_not_rebuild(cli_env, capsys):
+    store = _open()
+    try:
+        good = store.version()
+    finally:
+        store.close()
+    assert cli_main(["collection", "remove", "lit"]) == 0
+    assert cli_main(["versions", "--restore", str(good)]) == 0
+    capsys.readouterr()
+    store = _open()
+    try:
+        assert store.list_versions()[-1]["op"] == f"restore:{good}"
+    finally:
+        store.close()
+
+
+def _empty_store_with_legacy_index() -> None:
+    cfg = load_config()
+    store = _open()
+    try:
+        store.delete_collection("lit")
+        assert store.stats()["documents"] == 0
+    finally:
+        store.close()
+    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.db_path.write_bytes(b"SQLite format 3\x00")
+
+
+def test_status_suggests_migrate_when_store_is_empty_and_legacy_index_exists(cli_env, capsys):
+    _empty_store_with_legacy_index()
+    assert cli_main(["status"]) == 0
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if "qmd migrate" in ln]
+    assert len(lines) == 1 and str(load_config().db_path) in lines[0]
+
+    assert cli_main(["status", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    for key in ("version", "scope", "config_path", "db_path", "store_path", "store_version", "db_size_mb",
+                "stats", "integrity_ok", "orphans", "daemons"):
+        assert key in data
+    assert "qmd migrate" in data["migrate_notice"]
+
+
+def test_status_has_no_migrate_notice_when_store_has_documents(cli_env, capsys):
+    cfg = load_config()
+    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.db_path.write_bytes(b"SQLite format 3\x00")
+    assert cli_main(["status"]) == 0
+    assert "qmd migrate" not in capsys.readouterr().out
+    assert cli_main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["migrate_notice"] is None
+
+
+def test_status_has_no_migrate_notice_without_legacy_index(cli_env, capsys):
+    store = _open()
+    try:
+        store.delete_collection("lit")
+    finally:
+        store.close()
+    assert not load_config().db_path.exists()
+    assert cli_main(["status"]) == 0
+    assert "qmd migrate" not in capsys.readouterr().out
+
+
+def test_doctor_suggests_migrate_when_store_is_empty_and_legacy_index_exists(cli_env, healthy_models, capsys):
+    _empty_store_with_legacy_index()
+    cli_main(["doctor"])
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if "qmd migrate" in ln]
+    assert len(lines) == 1 and str(load_config().db_path) in lines[0]
+    cli_main(["doctor", "--json"])
+    rep = json.loads(capsys.readouterr().out)
+    for key in ("ok", "db_path", "store_path", "store", "integrity", "llama_server", "embed_model_gguf",
+                "rerank_model_gguf", "daemons"):
+        assert key in rep
+    assert "qmd migrate" in rep["migrate_notice"]

@@ -346,3 +346,84 @@ def test_update_document_fields_copies_title_to_chunk_doc_title(tmp_path: Path):
     assert rows and all(r["doc_title"] == "New Title" and r["citekey"] == "doe2020" for r in rows)
     assert all(r["title"] == "" for r in rows)  # the chunk's own section title is untouched
     assert doc["title"] == "Old Title"
+
+
+def test_open_repairs_an_empty_store_log(tmp_path):
+    """A crash between creating the tables and writing the first log row leaves store_log empty;
+    the next open writes the `create` row so version() and every write work."""
+    path = tmp_path / "qmd.lancedb"
+    Store.open(path).close()
+    store = Store.open(path)
+    store._log_table().delete("true")
+    assert store._log_table().count_rows() == 0
+    store.close()
+
+    store = Store.open(path)
+    try:
+        assert store.version() == 1
+        assert store.list_versions()[-1]["op"] == "create"
+        _add(store, "lit", "x.md", n_chunks=2)
+        assert store.version() == 2
+    finally:
+        store.close()
+
+
+_HOLDER_WAITER = """
+import sys
+from pathlib import Path
+sys.path.insert(0, {tests_dir!r})
+from test_store import _add
+from qmd_next.store import Store
+
+store = Store.open(Path({path!r}))
+_add(store, "lit", "second.md", n_chunks=1)
+store.close()
+print("done", flush=True)
+"""
+
+
+def test_second_writer_says_it_is_waiting_for_the_lock(tmp_path):
+    """A writer that finds the lock held prints one line to stderr, then waits for it."""
+    import fcntl
+    import os
+    import subprocess
+    import sys
+    import time
+
+    path = tmp_path / "qmd.lancedb"
+    Store.open(path).close()
+    fd = os.open(path / ".qmd-write.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    code = _HOLDER_WAITER.format(tests_dir=str(Path(__file__).parent), path=str(path))
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        import selectors
+
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stderr, selectors.EVENT_READ)
+        ready = sel.select(timeout=60)
+        sel.close()
+        assert ready, "the waiting writer printed nothing to stderr"
+        first = proc.stderr.readline()
+        assert first.strip() == "waiting for another qmd write to finish…"
+        time.sleep(0.5)
+        assert proc.poll() is None  # still blocked while the lock is held
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    out, err = proc.communicate(timeout=120)
+    assert proc.returncode == 0, err
+    assert out.strip() == "done"
+    assert "waiting for another qmd write" not in err  # printed once only
+    store = Store.open(path)
+    try:
+        assert store.stats()["documents"] == 1
+    finally:
+        store.close()
+
+
+def test_uncontended_writer_prints_nothing(tmp_path, capsys):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    _add(store, "lit", "x.md", n_chunks=1)
+    store.close()
+    assert "waiting" not in capsys.readouterr().err
