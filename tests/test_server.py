@@ -159,7 +159,7 @@ def test_server_sees_cli_writes_through_its_long_lived_store(client, cli_env, ca
     assert [d["title"] for d in docs] == ["Long Document", "Short", "Third"]
     assert set(docs[0]) == {
         "docid", "rel_path", "title", "citekey", "authors", "year", "source_type", "line_count", "chunks",
-            "label", "meta",
+        "label", "meta",
     }
     assert cli_main(["collection", "remove", "lit"]) == 0
     capsys.readouterr()

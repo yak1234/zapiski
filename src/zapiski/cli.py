@@ -380,7 +380,7 @@ def _cmd_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
         if args.full_path and res.abs_path:
             header_lines = [res.abs_path]
         else:
-            header_lines = [f"{res.file}  {res.docid}{ck_part}", f"Label: {res.label}"]
+            header_lines = [f"{res.file}  {res.docid}{ck_part}"]
             if res.context:
                 header_lines.append(f"Folder Context: {res.context}")
         header_lines.append("---")

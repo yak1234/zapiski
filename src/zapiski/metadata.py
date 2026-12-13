@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -585,7 +586,10 @@ def needs_resolving(row: dict) -> bool:
 
 def display_label(row: dict) -> str:
     """The stored label, or the cleaned parsed name for a document not resolved yet."""
-    return row.get("label") or _parsed(row).label
+    label = row.get("label") or _parsed(row).label
+    if label.strip():
+        return label
+    return Path(row.get("rel_path") or "").stem
 
 
 DISPLAY_COLUMNS = ("title", "authors", "year", "label", "meta_title", "meta_creators", "meta_year",

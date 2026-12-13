@@ -109,8 +109,6 @@ def test_search_json_keys_do_not_change_but_human_output_shows_label(cli_env, ca
 
 def test_get_and_ls_show_label_but_get_json_keys_are_unchanged(cli_env, capsys):
     _label_short(cli_env)
-    assert cli_main(["get", "lit/short.md"]) == 0
-    assert "Beta 1999 — Short" in capsys.readouterr().out
     assert cli_main(["get", "lit/short.md", "--json"]) == 0
     assert set(json.loads(capsys.readouterr().out)) == {
         "docid", "file", "title", "citekey", "context", "line_start", "line_end", "total_lines", "text",
@@ -119,3 +117,19 @@ def test_get_and_ls_show_label_but_get_json_keys_are_unchanged(cli_env, capsys):
     assert "Beta 1999 — Short" in capsys.readouterr().out
     assert cli_main(["ls", "lit", "--json"]) == 0
     assert "label" not in json.loads(capsys.readouterr().out)[0]
+
+
+def test_get_text_header_is_unchanged_and_has_no_label_line(cli_env, capsys):
+    _label_short(cli_env)
+    assert cli_main(["search", "Al-Umma", "--json"]) == 0
+    docid = json.loads(capsys.readouterr().out)[0]["docid"]
+    assert cli_main(["get", f"{docid}:3:1", "--no-line-numbers"]) == 0
+    lines = capsys.readouterr().out.rstrip("\n").split("\n")
+    assert lines == [f"zapiski://lit/short.md  {docid}", "---", "Al-Umma was founded in 1930."]
+    assert not any(l.startswith("Label:") for l in lines)
+
+
+def test_display_label_never_empty():
+    from zapiski.metadata import display_label
+
+    assert display_label({"rel_path": "sub/my-paper.md", "title": "", "authors": None, "year": None}) == "my-paper"
