@@ -32,6 +32,7 @@ import lancedb
 import pyarrow as pa
 
 from .filters import SearchFilters
+from .query_parser import fold_for_index
 
 EMBED_DIM = 768
 RETENTION = timedelta(days=30)
@@ -91,6 +92,12 @@ CHUNKS_SCHEMA = pa.schema(
         pa.field("title", pa.string(), nullable=False),
         pa.field("heading_path", pa.string(), nullable=False),
         pa.field("text", pa.string(), nullable=False),
+        # Search forms of title / heading_path / text (fold_for_index: accents and Arabic marks
+        # removed, lowercased), written by replace_document. The word FTS indexes are on these,
+        # because LanceDB's ascii_folding does not remove Arabic shadda/harakat.
+        pa.field("title_folded", pa.string(), nullable=False),
+        pa.field("heading_path_folded", pa.string(), nullable=False),
+        pa.field("text_folded", pa.string(), nullable=False),
         pa.field("line_start", pa.int64(), nullable=False),
         pa.field("line_end", pa.int64(), nullable=False),
         pa.field("page_num", pa.int64(), nullable=True),
@@ -137,6 +144,9 @@ LOG_SCHEMA = pa.schema(
         *[pa.field(f"{name}_version", pa.int64(), nullable=False) for name in DATA_TABLES],
     ]
 )
+
+# Chunk columns whose folded search copy (`<name>_folded`) the Store computes.
+FOLDED_CHUNK_FIELDS = ("title", "heading_path", "text")
 
 # Chunk fields copied from the parent document row (LanceDB has no joins).
 _DOC_FIELDS_ON_CHUNK = ("doc_key", "docid", "collection", "rel_path", "abs_path", "citekey", "authors", "year")
@@ -290,6 +300,8 @@ class Store:
 
         if any("chunk_id" in c for c in chunks):
             raise ValueError("chunk_id is allocated by the Store; do not pass it in chunk rows")
+        if any(f"{f}_folded" in c for c in chunks for f in FOLDED_CHUNK_FIELDS):
+            raise ValueError("*_folded columns are computed by the Store; do not pass them in chunk rows")
         doc_tbl = _arrow_rows("documents", [{f: doc[f] for f in DOCUMENTS_SCHEMA.names}])
         section_tbl = _arrow_rows("sections", [{**s, "doc_key": key} for s in sections])
 
@@ -301,6 +313,9 @@ class Store:
                 for f in _DOC_FIELDS_ON_CHUNK:
                     row[f] = doc[f]
                 row["doc_title"] = doc["title"]
+                for f in FOLDED_CHUNK_FIELDS:
+                    value = row.get(f)
+                    row[f"{f}_folded"] = fold_for_index(value) if isinstance(value, str) else None
                 chunk_rows.append(row)
             chunk_tbl = _arrow_rows("chunks", chunk_rows)
 

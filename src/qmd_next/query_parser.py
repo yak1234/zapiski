@@ -7,12 +7,23 @@ import unicodedata
 from dataclasses import dataclass, field
 
 
+# Arabic harakat, shadda, sukun, maddah/hamza marks (U+064B-U+065F) and superscript alef (U+0670).
+# unicodedata.combining() already reports all of them as combining; listed explicitly so the
+# Arabic folding does not depend on that.
+_ARABIC_MARKS = frozenset(chr(c) for c in range(0x064B, 0x0660)) | {"\u0670"}
+
+
 def fold_text(text: str) -> str:
-    """Fold Unicode diacritics and typographic quotes/dashes for matching."""
+    """Fold Unicode diacritics (Latin accents, Arabic marks) and typographic quotes/dashes for matching."""
     text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2014", "-").replace("\u2013", "-")
     nfkd = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch) and ch not in _ARABIC_MARKS)
+
+
+def fold_for_index(text: str) -> str:
+    """Search form of a stored text: folded and lowercased (the `*_folded` chunk columns)."""
+    return fold_text(text).lower()
 
 
 _TOKEN_RE = re.compile(r'"([^"]+)"|(\S+)')
@@ -168,6 +179,125 @@ def build_trigram_match(terms: list[str]) -> str | None:
         # Prefer chunks matching the two most distinctive terms, or fall back to OR
         return " OR ".join(usable[:5])
     return usable[0]
+
+
+@dataclass
+class QueryPlan:
+    """Backend-neutral keyword query. Every string is diacritic-folded and lowercased.
+
+    terms / phrases / prefixes must all match (strict pass); relaxed_terms are the any-term
+    pass (single words or space-joined phrases); excluded / excluded_prefixes must not match.
+    """
+
+    terms: list[str]
+    phrases: list[str]              # space-joined multi-word phrases
+    excluded: list[str]             # words or space-joined phrases
+    highlight_terms: list[str]
+    fuzzy_terms: list[str]          # >=4 chars, not stop words: typo pass
+    prefixes: list[str] = field(default_factory=list)
+    excluded_prefixes: list[str] = field(default_factory=list)
+    relaxed_terms: list[str] = field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.terms or self.phrases or self.prefixes)
+
+
+def _dedup(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def build_query_plan(raw_query: str) -> QueryPlan:
+    """Parse arbitrary user text into a QueryPlan, with the same rules as `build_fts_query`.
+
+    Junk input (punctuation, quotes, stop words or negations only) gives an empty plan.
+    Unlike `build_fts_query`, no term list is capped.
+    """
+    empty = QueryPlan([], [], [], [], [])
+    raw = fold_text(raw_query).strip()
+    if not raw:
+        return empty
+
+    terms: list[str] = []
+    phrases: list[str] = []
+    prefixes: list[str] = []
+    excluded: list[str] = []
+    excluded_prefixes: list[str] = []
+    relaxed: list[str] = []
+    highlight: list[str] = []
+    fuzzy: list[str] = []
+
+    def add_positive(words: list[str], prefix: bool = False) -> None:
+        if len(words) > 1:
+            phrases.append(" ".join(words))
+        elif prefix:
+            prefixes.append(words[0])
+        else:
+            terms.append(words[0])
+
+    for m in _TOKEN_RE.finditer(raw):
+        quoted, bare = m.group(1), m.group(2)
+        if quoted is not None:
+            words = _fts_words(quoted)
+            if not words:
+                continue
+            add_positive(words)
+            relaxed.append(" ".join(words))
+            highlight.extend(words)
+            fuzzy.extend(w for w in words if len(w) >= 4 and w not in _STOPWORDS)
+            continue
+
+        assert bare is not None
+        if bare.upper() in ("AND", "OR", "NOT", "NEAR"):
+            continue
+
+        is_neg = bare.startswith("-") and len(bare) > 1
+        token = bare[1:] if is_neg else bare
+        is_prefix = token.endswith("*") and len(token) > 2
+        if is_prefix:
+            token = token[:-1]
+
+        elision_parts = re.split(r"['\u2019]", token)
+        if len(elision_parts) >= 2 and len(elision_parts[0]) <= 2 and len(elision_parts[-1]) >= 3:
+            words = _fts_words(elision_parts[-1])
+        else:
+            words = _fts_words(token)
+        if not words:
+            continue
+        # A prefix marker only applies to a single word (FTS5 quoted a phrase without it).
+        prefix = is_prefix and len(words) == 1
+
+        if is_neg:
+            (excluded_prefixes if prefix else excluded).append(" ".join(words))
+            continue
+
+        add_positive(words, prefix=prefix)
+        for w in words:
+            highlight.append(w)
+            if len(w) >= 3 and w not in _STOPWORDS:
+                relaxed.append(w)
+            if len(w) >= 4 and w not in _STOPWORDS:
+                fuzzy.append(w)
+        if len(words) > 1:
+            relaxed.append(" ".join(words))
+
+    terms = _dedup(terms)
+    phrases = _dedup(phrases)
+    prefixes = _dedup(prefixes)
+    # Stop words alone carry no search intent (and FTS5 needed a real term): empty plan.
+    if not phrases and not prefixes and all(t in _STOPWORDS for t in terms):
+        return empty
+
+    return QueryPlan(
+        terms=terms,
+        phrases=phrases,
+        excluded=_dedup(excluded),
+        highlight_terms=_dedup(highlight),
+        fuzzy_terms=_dedup(fuzzy),
+        prefixes=prefixes,
+        excluded_prefixes=_dedup(excluded_prefixes),
+        relaxed_terms=_dedup(relaxed),
+    )
 
 
 @dataclass
