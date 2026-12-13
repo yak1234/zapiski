@@ -188,3 +188,25 @@ def test_embed_missing_rejects_vectors_of_the_wrong_dimension(tmp_path, monkeypa
     with pytest.raises(ValueError, match="768"):
         embed_missing(store, cfg, quiet=True)
     assert store.stats()["embedded_chunks"] == 0
+
+
+def test_embed_failure_error_survives_failing_maintenance(tmp_path, monkeypatch, capsys):
+    from qmd_next import indexer
+    from qmd_next.store import EMBED_DIM
+
+    cfg, store = _synced_store(
+        tmp_path, {"a.md": "# A\n\nshort\n\n# B\n\n" + ("long " * 400) + "\n"}
+    )
+    long_cid = next(r["chunk_id"] for r in store._rows("chunks", columns=["chunk_id", "text"]) if "long long" in r["text"])
+    monkeypatch.setattr(LlamaDaemonManager, "ensure_running", lambda self, role: tmp_path / "embed.sock")
+    monkeypatch.setattr(daemon_mod, "_unix_request", FakeServer(max_chars=500, dim=EMBED_DIM))
+
+    def broken(store):
+        raise RuntimeError("maintenance broke")
+
+    monkeypatch.setattr(indexer, "_maintain", broken)
+    # batch_size=1: the short chunk is written first, so maintenance runs while the error propagates.
+    with pytest.raises(DaemonError) as exc:
+        indexer.embed_missing(store, cfg, quiet=True, batch_size=1)
+    assert f"chunk {long_cid}" in str(exc.value)
+    assert "maintenance broke" in capsys.readouterr().err

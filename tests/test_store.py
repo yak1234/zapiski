@@ -132,7 +132,19 @@ def test_delete_collection_leaves_nothing(tmp_path):
     _add(store, "a", "two.md")
     _add(store, "b", "three.md")
     store.add_bib_entries([{"collection": "a", "citekey": "k1", "title": "T", "authors": "", "year": "", "entry_type": "misc"}])
+    from qmd_next import lexical
+    from qmd_next.store import EMBED_DIM
+
+    ids = sorted(store._column("chunks", "chunk_id"))
+    store.set_vectors(ids, [[1.0] * EMBED_DIM] * len(ids), "m")
+    lexical.ensure_indexes(store)
+    assert lexical.bm25_candidates(store, "chunk text", SearchFilters(collections=["a"]))[0]
     assert store.delete_collection("a") == 2
+    assert lexical.bm25_candidates(store, "chunk text", SearchFilters(collections=["a"]))[0] == []
+    bm25_all = lexical.bm25_candidates(store, "chunk text", SearchFilters())[0]
+    assert {store.chunks_by_ids([c for c, _ in bm25_all])[c]["collection"] for c, _ in bm25_all} == {"b"}
+    vec_hits = store._table("chunks").search([1.0] * EMBED_DIM).limit(100).to_arrow().to_pylist()
+    assert len(vec_hits) == 3 and {h["collection"] for h in vec_hits} == {"b"}
     assert store.stats(["a"])["chunks"] == 0
     assert store.stats(["a"])["documents"] == 0
     assert store.stats(["b"])["chunks"] == 3

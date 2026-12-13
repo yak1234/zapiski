@@ -140,9 +140,31 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
     report.scanned = len(discovered)
     seen_paths: set[str] = set()
 
+    # Files that map to one stable doc key (x.md and x.txt under a custom pattern) would overwrite
+    # each other. None of them is written; an existing row for the key is left as it is.
+    by_key: dict[str, list[str]] = {}
+    for rel_path, _abs, _src in discovered:
+        by_key.setdefault(stable_doc_key(col.name, rel_path), []).append(rel_path)
+    collided: set[str] = set()
+    collided_keys: set[str] = set()
+    for key, paths in by_key.items():
+        if len(paths) > 1:
+            msg = (
+                f"{', '.join(paths)}: these files share the document key {key!r}; none of them was "
+                "indexed. Rename one, or narrow the collection pattern."
+            )
+            report.errors.append(msg)
+            if not quiet:
+                print(f"[qmd] error: {msg}", file=sys.stderr)
+            collided.update(paths)
+            collided_keys.add(key)
+            seen_paths.update(paths)
+
     existing_rows = {r["rel_path"]: r for r in store.documents(col.name, columns=_PREV_COLUMNS)}
 
     for rel_path, abs_path, source_type in discovered:
+        if rel_path in collided:
+            continue
         seen_paths.add(rel_path)
         try:
             st = abs_path.stat()
@@ -268,7 +290,7 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
     # Remove deleted files cleanly (documents, sections, chunks and their vectors). A row whose
     # doc_key was just rewritten under another rel_path (x.pdf -> x.md) is already gone.
     for rel_path, prev in existing_rows.items():
-        if rel_path not in seen_paths:
+        if rel_path not in seen_paths and prev["doc_key"] not in collided_keys:
             current = store.document_by_key(prev["doc_key"])
             if current is not None and current["rel_path"] == rel_path:
                 store.delete_document(prev["doc_key"])
@@ -402,10 +424,19 @@ def embed_missing(
             if show_progress:
                 pct = 100.0 * done / total
                 print(f"\r[qmd] embedding {done}/{total} chunks ({pct:.1f}%)...", end="", file=sys.stderr, flush=True)
-    finally:
+    except BaseException:
+        # The original error (e.g. the DaemonError naming the chunk) is what the caller sees; a
+        # maintenance failure while it propagates is printed, not raised in its place.
         if embedded:
-            with store.writing():
-                _maintain(store)
+            try:
+                with store.writing():
+                    _maintain(store)
+            except Exception as maint_exc:
+                print(f"[qmd] error: store maintenance after a failed embed also failed: {maint_exc}", file=sys.stderr)
+        raise
+    if embedded:
+        with store.writing():
+            _maintain(store)
 
     if show_progress:
         print(f"\r[qmd] embedded {embedded}/{total} chunks in {time.time() - t0:.1f}s.          ", file=sys.stderr)

@@ -177,6 +177,56 @@ def test_reconverted_pdf_to_md_keeps_docid(tmp_path: Path):
     assert store.integrity()["ok"] is True
 
 
+def test_doc_key_collision_is_an_error_and_writes_nothing(tmp_path: Path, capsys):
+    col_dir = tmp_path / "docs"
+    col_dir.mkdir()
+    (col_dir / "x.md").write_text("# X md\n\nmarkdown body alpha\n", encoding="utf-8")
+    col = CollectionConfig(name="lit", path=col_dir, pattern="**/*", include_pdf=False)
+    store = Store.open(tmp_path / "qmd.lancedb")
+    sync_collection(store, col, quiet=True)
+    stored = store.document_by_key(stable_doc_key("lit", "x.md"))
+    chunks_before = _chunks(store)
+
+    # x.txt maps to the same key lit/x: neither file is written, the stored row stays.
+    (col_dir / "x.txt").write_text("# X txt\n\ntext body beta\n", encoding="utf-8")
+    for run in range(2):
+        v = store.version()
+        rep = sync_collection(store, col, quiet=False)
+        assert len(rep.errors) == 1
+        assert "x.md" in rep.errors[0] and "x.txt" in rep.errors[0]
+        assert "x.md" in capsys.readouterr().err
+        assert rep.added == 0 and rep.updated == 0 and rep.removed == 0
+        assert store.document_by_key(stable_doc_key("lit", "x.md")) == stored
+        assert _chunks(store) == chunks_before
+        if run == 1:
+            assert store.version() == v
+
+    rep = sync_collection(store, col, quiet=True)
+    assert capsys.readouterr().err == ""
+
+
+def test_doc_key_collision_keeps_stored_row_of_another_rel_path(tmp_path: Path):
+    col_dir = tmp_path / "docs"
+    col_dir.mkdir()
+    old = col_dir / "x.markdown"
+    old.write_text("# X\n\nold body\n", encoding="utf-8")
+    col = CollectionConfig(name="lit", path=col_dir, pattern="**/*", include_pdf=False)
+    store = Store.open(tmp_path / "qmd.lancedb")
+    sync_collection(store, col, quiet=True)
+    stored = store.document_by_key(stable_doc_key("lit", "x.md"))
+    assert stored["rel_path"] == "x.markdown"
+
+    # The stored file goes away while two new files claim its key: the stored row is left alone.
+    old.unlink()
+    (col_dir / "x.md").write_text("# X md\n\nalpha\n", encoding="utf-8")
+    (col_dir / "x.txt").write_text("# X txt\n\nbeta\n", encoding="utf-8")
+    v = store.version()
+    rep = sync_collection(store, col, quiet=True)
+    assert len(rep.errors) == 1 and rep.removed == 0
+    assert store.document_by_key(stable_doc_key("lit", "x.md")) == stored
+    assert store.version() == v
+
+
 def test_removed_file_removed_from_store(tmp_path: Path):
     col_dir = tmp_path / "docs"
     col_dir.mkdir()
