@@ -10,8 +10,10 @@ import json
 import shutil
 import sys
 import time
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from . import __version__
 from .config import (
@@ -22,8 +24,8 @@ from .config import (
     resolve_gguf_path,
     save_config,
 )
-from .daemon import DaemonError, LlamaDaemonManager
-from .db import check_integrity, connect, delete_document, rebuild_fts, stats
+from . import lexical
+from .daemon import DaemonError, LlamaDaemonManager, gguf_embedding_length
 from .indexer import embed_missing, sync_all
 from .query_parser import parse_structured_query
 from .search import (
@@ -34,6 +36,16 @@ from .search import (
     search_hybrid,
     search_vector,
 )
+from .store import Store
+
+
+@contextmanager
+def _open_store(cfg: QmdConfig) -> Iterator[Store]:
+    store = Store.open(cfg.store_path)
+    try:
+        yield store
+    finally:
+        store.close()
 
 
 def _format_anchor(hit: SearchHit) -> str:
@@ -260,14 +272,14 @@ def _cmd_search(cfg: QmdConfig, args: argparse.Namespace) -> int:
     if not query:
         print("Error: search requires a non-empty query.", file=sys.stderr)
         return 2
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         filters = _build_filters(cfg, args)
-        hits = search_bm25(con, cfg, query, filters, limit=args.limit)
+        hits = search_bm25(store, cfg, query, filters, limit=args.limit)
         print(_render_output(hits, args))
         return 0
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_vsearch(cfg: QmdConfig, args: argparse.Namespace) -> int:
@@ -275,17 +287,17 @@ def _cmd_vsearch(cfg: QmdConfig, args: argparse.Namespace) -> int:
     if not query:
         print("Error: vsearch requires a non-empty query.", file=sys.stderr)
         return 2
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         filters = _build_filters(cfg, args)
-        hits = search_vector(con, cfg, query, filters, limit=args.limit)
+        hits = search_vector(store, cfg, query, filters, limit=args.limit)
         print(_render_output(hits, args))
         return 0
     except DaemonError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_query(cfg: QmdConfig, args: argparse.Namespace) -> int:
@@ -301,34 +313,34 @@ def _cmd_query(cfg: QmdConfig, args: argparse.Namespace) -> int:
         print("Error: query requires a query string or at least one of --lex / --vec / --hyde.", file=sys.stderr)
         return 2
 
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         filters = _build_filters(cfg, args)
         mode = args.mode
         if mode == "bm25":
-            hits = search_bm25(con, cfg, sq.lex_queries[0] if sq.lex_queries else sq.raw, filters, limit=args.limit)
+            hits = search_bm25(store, cfg, sq.lex_queries[0] if sq.lex_queries else sq.raw, filters, limit=args.limit)
         elif mode == "fuzzy":
             filters.fuzzy = True
-            hits = search_bm25(con, cfg, sq.lex_queries[0] if sq.lex_queries else sq.raw, filters, limit=args.limit)
+            hits = search_bm25(store, cfg, sq.lex_queries[0] if sq.lex_queries else sq.raw, filters, limit=args.limit)
         elif mode == "vec":
-            hits = search_vector(con, cfg, sq.vec_queries[0] if sq.vec_queries else sq.raw, filters, limit=args.limit)
+            hits = search_vector(store, cfg, sq.vec_queries[0] if sq.vec_queries else sq.raw, filters, limit=args.limit)
         else:
-            hits = search_hybrid(con, cfg, sq, filters, limit=args.limit)
+            hits = search_hybrid(store, cfg, sq, filters, limit=args.limit)
         print(_render_output(hits, args))
         return 0
     except DaemonError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         cols = infer_default_collections(cfg, args.collection) if args.collection else None
         res = get_document_passage(
-            con,
+            store,
             cfg,
             args.target,
             from_line=args.from_line,
@@ -379,22 +391,21 @@ def _cmd_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
         print("\n".join(header_lines) + "\n" + body)
         return 0
     finally:
-        con.close()
+        store.close()
 
 
 def _number_lines(text: str, start: int = 1) -> str:
     return "\n".join(f"{start + i}: {ln}" for i, ln in enumerate(text.split("\n")))
 
 
-def _multi_get_targets(con, pattern: str) -> list[str]:
+def _multi_get_targets(store, pattern: str) -> list[str]:
     pattern = pattern.strip()
     if "," in pattern and not any(ch in pattern for ch in "*?[]"):
         return [t.strip() for t in pattern.split(",") if t.strip()]
     if not any(ch in pattern for ch in "*?[]"):
         return [pattern]
     targets = []
-    rows = con.execute("SELECT collection, rel_path FROM documents ORDER BY collection, rel_path").fetchall()
-    for r in rows:
+    for r in store.documents(columns=["collection", "rel_path"]):
         full_p = f"{r['collection']}/{r['rel_path']}"
         if fnmatch.fnmatch(r["rel_path"], pattern) or fnmatch.fnmatch(full_p, pattern):
             targets.append(f"qmd://{full_p}")
@@ -402,7 +413,7 @@ def _multi_get_targets(con, pattern: str) -> list[str]:
 
 
 def collect_documents(
-    con,
+    store,
     cfg: QmdConfig,
     pattern: str,
     *,
@@ -414,8 +425,8 @@ def collect_documents(
     a line limit appends `[... truncated N more lines]`, a byte limit marks the document skipped."""
     docs: list[dict] = []
     errors: list[str] = []
-    for tgt in _multi_get_targets(con, pattern):
-        res = get_document_passage(con, cfg, tgt, full=True)
+    for tgt in _multi_get_targets(store, pattern):
+        res = get_document_passage(store, cfg, tgt, full=True)
         if res is None:
             errors.append(f"Document not found: {tgt}")
             continue
@@ -447,10 +458,10 @@ def collect_documents(
 
 
 def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         docs, errors = collect_documents(
-            con,
+            store,
             cfg,
             args.pattern,
             max_lines=args.lines,
@@ -533,15 +544,15 @@ def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
         print("\n\n".join(blocks))
         return 0
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_ls(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         target = (args.path or "").strip()
         if not target:
-            st = stats(con)
+            st = store.stats()
             if args.json_out:
                 print(json.dumps(st["collections"], ensure_ascii=False, indent=2))
                 return 0
@@ -561,22 +572,26 @@ def _cmd_ls(cfg: QmdConfig, args: argparse.Namespace) -> int:
         else:
             col_name, prefix = target, ""
 
-        rows = con.execute(
-            """
-            SELECT d.docid_short, d.rel_path, d.title, d.citekey, d.source_type, d.line_count,
-                   COUNT(c.chunk_id) AS chunks
-            FROM documents d
-            LEFT JOIN chunks c ON c.doc_id = d.doc_id
-            WHERE d.collection = ?
-            GROUP BY d.doc_id
-            ORDER BY d.rel_path
-            """,
-            (col_name,),
-        ).fetchall()
+        counts = store.chunk_counts(col_name)
+        docs = store.documents(
+            col_name, ["doc_key", "docid", "rel_path", "title", "citekey", "source_type", "line_count"]
+        )
+        rows = [
+            {
+                "docid_short": d["docid"],
+                "rel_path": d["rel_path"],
+                "title": d["title"],
+                "citekey": d["citekey"],
+                "source_type": d["source_type"],
+                "line_count": d["line_count"],
+                "chunks": counts.get(d["doc_key"], 0),
+            }
+            for d in docs
+        ]
 
         filtered = [r for r in rows if not prefix or r["rel_path"].startswith(prefix)]
         if args.json_out:
-            print(json.dumps([dict(r) for r in filtered], ensure_ascii=False, indent=2))
+            print(json.dumps(filtered, ensure_ascii=False, indent=2))
             return 0
         for r in filtered:
             ck = f"[{r['citekey']}]" if r["citekey"] else ""
@@ -586,14 +601,14 @@ def _cmd_ls(cfg: QmdConfig, args: argparse.Namespace) -> int:
             )
         return 0
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_update(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
         cols = args.collection or None
-        reports = sync_all(con, cfg, collections=cols, force=args.force, quiet=args.quiet)
+        reports = sync_all(store, cfg, collections=cols, force=args.force, quiet=args.quiet)
         payload = [
             {
                 "collection": r.collection,
@@ -610,7 +625,7 @@ def _cmd_update(cfg: QmdConfig, args: argparse.Namespace) -> int:
 
         emb_rep = None
         if args.embed:
-            emb_rep = embed_missing(con, cfg, collections=cols, force=False, quiet=args.quiet)
+            emb_rep = embed_missing(store, cfg, collections=cols, force=False, quiet=args.quiet)
 
         if args.json_out:
             out: dict[str, object] = {"sync": payload}
@@ -635,13 +650,13 @@ def _cmd_update(cfg: QmdConfig, args: argparse.Namespace) -> int:
                 )
         return 0
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_embed(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
+    store = Store.open(cfg.store_path)
     try:
-        rep = embed_missing(con, cfg, collections=args.collection or None, force=args.force, quiet=args.quiet)
+        rep = embed_missing(store, cfg, collections=args.collection or None, force=args.force, quiet=args.quiet)
         if args.json_out:
             print(
                 json.dumps(
@@ -662,7 +677,7 @@ def _cmd_embed(cfg: QmdConfig, args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     finally:
-        con.close()
+        store.close()
 
 
 def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
@@ -716,35 +731,30 @@ def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
         if args.name not in cfg.collections:
             print(f"Collection not found: {args.name}", file=sys.stderr)
             return 1
+        with _open_store(cfg) as store:
+            removed = store.delete_collection(args.name)
         del cfg.collections[args.name]
         save_config(cfg)
-        con = connect(cfg.db_path)
-        try:
-            doc_ids = [r["doc_id"] for r in con.execute("SELECT doc_id FROM documents WHERE collection = ?", (args.name,)).fetchall()]
-            with con:
-                for did in doc_ids:
-                    delete_document(con, did)
-                con.execute("DELETE FROM bib_entries WHERE collection = ?", (args.name,))
-        finally:
-            con.close()
-        print(f"Removed collection '{args.name}' and {len(doc_ids)} indexed documents.")
+        print(f"Removed collection '{args.name}' and {removed} indexed documents.")
         return 0
 
     if sub == "rename":
         if args.old_name not in cfg.collections:
             print(f"Collection not found: {args.old_name}", file=sys.stderr)
             return 1
+        if args.new_name in cfg.collections:
+            print(f"Collection already exists: {args.new_name}", file=sys.stderr)
+            return 1
+        try:
+            with _open_store(cfg) as store:
+                store.rename_collection(args.old_name, args.new_name)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         col = cfg.collections.pop(args.old_name)
         col.name = args.new_name
         cfg.collections[args.new_name] = col
         save_config(cfg)
-        con = connect(cfg.db_path)
-        try:
-            with con:
-                con.execute("UPDATE documents SET collection = ? WHERE collection = ?", (args.new_name, args.old_name))
-                con.execute("UPDATE bib_entries SET collection = ? WHERE collection = ?", (args.new_name, args.old_name))
-        finally:
-            con.close()
         print(f"Renamed collection '{args.old_name}' -> '{args.new_name}'.")
         return 0
 
@@ -805,125 +815,215 @@ def _cmd_init(args: argparse.Namespace) -> int:
     col_name = args.name or col_dir.name
     cfg = load_config(cwd=root)
     cfg.config_path = qmd_dir / "config.yml"
-    cfg.db_path = qmd_dir / "index.sqlite"
+    cfg.db_path = qmd_dir / "index.sqlite"  # legacy SQLite path; only migration reads it
+    cfg.store_path = qmd_dir / "qmd.lancedb"
     cfg.collections[col_name] = CollectionConfig(name=col_name, path=col_dir)
     save_config(cfg)
-    con = connect(cfg.db_path)
-    con.close()
+    Store.open(cfg.store_path).close()
     print(f"Initialized project-local QMD index at {qmd_dir} (collection '{col_name}' -> {col_dir}).")
     return 0
 
 
 def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
-    try:
-        st = stats(con)
-        integ = check_integrity(con)
-        dm = LlamaDaemonManager(cfg)
-        dstat = [
-            {
-                "role": s.role,
-                "running": s.running,
-                "healthy": s.healthy,
-                "pid": s.pid,
-                "socket": s.socket,
-                "model_path": s.model_path,
-            }
-            for s in dm.status()
-        ]
-        out = {
-            "version": __version__,
-            "scope": "project-local" if cfg.is_project_local else "global",
-            "config_path": str(cfg.config_path),
-            "db_path": str(cfg.db_path),
-            "db_size_mb": round(cfg.db_path.stat().st_size / (1024 * 1024), 2) if cfg.db_path.exists() else 0.0,
-            "stats": st,
-            "integrity_ok": integ["ok"],
-            "orphans": {
-                "chunks": integ["orphan_chunks"],
-                "embeddings": integ["orphan_embeddings"],
-                "sections": integ["orphan_sections"],
-            },
-            "daemons": dstat,
+    with _open_store(cfg) as store:
+        st = store.stats()
+        integ = store.integrity()
+        store_version = store.version()
+        size_mb = round(store.size_bytes() / (1024 * 1024), 2)
+    dm = LlamaDaemonManager(cfg)
+    dstat = [
+        {
+            "role": s.role,
+            "running": s.running,
+            "healthy": s.healthy,
+            "pid": s.pid,
+            "socket": s.socket,
+            "model_path": s.model_path,
         }
-        if args.json_out:
-            print(json.dumps(out, ensure_ascii=False, indent=2))
-            return 0
-
-        print(f"qmd-next v{__version__} ({out['scope']})")
-        print(f"  Config : {cfg.config_path}")
-        print(f"  Index  : {cfg.db_path} ({out['db_size_mb']} MB)")
-        print(
-            f"  Totals : {st['documents']} docs, {st['chunks']} chunks "
-            f"({st['embedded_chunks']} embedded, {st['unembedded_chunks']} pending), "
-            f"{st['linked_citekeys']} BibTeX-linked"
-        )
-        print(f"  Kinds  : {st['by_kind']}")
-        print(
-            f"  Health : {'OK' if integ['ok'] else 'NEEDS REPAIR'} "
-            f"(orphans: {integ['orphan_chunks']} chunks / {integ['orphan_embeddings']} embeddings)"
-        )
-        for d in dstat:
-            state = f"warm (pid {d['pid']})" if d["healthy"] else ("starting/unhealthy" if d["running"] else "idle")
-            print(f"  Daemon : {d['role']:<7} {state}")
+        for s in dm.status()
+    ]
+    out = {
+        "version": __version__,
+        "scope": "project-local" if cfg.is_project_local else "global",
+        "config_path": str(cfg.config_path),
+        "db_path": str(cfg.store_path),
+        "store_path": str(cfg.store_path),
+        "store_version": store_version,
+        "db_size_mb": size_mb,
+        "stats": st,
+        "integrity_ok": integ["ok"],
+        "orphans": {
+            "chunks": integ["orphan_chunks"],
+            "embeddings": integ["orphan_embeddings"],
+            "sections": integ["orphan_sections"],
+        },
+        "daemons": dstat,
+    }
+    if args.json_out:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
+
+    print(f"qmd-next v{__version__} ({out['scope']})")
+    print(f"  Config : {cfg.config_path}")
+    print(f"  Index  : {cfg.store_path} ({size_mb} MB)")
+    print(f"  Version: {store_version} (store version; `qmd versions` lists them)")
+    print(
+        f"  Totals : {st['documents']} docs, {st['chunks']} chunks "
+        f"({st['embedded_chunks']} embedded, {st['unembedded_chunks']} pending), "
+        f"{st['linked_citekeys']} BibTeX-linked"
+    )
+    print(f"  Kinds  : {st['by_kind']}")
+    print(
+        f"  Health : {'OK' if integ['ok'] else 'NEEDS REPAIR'} "
+        f"(orphans: {integ['orphan_chunks']} chunks / {integ['orphan_sections']} sections)"
+    )
+    for d in dstat:
+        state = f"warm (pid {d['pid']})" if d["healthy"] else ("starting/unhealthy" if d["running"] else "idle")
+        print(f"  Daemon : {d['role']:<7} {state}")
+    return 0
+
+
+def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
+    """Doctor checks on the store: it exists and opens, the FTS indexes exist, the vector dim
+    matches the embedding model. Never creates a store."""
+    check: dict[str, object] = {
+        "opens": False,
+        "error": None,
+        "fts_expected": list(lexical.INDEX_NAMES),
+        "fts_missing": list(lexical.INDEX_NAMES),
+        "fts_rebuilt": False,
+        "vector_dim": None,
+        "model_dim": None,
+        "model_dim_error": None,
+        "dim_ok": False,
+        "integrity": None,
+    }
+    if not cfg.store_path.is_dir():
+        check["error"] = f"store {cfg.store_path} does not exist (run `qmd update` to create it)"
+        return check
+    try:
+        store = Store.open(cfg.store_path)
+    except Exception as exc:  # reported, not swallowed: doctor prints it and exits non-zero
+        check["error"] = f"{type(exc).__name__}: {exc}"
+        return check
+    try:
+        check["opens"] = True
+        missing = sorted(set(lexical.INDEX_NAMES) - set(store.index_names()))
+        if missing and fix:
+            lexical.ensure_indexes(store)
+            check["fts_rebuilt"] = True
+            missing = sorted(set(lexical.INDEX_NAMES) - set(store.index_names()))
+        check["fts_missing"] = missing
+        check["vector_dim"] = store.vector_dim()
+        check["integrity"] = store.integrity()
     finally:
-        con.close()
+        store.close()
+    emb_gguf = resolve_gguf_path(cfg.embed_model, cfg.models_dir)
+    if emb_gguf is None:
+        check["model_dim_error"] = f"embedding model GGUF not found ({cfg.embed_model})"
+    else:
+        try:
+            check["model_dim"] = gguf_embedding_length(emb_gguf)
+        except (OSError, ValueError) as exc:
+            check["model_dim_error"] = str(exc)
+    check["dim_ok"] = check["model_dim"] is not None and check["model_dim"] == check["vector_dim"]
+    return check
 
 
 def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
-    try:
-        integ = check_integrity(con)
-        if args.fix and not integ["fts_ok"]:
-            rebuild_fts(con)
-            integ = check_integrity(con)
-        llama_bin = shutil.which("llama-server")
-        emb_gguf = resolve_gguf_path(cfg.embed_model, cfg.models_dir)
-        rer_gguf = resolve_gguf_path(cfg.rerank_model, cfg.models_dir)
-        dm = LlamaDaemonManager(cfg)
-        dstat = [
-            {"role": s.role, "running": s.running, "healthy": s.healthy, "pid": s.pid}
-            for s in dm.status()
-        ]
-        report = {
-            "ok": bool(integ["ok"] and llama_bin and emb_gguf and rer_gguf),
-            "db_path": str(cfg.db_path),
-            "integrity": integ,
-            "llama_server": llama_bin,
-            "embed_model_gguf": str(emb_gguf) if emb_gguf else None,
-            "rerank_model_gguf": str(rer_gguf) if rer_gguf else None,
-            "daemons": dstat,
-        }
-        if args.json_out:
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-        else:
-            print(f"Database integrity : {'OK' if integ['ok'] else 'FAILED'} ({cfg.db_path})")
-            print(f"  FTS5 check       : {'OK' if integ['fts_ok'] else integ['fts_error']}")
-            print(f"  Orphans          : chunks={integ['orphan_chunks']} embeddings={integ['orphan_embeddings']} sections={integ['orphan_sections']}")
-            print(f"llama-server       : {llama_bin or 'MISSING'}")
-            print(f"Embed GGUF         : {emb_gguf or 'MISSING'}")
-            print(f"Rerank GGUF        : {rer_gguf or 'MISSING'}")
-            for d in dstat:
-                print(f"Daemon ({d['role']})   : {'healthy' if d['healthy'] else ('running' if d['running'] else 'stopped')}")
+    sc = _store_check(cfg, args.fix)
+    integ = sc["integrity"] or {}
+    store_ok = bool(sc["opens"] and not sc["fts_missing"] and sc["dim_ok"] and integ.get("ok"))
+    llama_bin = shutil.which("llama-server")
+    emb_gguf = resolve_gguf_path(cfg.embed_model, cfg.models_dir)
+    rer_gguf = resolve_gguf_path(cfg.rerank_model, cfg.models_dir)
+    dm = LlamaDaemonManager(cfg)
+    dstat = [
+        {"role": s.role, "running": s.running, "healthy": s.healthy, "pid": s.pid}
+        for s in dm.status()
+    ]
+    report = {
+        "ok": bool(store_ok and llama_bin and emb_gguf and rer_gguf),
+        "db_path": str(cfg.store_path),
+        "store_path": str(cfg.store_path),
+        "store": sc,
+        "integrity": integ,
+        "llama_server": llama_bin,
+        "embed_model_gguf": str(emb_gguf) if emb_gguf else None,
+        "rerank_model_gguf": str(rer_gguf) if rer_gguf else None,
+        "daemons": dstat,
+    }
+    if args.json_out:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ok"] else 1
-    finally:
-        con.close()
+
+    if not sc["opens"]:
+        print(f"Store              : FAILED ({sc['error']})")
+    else:
+        print(f"Store              : OK ({cfg.store_path})")
+        missing = sc["fts_missing"]
+        fts = "OK" if not missing else f"MISSING {', '.join(missing)} (run `qmd doctor --fix`)"
+        if sc["fts_rebuilt"]:
+            fts += " (rebuilt)"
+        print(f"  FTS indexes      : {fts}")
+        if sc["dim_ok"]:
+            print(f"  Vector dim       : OK ({sc['vector_dim']})")
+        elif sc["model_dim"] is None:
+            print(f"  Vector dim       : UNKNOWN (store {sc['vector_dim']}; {sc['model_dim_error']})")
+        else:
+            print(
+                f"  Vector dim       : MISMATCH (store holds {sc['vector_dim']}, "
+                f"embedding model {cfg.embed_model} gives {sc['model_dim']})"
+            )
+        print(
+            f"  Integrity        : {'OK' if integ.get('ok') else 'FAILED'} "
+            f"(orphans: chunks={integ.get('orphan_chunks')} sections={integ.get('orphan_sections')})"
+        )
+    print(f"llama-server       : {llama_bin or 'MISSING'}")
+    print(f"Embed GGUF         : {emb_gguf or 'MISSING'}")
+    print(f"Rerank GGUF        : {rer_gguf or 'MISSING'}")
+    for d in dstat:
+        print(f"Daemon ({d['role']})   : {'healthy' if d['healthy'] else ('running' if d['running'] else 'stopped')}")
+    return 0 if report["ok"] else 1
 
 
 def _cmd_cleanup(cfg: QmdConfig, args: argparse.Namespace) -> int:
-    con = connect(cfg.db_path)
-    try:
-        con.execute("PRAGMA optimize;")
-        con.execute("VACUUM;")
-        integ = check_integrity(con)
-        print(
-            f"Cleaned and vacuumed {cfg.db_path}. "
-            f"Orphans: {integ['orphan_chunks']} chunks, {integ['orphan_embeddings']} embeddings."
-        )
+    with _open_store(cfg) as store:
+        before = store.size_bytes()
+        store.optimize()
+        after = store.size_bytes()
+        integ = store.integrity()
+    print(
+        f"Optimized {cfg.store_path} ({before / 2**20:.2f} MB -> {after / 2**20:.2f} MB; "
+        f"untagged versions older than 30 days pruned). "
+        f"Orphans: {integ['orphan_chunks']} chunks, {integ['orphan_sections']} sections."
+    )
+    return 0
+
+
+def _cmd_versions(cfg: QmdConfig, args: argparse.Namespace) -> int:
+    with _open_store(cfg) as store:
+        if args.restore is not None:
+            try:
+                store.restore(args.restore)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            st = store.stats()
+            print(
+                f"Restored the store to version {args.restore}; recorded as new version {store.version()} "
+                f"({st['documents']} docs, {st['chunks']} chunks, {st['embedded_chunks']} embedded)."
+            )
+            return 0
+        rows = store.list_versions()
+    if args.json_out:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
         return 0
-    finally:
-        con.close()
+    print(f"{'version':>7}  {'timestamp':<19}  {'operation':<20}  tags")
+    for r in rows:
+        ts = datetime.fromtimestamp(r["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"{r['version']:>7}  {ts:<19}  {r['op']:<20}  {', '.join(r['tags'])}")
+    return 0
 
 
 def _cmd_daemon(cfg: QmdConfig, args: argparse.Namespace) -> int:
@@ -1083,11 +1183,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat = sub.add_parser("status", help="Show index stats, health, and warm daemon status")
     p_stat.add_argument("--json", dest="json_out", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="Check DB integrity, FTS5 indexes, GGUF models, and llama-server")
-    p_doc.add_argument("--fix", action="store_true", help="Rebuild FTS5 indexes if integrity check fails")
+    p_doc = sub.add_parser(
+        "doctor", help="Check the store, its full-text indexes, vector dimension, GGUF models, and llama-server"
+    )
+    p_doc.add_argument("--fix", action="store_true", help="Rebuild missing full-text indexes")
     p_doc.add_argument("--json", dest="json_out", action="store_true")
 
-    sub.add_parser("cleanup", help="Optimize and VACUUM SQLite database")
+    sub.add_parser("cleanup", help="Compact the store and prune untagged versions older than 30 days")
+
+    # versions
+    p_ver = sub.add_parser("versions", help="List store versions (version, time, operation, tags) or restore one")
+    p_ver.add_argument("--restore", type=int, default=None, metavar="N", help="Restore the store to version N")
+    p_ver.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 
     # daemon
     p_dm = sub.add_parser("daemon", help="Manage warm Metal llama-server Unix-socket daemons")
@@ -1135,6 +1242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "status": _cmd_status,
         "doctor": _cmd_doctor,
         "cleanup": _cmd_cleanup,
+        "versions": _cmd_versions,
         "daemon": _cmd_daemon,
         "mcp": _cmd_mcp,
         "serve": _cmd_serve,

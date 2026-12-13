@@ -9,6 +9,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import time
 from dataclasses import dataclass
@@ -24,6 +25,63 @@ DEFAULT_IDLE_SECONDS = 600
 
 class DaemonError(RuntimeError):
     """Raised when llama-server or a model cannot be started or queried."""
+
+
+_GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+_GGUF_STRING, _GGUF_ARRAY = 8, 9
+
+
+def gguf_embedding_length(path: Path) -> int:
+    """Read `<general.architecture>.embedding_length` from a GGUF file's metadata header.
+
+    Raises ValueError when the file is not GGUF (v2/v3) or does not state the value.
+    """
+    with open(path, "rb") as f:
+
+        def read(fmt: str):
+            size = struct.calcsize(fmt)
+            data = f.read(size)
+            if len(data) != size:
+                raise ValueError(f"{path}: GGUF header ends early")
+            return struct.unpack(fmt, data)[0]
+
+        def read_str() -> str:
+            n = read("<Q")
+            data = f.read(n)
+            if len(data) != n:
+                raise ValueError(f"{path}: GGUF header ends early")
+            return data.decode("utf-8", errors="replace")
+
+        def read_value(vtype: int):
+            if vtype in _GGUF_SCALARS:
+                return read(_GGUF_SCALARS[vtype])
+            if vtype == _GGUF_STRING:
+                return read_str()
+            if vtype == _GGUF_ARRAY:
+                etype, count = read("<I"), read("<Q")
+                if etype in _GGUF_SCALARS:  # skip fixed-size arrays without decoding them
+                    f.seek(struct.calcsize(_GGUF_SCALARS[etype]) * count, os.SEEK_CUR)
+                    return None
+                for _ in range(count):
+                    read_value(etype)
+                return None
+            raise ValueError(f"{path}: unknown GGUF value type {vtype}")
+
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"{path}: not a GGUF file")
+        version = read("<I")
+        if version not in (2, 3):
+            raise ValueError(f"{path}: unsupported GGUF version {version}")
+        read("<Q")  # tensor count
+        kv_count = read("<Q")
+        meta: dict[str, object] = {}
+        for _ in range(kv_count):
+            key = read_str()
+            meta[key] = read_value(read("<I"))
+            arch = meta.get("general.architecture")
+            if arch and f"{arch}.embedding_length" in meta:
+                return int(meta[f"{arch}.embedding_length"])  # type: ignore[arg-type]
+    raise ValueError(f"{path}: GGUF metadata has no <architecture>.embedding_length")
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):

@@ -10,7 +10,9 @@ import pytest
 from starlette.testclient import TestClient
 
 from qmd_next.config import load_config
+from qmd_next.cli import main as cli_main
 from qmd_next.server import build_app
+from qmd_next.store import EMBED_DIM
 
 
 @pytest.fixture
@@ -127,7 +129,7 @@ def test_embed_job_reports_progress_and_finishes(client, monkeypatch):
 
         def embed_texts(self, texts, batch_size=24):
             calls.append(len(texts))
-            return np.ones((len(texts), 8), dtype=np.float32)
+            return np.ones((len(texts), EMBED_DIM), dtype=np.float32)
 
     monkeypatch.setattr("qmd_next.indexer.LlamaDaemonManager", FakeDaemon)
     job = client.post("/api/jobs", json={"action": "embed"}).json()
@@ -145,3 +147,28 @@ def test_index_page_is_served(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "<title>QMD</title>" in r.text
+
+
+def test_server_sees_cli_writes_through_its_long_lived_store(client, cli_env, capsys):
+    assert client.get("/api/status").json()["documents"] == 2
+    (cli_env / "third.md").write_text("# Third\n\nLa Dépêche algérienne.\n", encoding="utf-8")
+    assert cli_main(["update"]) == 0
+    capsys.readouterr()
+    assert client.get("/api/status").json()["documents"] == 3
+    docs = client.get("/api/collections/lit/documents").json()
+    assert [d["title"] for d in docs] == ["Long Document", "Short", "Third"]
+    assert set(docs[0]) == {
+        "docid", "rel_path", "title", "citekey", "authors", "year", "source_type", "line_count", "chunks"
+    }
+    assert cli_main(["collection", "remove", "lit"]) == 0
+    capsys.readouterr()
+    assert client.get("/api/status").json()["documents"] == 0
+
+
+def test_status_shape_is_unchanged(client):
+    st = client.get("/api/status").json()
+    assert set(st) == {
+        "version", "db_path", "db_size_mb", "documents", "chunks", "embedded", "pending", "linked_citekeys",
+        "by_kind", "integrity_ok", "orphans", "embed_model", "rerank_model", "daemons", "job",
+    }
+    assert st["db_path"] == str(load_config().store_path)

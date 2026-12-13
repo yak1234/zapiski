@@ -15,9 +15,9 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .config import QmdConfig
 from .daemon import DaemonError, LlamaDaemonManager
-from .db import connect, stats
 from .query_parser import parse_structured_query
 from .search import SearchFilters, get_document_passage, search_hybrid
+from .store import Store
 
 DEFAULT_MULTI_GET_MAX_BYTES = 65536  # upstream default; documents over it are skipped with a notice
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -64,12 +64,8 @@ def _resource(uri_path: str, text: str) -> EmbeddedResource:
     )
 
 
-def build_instructions(cfg: QmdConfig) -> str:
-    con = connect(cfg.db_path)
-    try:
-        st = stats(con)
-    finally:
-        con.close()
+def build_instructions(cfg: QmdConfig, store: Store) -> str:
+    st = store.stats()
     lines = [f"QMD is your local search engine over {st['documents']} markdown documents (qmd-next {__version__})."]
     if cfg.global_context:
         lines.append(f"Context: {cfg.global_context}")
@@ -116,7 +112,10 @@ def _split_line_suffix(file: str) -> tuple[str, int | None, int | None]:
 
 
 def build_server(cfg: QmdConfig) -> MCPServer:
-    server = MCPServer(name="qmd", version=__version__, instructions=build_instructions(cfg))
+    # One Store for the server's lifetime; it reads with zero consistency lag, so it sees
+    # `qmd update` / `qmd embed` writes from other processes.
+    store = Store.open(cfg.store_path)
+    server = MCPServer(name="qmd", version=__version__, instructions=build_instructions(cfg, store))
     daemon = LlamaDaemonManager(cfg)
 
     @server.tool(name="query", title="Query", description=QUERY_DESCRIPTION, annotations=READ_ONLY)
@@ -157,13 +156,10 @@ def build_server(cfg: QmdConfig) -> MCPServer:
             primary = (by_type["lex"] or by_type["vec"] or [searches[0].query])[0]
 
         filters = SearchFilters(collections=collections or None, min_score=minScore, rerank=rerank)
-        con = connect(cfg.db_path)
         try:
-            hits = search_hybrid(con, cfg, sq, filters, limit=limit, daemon=daemon, candidate_limit=candidateLimit)
+            hits = search_hybrid(store, cfg, sq, filters, limit=limit, daemon=daemon, candidate_limit=candidateLimit)
         except DaemonError as exc:
             return _error(f"Error: {exc}")
-        finally:
-            con.close()
 
         results = []
         for h in hits:
@@ -214,11 +210,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
         lookup, s_from, s_count = _split_line_suffix(file)
         from_line = max(1, fromLine if fromLine is not None else (s_from or 1))
         max_lines = maxLines if maxLines is not None else s_count
-        con = connect(cfg.db_path)
-        try:
-            res = get_document_passage(con, cfg, lookup, from_line=from_line, max_lines=max_lines)
-        finally:
-            con.close()
+        res = get_document_passage(store, cfg, lookup, from_line=from_line, max_lines=max_lines)
         if res is None:
             return _error(f"Document not found: {file}")
 
@@ -251,13 +243,9 @@ def build_server(cfg: QmdConfig) -> MCPServer:
     ) -> CallToolResult:
         from .cli import collect_documents
 
-        con = connect(cfg.db_path)
-        try:
-            docs, errors = collect_documents(
-                con, cfg, pattern, max_lines=maxLines, max_bytes=maxBytes, line_numbers=lineNumbers
-            )
-        finally:
-            con.close()
+        docs, errors = collect_documents(
+            store, cfg, pattern, max_lines=maxLines, max_bytes=maxBytes, line_numbers=lineNumbers
+        )
         if not docs and not errors:
             return _error(f"No files matched pattern: {pattern}")
         content: list = []
@@ -286,11 +274,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
         annotations=READ_ONLY,
     )
     def status() -> CallToolResult:
-        con = connect(cfg.db_path)
-        try:
-            st = stats(con)
-        finally:
-            con.close()
+        st = store.stats()
         per_col = {c["collection"]: c for c in st["collections"]}
         cols = []
         for name, col in sorted(cfg.collections.items()):
@@ -308,7 +292,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
             )
         lines = [
             "QMD Index Status:",
-            f"  Index: {cfg.db_path}",
+            f"  Index: {cfg.store_path}",
             f"  Total documents: {st['documents']}",
             f"  Chunks: {st['chunks']} ({st['embedded_chunks']} embedded, {st['unembedded_chunks']} pending)",
             f"  Vector index: {'yes' if st['embedded_chunks'] else 'no'}",

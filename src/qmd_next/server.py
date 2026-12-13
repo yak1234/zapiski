@@ -1,7 +1,9 @@
 """Local HTTP API and web UI for the qmd index. Served by `qmd serve`; the Electron app in `desktop/` opens it.
 
-Binds to 127.0.0.1 only. Every request opens its own SQLite connection. Indexing (update / embed) runs as
-one background job at a time, with progress that the UI polls.
+Binds to 127.0.0.1 only. The app keeps one long-lived LanceDB `Store` per store path for the whole process:
+requests read through it (it reads with zero consistency lag, so writes by the CLI show up at once), and
+indexing jobs write through it (its write lock is re-entrant in this process and exclusive across processes).
+Indexing (update / embed) runs as one background job at a time, with progress that the UI polls.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import traceback
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -23,13 +25,31 @@ from starlette.staticfiles import StaticFiles
 from . import __version__
 from .config import CollectionConfig, QmdConfig, load_config, save_config
 from .daemon import DaemonError, LlamaDaemonManager
-from .db import check_integrity, connect, stats
 from .indexer import embed_missing, sync_all
 from .query_parser import parse_structured_query
 from .search import SearchFilters, SearchHit, get_document_passage, search_bm25, search_hybrid, search_vector
+from .store import Store
 
 UI_DIR = Path(__file__).parent / "ui"
 KINDS = ("body", "footnote", "frontmatter", "bibliography", "index")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+class StorePool:
+    """One open Store per store path, kept for the life of the process."""
+
+    def __init__(self) -> None:
+        self._stores: dict[Path, Store] = {}
+        self._lock = threading.Lock()
+
+    def get(self, cfg: QmdConfig) -> Store:
+        path = Path(cfg.store_path)
+        with self._lock:
+            store = self._stores.get(path)
+            if store is None:
+                store = Store.open(path)
+                self._stores[path] = store
+            return store
 
 
 def _err(status: int, msg: str) -> JSONResponse:
@@ -82,23 +102,25 @@ class JobRunner:
     def busy(self) -> Job | None:
         return next((j for j in self.jobs.values() if j.state == "running"), None)
 
-    def start(self, cfg_loader, action: str, collection: str | None, force: bool) -> Job:
+    def start(
+        self, cfg_loader, store_for: Callable[[QmdConfig], Store], action: str, collection: str | None, force: bool
+    ) -> Job:
         with self._lock:
             if self.busy():
                 raise RuntimeError("Another indexing job is running.")
             job = Job(id=uuid.uuid4().hex[:12], action=action, collection=collection)
             self.jobs[job.id] = job
-        threading.Thread(target=self._run, args=(job, cfg_loader, force), daemon=True).start()
+        threading.Thread(target=self._run, args=(job, cfg_loader, store_for, force), daemon=True).start()
         return job
 
-    def _run(self, job: Job, cfg_loader, force: bool) -> None:
-        cfg: QmdConfig = cfg_loader()
-        cols = [job.collection] if job.collection else None
-        con = connect(cfg.db_path)
+    def _run(self, job: Job, cfg_loader, store_for: Callable[[QmdConfig], Store], force: bool) -> None:
         try:
+            cfg: QmdConfig = cfg_loader()
+            cols = [job.collection] if job.collection else None
+            store = store_for(cfg)
             if job.action in ("update", "add"):
                 job.message = "Scanning and parsing files"
-                reports = sync_all(con, cfg, collections=cols, force=force, quiet=True)
+                reports = sync_all(store, cfg, collections=cols, force=force, quiet=True)
                 job.result["sync"] = [
                     {
                         "collection": r.collection,
@@ -118,7 +140,7 @@ class JobRunner:
                 def progress(done: int, total: int) -> None:
                     job.done, job.total = done, total
 
-                rep = embed_missing(con, cfg, collections=cols, force=force and job.action == "embed", quiet=True, progress=progress)
+                rep = embed_missing(store, cfg, collections=cols, force=force and job.action == "embed", quiet=True, progress=progress)
                 if job.total == 0:
                     job.done = job.total = rep.embedded
                 job.result["embed"] = {
@@ -135,31 +157,28 @@ class JobRunner:
             job.result["traceback"] = traceback.format_exc()
         finally:
             job.finished = time.time()
-            con.close()
 
 
 def build_app(cfg: QmdConfig | None = None) -> Starlette:
     """`cfg` is used for tests; otherwise the config is re-read on each request so CLI edits show up."""
     fixed_cfg = cfg
     runner = JobRunner()
+    stores = StorePool()
 
     def current_cfg() -> QmdConfig:
         return load_config() if fixed_cfg is None else _reload(fixed_cfg)
 
     async def status(request: Request) -> JSONResponse:
         cfg = current_cfg()
-        con = connect(cfg.db_path)
-        try:
-            st = stats(con)
-            integ = check_integrity(con)
-        finally:
-            con.close()
+        store = stores.get(cfg)
+        st = store.stats()
+        integ = store.integrity()
         daemons = [{"role": s.role, "healthy": s.healthy, "running": s.running} for s in LlamaDaemonManager(cfg).status()]
         return JSONResponse(
             {
                 "version": __version__,
-                "db_path": str(cfg.db_path),
-                "db_size_mb": round(cfg.db_path.stat().st_size / 2**20, 2) if cfg.db_path.exists() else 0.0,
+                "db_path": str(cfg.store_path),
+                "db_size_mb": round(store.size_bytes() / 2**20, 2),
                 "documents": st["documents"],
                 "chunks": st["chunks"],
                 "embedded": st["embedded_chunks"],
@@ -179,17 +198,12 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
         cfg = current_cfg()
         if request.method == "POST":
             return _add_collection(cfg, await request.json())
-        con = connect(cfg.db_path)
-        try:
-            per = {r["collection"]: r for r in stats(con)["collections"]}
-            cited = {
-                r["collection"]: r["n"]
-                for r in con.execute(
-                    "SELECT collection, COUNT(*) AS n FROM documents WHERE citekey IS NOT NULL GROUP BY collection"
-                ).fetchall()
-            }
-        finally:
-            con.close()
+        store = stores.get(cfg)
+        per = {r["collection"]: r for r in store.stats()["collections"]}
+        cited: dict[str, int] = {}
+        for d in store.documents(columns=["citekey"]):
+            if d["citekey"] is not None:
+                cited[d["collection"]] = cited.get(d["collection"], 0) + 1
         out = []
         for name, col in sorted(cfg.collections.items()):
             row = per.get(name)
@@ -244,21 +258,16 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
     async def documents(request: Request) -> JSONResponse:
         cfg = current_cfg()
         name = request.path_params["name"]
-        con = connect(cfg.db_path)
-        try:
-            rows = con.execute(
-                """
-                SELECT d.docid_short AS docid, d.rel_path, d.title, d.citekey, d.authors, d.year,
-                       d.source_type, d.line_count, COUNT(c.chunk_id) AS chunks
-                FROM documents d LEFT JOIN chunks c ON c.doc_id = d.doc_id
-                WHERE d.collection = ?
-                GROUP BY d.doc_id ORDER BY d.title COLLATE NOCASE
-                """,
-                (name,),
-            ).fetchall()
-        finally:
-            con.close()
-        return JSONResponse([dict(r) for r in rows])
+        store = stores.get(cfg)
+        counts = store.chunk_counts(name)
+        fields = ["doc_key", "docid", "rel_path", "title", "citekey", "authors", "year", "source_type", "line_count"]
+        rows = [
+            {**{f: d[f] for f in fields if f != "doc_key"}, "chunks": counts.get(d["doc_key"], 0)}
+            for d in store.documents(name, fields)
+        ]
+        # SQLite's ORDER BY title COLLATE NOCASE folded ASCII letters only.
+        rows.sort(key=lambda r: r["title"].translate(_ASCII_LOWER))
+        return JSONResponse(rows)
 
     async def search(request: Request) -> JSONResponse:
         cfg = current_cfg()
@@ -281,19 +290,17 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
         )
         limit = int(body.get("limit") or 10)
         t0 = time.time()
-        con = connect(cfg.db_path)
+        store = stores.get(cfg)
         try:
             if mode == "keyword":
-                hits = search_bm25(con, cfg, query or lex[0] if (query or lex) else (vec or hyde)[0], filters, limit=limit)
+                hits = search_bm25(store, cfg, query or lex[0] if (query or lex) else (vec or hyde)[0], filters, limit=limit)
             elif mode == "meaning":
-                hits = search_vector(con, cfg, query or (vec or hyde or lex)[0], filters, limit=limit)
+                hits = search_vector(store, cfg, query or (vec or hyde or lex)[0], filters, limit=limit)
             else:
                 sq = parse_structured_query(query or None, intent=intent, lex=lex or None, vec=vec or None, hyde=hyde or None)
-                hits = search_hybrid(con, cfg, sq, filters, limit=limit)
+                hits = search_hybrid(store, cfg, sq, filters, limit=limit)
         except DaemonError as exc:
             return _err(503, f"The search model isn't available: {exc}")
-        finally:
-            con.close()
         return JSONResponse({"results": [_hit_json(h) for h in hits], "elapsed_sec": round(time.time() - t0, 2)})
 
     async def document(request: Request) -> JSONResponse:
@@ -303,13 +310,9 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
             return _err(400, "ref is required")
         frm = request.query_params.get("from")
         cnt = request.query_params.get("count")
-        con = connect(cfg.db_path)
-        try:
-            res = get_document_passage(
-                con, cfg, ref, from_line=int(frm) if frm else None, max_lines=int(cnt) if cnt else None
-            )
-        finally:
-            con.close()
+        res = get_document_passage(
+            stores.get(cfg), cfg, ref, from_line=int(frm) if frm else None, max_lines=int(cnt) if cnt else None
+        )
         if res is None:
             return _err(404, f"No document matches {ref}")
         return JSONResponse(asdict(res))
@@ -320,7 +323,7 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
         if action not in ("update", "embed", "add"):
             return _err(400, "action must be update, embed or add")
         try:
-            job = runner.start(current_cfg, action, body.get("collection"), bool(body.get("force")))
+            job = runner.start(current_cfg, stores.get, action, body.get("collection"), bool(body.get("force")))
         except RuntimeError as exc:
             return _err(409, str(exc))
         return JSONResponse(asdict(job), status_code=202)

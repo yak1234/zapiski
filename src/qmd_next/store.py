@@ -356,6 +356,37 @@ class Store:
             self._log("delete_collection")
         return len(keys)
 
+    def rename_collection(self, old: str, new: str) -> int:
+        """Move every row of collection `old` to `new`; returns the number of documents moved.
+
+        `doc_key` and `docid` derive from (collection, rel_path), so each document gets its new
+        key and docid; its chunk rows keep their chunk ids and vectors, and its old docid is kept
+        as an alias, so `#<old docid>` still resolves.
+        """
+        if old == new:
+            raise ValueError("the new collection name is the same as the old one")
+        old_sql, new_sql = sql_str(old), sql_str(new)
+        with self.writing():
+            for t in ("documents", "chunks", "bib_entries"):
+                if self._table(t).count_rows(f"collection = {new_sql}"):
+                    raise ValueError(f"the store already holds rows of collection {new!r}")
+            docs = self._rows("documents", f"collection = {old_sql}", ["doc_key", "docid", "rel_path"])
+            aliases: list[dict] = []
+            for d in docs:
+                key = stable_doc_key(new, d["rel_path"])
+                did = docid_for(new, d["rel_path"])
+                where = f"doc_key = {sql_str(d['doc_key'])}"
+                self._table("chunks").update(where=where, values={"doc_key": key, "docid": did, "collection": new})
+                self._table("sections").update(where=where, values={"doc_key": key})
+                self._table("doc_aliases").update(where=where, values={"doc_key": key})
+                self._table("documents").update(where=where, values={"doc_key": key, "docid": did, "collection": new})
+                if d["docid"] != did:
+                    aliases.append({"old_docid": d["docid"], "doc_key": key})
+            self._add("doc_aliases", aliases)
+            self._table("bib_entries").update(where=f"collection = {old_sql}", values={"collection": new})
+            self._log("rename_collection")
+        return len(docs)
+
     def add_alias(self, old_docid: str, doc_key: str) -> None:
         with self.writing():
             self._add("doc_aliases", [{"old_docid": old_docid, "doc_key": doc_key}])
@@ -478,6 +509,26 @@ class Store:
 
     def chunk_count(self) -> int:
         return self._table("chunks").count_rows()
+
+    def chunk_counts(self, collection: str | None = None) -> dict[str, int]:
+        """Number of chunk rows per `doc_key` (optionally of one collection)."""
+        where = f"collection = {sql_str(collection)}" if collection is not None else None
+        return dict(Counter(self._column("chunks", "doc_key", where)))
+
+    def vector_dim(self) -> int:
+        """Dimension of the `vector` column in the stored `chunks` table."""
+        return int(self._table("chunks").schema.field("vector").type.list_size)
+
+    def size_bytes(self) -> int:
+        """Total size of the files under the store directory."""
+        total = 0
+        for p in self.path.rglob("*"):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except FileNotFoundError:  # removed by a concurrent compaction between listing and stat
+                continue
+        return total
 
     def chunks_to_embed(self, embed_model: str, collections: list[str] | None = None, force: bool = False) -> list[dict]:
         """`chunk_id, title, heading_path, text` of chunks with no vector for `embed_model`

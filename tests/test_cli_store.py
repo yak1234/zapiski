@@ -1,0 +1,326 @@
+"""CLI commands on the LanceDB store: status, versions, doctor, cleanup, init, collection remove/rename."""
+
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from qmd_next import cli as cli_mod
+from qmd_next.cli import main as cli_main
+from qmd_next.config import load_config
+from qmd_next.daemon import gguf_embedding_length
+from qmd_next.store import EMBED_DIM, Store, docid_for
+
+
+def _open() -> Store:
+    return Store.open(load_config().store_path)
+
+
+def _embed_all(store: Store, model: str) -> None:
+    rows = store.chunks_to_embed(model)
+    store.set_vectors([r["chunk_id"] for r in rows], [[0.1] * EMBED_DIM for _ in rows], model)
+
+
+def _rebuild_tags(store: Store) -> set[str]:
+    return {t for v in store.list_versions() for t in v["tags"] if t.startswith("rebuild-")}
+
+
+class FakeDaemon:
+    def __init__(self, cfg):
+        pass
+
+    def format_document(self, text, title):
+        return f"{title}\n{text}"
+
+    def embed_texts(self, texts, batch_size=24):
+        return np.ones((len(texts), EMBED_DIM), dtype=np.float32)
+
+
+# ---------------------------------------------------------------- collection remove / rename
+
+
+def test_collection_remove_deletes_every_row_of_the_collection(cli_env, tmp_path: Path, capsys):
+    cfg = load_config()
+    bib = cli_env / "refs.bib"
+    bib.write_text("@book{umma1930,\n  title = {Al-Umma},\n  author = {X},\n  year = {1930}\n}\n", encoding="utf-8")
+    store = _open()
+    try:
+        _embed_all(store, cfg.embed_model)
+        assert store.stats()["embedded_chunks"] > 0
+    finally:
+        store.close()
+    assert cli_main(["search", "Al-Umma", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)
+
+    assert cli_main(["collection", "remove", "lit"]) == 0
+    assert "Removed collection 'lit' and 2 indexed documents." in capsys.readouterr().out
+    assert "lit" not in load_config().collections
+
+    store = _open()
+    try:
+        assert store.documents() == []
+        assert store.chunk_count() == 0
+        st = store.stats()
+        assert (st["documents"], st["chunks"], st["embedded_chunks"]) == (0, 0, 0)
+        for table in ("sections", "doc_aliases", "bib_entries"):
+            assert store._rows(table) == []
+    finally:
+        store.close()
+    assert cli_main(["search", "Al-Umma", "--json", "--all-kinds"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert cli_main(["get", "qmd://lit/short.md"]) == 1
+
+
+def test_collection_rename_keeps_vectors_and_old_docid(cli_env, capsys):
+    cfg = load_config()
+    store = _open()
+    try:
+        _embed_all(store, cfg.embed_model)
+        embedded = store.stats()["embedded_chunks"]
+    finally:
+        store.close()
+    old_docid = docid_for("lit", "short.md")
+
+    assert cli_main(["collection", "rename", "lit", "press"]) == 0
+    assert "Renamed collection 'lit' -> 'press'." in capsys.readouterr().out
+    store = _open()
+    try:
+        assert [d["collection"] for d in store.documents()] == ["press", "press"]
+        assert store.stats()["embedded_chunks"] == embedded
+        assert store.integrity()["ok"] is True
+    finally:
+        store.close()
+
+    assert cli_main(["search", "Al-Umma", "--json"]) == 0
+    hits = json.loads(capsys.readouterr().out)
+    assert hits[0]["file"] == "qmd://press/short.md"
+    assert hits[0]["docid"] == docid_for("press", "short.md")
+    assert cli_main(["get", f"{old_docid}:3:1", "--no-line-numbers"]) == 0
+    assert capsys.readouterr().out.rstrip("\n").endswith("Al-Umma was founded in 1930.")
+
+
+# ---------------------------------------------------------------- forced rebuilds tag once
+
+
+def test_update_force_tags_exactly_once(cli_env, capsys):
+    store = _open()
+    try:
+        before = _rebuild_tags(store)
+    finally:
+        store.close()
+    assert cli_main(["update", "-f"]) == 0
+    store = _open()
+    try:
+        assert len(_rebuild_tags(store) - before) == 1
+    finally:
+        store.close()
+
+
+def test_embed_force_tags_exactly_once(cli_env, capsys, monkeypatch):
+    monkeypatch.setattr("qmd_next.indexer.LlamaDaemonManager", FakeDaemon)
+    store = _open()
+    try:
+        before = _rebuild_tags(store)
+    finally:
+        store.close()
+    assert cli_main(["embed", "-f", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["embedded"] > 0
+    store = _open()
+    try:
+        assert len(_rebuild_tags(store) - before) == 1
+    finally:
+        store.close()
+
+
+def test_update_without_force_does_not_tag(cli_env, capsys):
+    store = _open()
+    try:
+        before = _rebuild_tags(store)
+    finally:
+        store.close()
+    assert cli_main(["update"]) == 0
+    store = _open()
+    try:
+        assert _rebuild_tags(store) == before
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------- status
+
+
+def test_status_json_keeps_keys_and_adds_store_fields(cli_env, capsys):
+    assert cli_main(["status", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    cfg = load_config()
+    for key in ("version", "scope", "config_path", "db_path", "db_size_mb", "stats", "integrity_ok", "orphans", "daemons"):
+        assert key in out
+    assert out["db_path"] == out["store_path"] == str(cfg.store_path)
+    assert isinstance(out["version"], str)  # the qmd-next version, as before
+    store = _open()
+    try:
+        assert out["store_version"] == store.version()
+    finally:
+        store.close()
+    assert out["stats"]["documents"] == 2
+    assert out["db_size_mb"] > 0
+    assert out["integrity_ok"] is True
+    assert set(out["orphans"]) == {"chunks", "embeddings", "sections"}
+
+
+def test_status_text_names_the_store(cli_env, capsys):
+    assert cli_main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert str(load_config().store_path) in out
+    assert "Version" in out
+
+
+# ---------------------------------------------------------------- versions
+
+
+def test_versions_lists_and_restore_brings_back_removed_collection(cli_env, capsys):
+    store = _open()
+    try:
+        good = store.version()
+    finally:
+        store.close()
+    assert cli_main(["collection", "remove", "lit"]) == 0
+    capsys.readouterr()
+
+    assert cli_main(["versions"]) == 0
+    listing = capsys.readouterr().out
+    assert "delete_collection" in listing
+    assert any(line.split()[0] == str(good) for line in listing.splitlines() if line.strip())
+
+    assert cli_main(["versions", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert {"version", "timestamp", "op", "tags"} <= set(rows[0])
+
+    assert cli_main(["versions", "--restore", str(good)]) == 0
+    out = capsys.readouterr().out
+    assert f"Restored the store to version {good}" in out
+    store = _open()
+    try:
+        assert len(store.documents()) == 2
+        assert store.list_versions()[-1]["op"] == f"restore:{good}"
+    finally:
+        store.close()
+
+
+def test_versions_restore_unknown_version_fails(cli_env, capsys):
+    assert cli_main(["versions", "--restore", "99999"]) == 1
+    assert "no store version 99999" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- cleanup / init
+
+
+def test_cleanup_optimizes_the_store(cli_env, capsys):
+    assert cli_main(["cleanup"]) == 0
+    assert "Optimized" in capsys.readouterr().out
+    store = _open()
+    try:
+        assert store.list_versions()[-1]["op"] == "optimize"
+    finally:
+        store.close()
+
+
+def test_init_creates_local_lancedb_store(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("QMD_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("QMD_CACHE_DIR", str(tmp_path / "cache"))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "a.md").write_text("# A\n\nLocal text.\n", encoding="utf-8")
+    monkeypatch.chdir(proj)
+    assert cli_main(["init"]) == 0
+    capsys.readouterr()
+    assert (proj / ".qmd" / "qmd.lancedb").is_dir()
+    assert not (proj / ".qmd" / "index.sqlite").exists()
+    cfg = load_config()
+    assert cfg.is_project_local and cfg.store_path == proj / ".qmd" / "qmd.lancedb"
+    assert cli_main(["update"]) == 0
+    capsys.readouterr()
+    assert cli_main(["search", "Local", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["file"] == "qmd://proj/a.md"
+
+
+# ---------------------------------------------------------------- doctor
+
+
+def _write_gguf(path: Path, dim: int) -> Path:
+    def s(text: str) -> bytes:
+        b = text.encode()
+        return struct.pack("<Q", len(b)) + b
+
+    kv = [
+        s("general.architecture") + struct.pack("<I", 8) + s("gemma3"),
+        s("tokenizer.ggml.tokens") + struct.pack("<I", 9) + struct.pack("<IQ", 8, 2) + s("a") + s("b"),
+        s("tokenizer.ggml.scores") + struct.pack("<I", 9) + struct.pack("<IQ", 6, 2) + struct.pack("<ff", 0.0, 1.0),
+        s("gemma3.embedding_length") + struct.pack("<I", 4) + struct.pack("<I", dim),
+    ]
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(kv))
+    return path
+
+
+def test_gguf_embedding_length_reads_header(tmp_path: Path):
+    assert gguf_embedding_length(_write_gguf(tmp_path / "m.gguf", 768)) == 768
+    (tmp_path / "bad.gguf").write_bytes(b"NOPE")
+    with pytest.raises(ValueError, match="not a GGUF file"):
+        gguf_embedding_length(tmp_path / "bad.gguf")
+
+
+@pytest.fixture
+def healthy_models(tmp_path: Path, monkeypatch):
+    """Doctor sees llama-server and both GGUFs; the embed GGUF reports `dims[0]` dimensions."""
+    dims = [EMBED_DIM]
+
+    def fake_resolve(spec, models_dir):
+        return _write_gguf(tmp_path / "embed.gguf", dims[0]) if spec == load_config().embed_model else _write_gguf(
+            tmp_path / "rerank.gguf", 1024
+        )
+
+    monkeypatch.setattr(cli_mod, "resolve_gguf_path", fake_resolve)
+    monkeypatch.setattr(cli_mod.shutil, "which", lambda name: "/usr/bin/llama-server")
+    return dims
+
+
+def test_doctor_ok_when_store_indexes_and_dims_are_good(cli_env, healthy_models, capsys):
+    assert cli_main(["doctor", "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["ok"] is True
+    assert rep["store"]["opens"] is True
+    assert rep["store"]["fts_missing"] == []
+    assert rep["store"]["vector_dim"] == rep["store"]["model_dim"] == EMBED_DIM
+    assert rep["db_path"] == rep["store_path"] == str(load_config().store_path)
+
+
+def test_doctor_fails_on_dim_mismatch(cli_env, healthy_models, capsys):
+    healthy_models[0] = 1024
+    assert cli_main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "1024" in out and "768" in out and "MISMATCH" in out
+
+
+def test_doctor_fails_on_missing_fts_index_and_fix_rebuilds(cli_env, healthy_models, capsys):
+    store = _open()
+    try:
+        store._table("chunks").drop_index("title_idx")
+    finally:
+        store.close()
+    assert cli_main(["doctor"]) == 1
+    assert "title_idx" in capsys.readouterr().out
+    assert cli_main(["doctor", "--fix", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["store"]["fts_missing"] == []
+
+
+def test_doctor_fails_when_store_is_missing(tmp_path: Path, monkeypatch, healthy_models, capsys):
+    monkeypatch.setenv("QMD_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("QMD_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.chdir(tmp_path)
+    assert cli_main(["doctor"]) == 1
+    assert "does not exist" in capsys.readouterr().out
+    assert not load_config().store_path.exists()  # doctor does not create a store
