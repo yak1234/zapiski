@@ -23,6 +23,7 @@ they keep their cleaned parsed name (`meta_source=parsed`, `meta_checked_at` nul
 from __future__ import annotations
 
 import difflib
+import html
 import json
 import re
 import sys
@@ -68,7 +69,8 @@ class UrllibHttp:
     """Sequential GETs with the stdlib. Waits between requests to one host as each service asks
     (arXiv: one request every 3 seconds)."""
 
-    MIN_INTERVAL = {"export.arxiv.org": 3.0}
+    MIN_INTERVAL = {"export.arxiv.org": 3.0, "api.openalex.org": 1.0}
+    RETRY_AFTER_CAP = 30.0
 
     def __init__(self) -> None:
         self._last: dict[str, float] = {}
@@ -81,15 +83,25 @@ class UrllibHttp:
             if wait > 0:
                 time.sleep(wait)
         req = urllib.request.Request(url, headers={"User-Agent": f"zapiski/{__version__}", "Accept": accept})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                raise NotFound(url) from exc
-            raise
-        finally:
-            self._last[host] = time.monotonic()
+        retried = False
+        while True:
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise NotFound(url) from exc
+                if exc.code == 429 and not retried:
+                    retried = True
+                    try:
+                        delay = float((exc.headers or {}).get("Retry-After", ""))
+                    except (TypeError, ValueError):
+                        delay = self.MIN_INTERVAL.get(host, 0.0) or 1.0
+                    time.sleep(min(max(delay, 0.0), self.RETRY_AFTER_CAP))
+                    continue
+                raise
+            finally:
+                self._last[host] = time.monotonic()
 
     def get_json(self, url: str, timeout: float) -> dict:
         return json.loads(self._get(url, timeout, "application/json").decode("utf-8"))
@@ -190,6 +202,25 @@ def _title_case(text: str) -> str:
     return " ".join(out)
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def strip_markup(raw: str) -> str:
+    """A looked-up title without HTML markup: tags become spaces, entities are decoded."""
+    return re.sub(r"\s+", " ", html.unescape(_TAG_RE.sub(" ", raw or ""))).strip()
+
+
+_TEX_DOUBLE_RE = re.compile(r"``(.*?)''", re.DOTALL)
+_TEX_SINGLE_RE = re.compile(r"(?<![`'])`([^`']*?)'(?!')")
+
+
+def tex_quotes(text: str) -> str:
+    """BibTeX/TeX quotes to typographic ones: ``x'' -> “x”, `x' -> ‘x’."""
+    t = _TEX_DOUBLE_RE.sub("“\\1”", text)
+    t = _TEX_SINGLE_RE.sub("‘\\1’", t)
+    return t.replace("``", "“").replace("''", "”")
+
+
 def clean_title(raw: str) -> str:
     """Strip footnote marks (∗, *), a trailing arXiv id and file-name artefacts; turn an all-caps
     title into title case (known acronyms kept as written). Mixed-case and non-Latin titles are
@@ -222,21 +253,29 @@ _PARTICLES = {
 _SUFFIXES = {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv"}
 
 
+def _family_case(name: str) -> str:
+    """`EL AIDI` -> `El Aidi`, only when the whole name is upper-case Latin letters."""
+    letters = [c for c in name if c.isalpha()]
+    if len(letters) >= 2 and all(c.isupper() and unicodedata.name(c, "").startswith("LATIN") for c in letters):
+        return re.sub(r"[^\W\d_]+", lambda m: m.group(0).capitalize(), name)
+    return name
+
+
 def family_name(author: str) -> str:
     """Family name of one author: `Last, First` -> Last; `First Y. Last` -> Last; particles kept
     (`Abdellatif El Aidi` -> `El Aidi`). Arabic names are taken as written (last word), not reordered."""
     a = re.sub(r"\s+", " ", author or "").strip().strip(",")
     if "," in a:
-        return a.split(",", 1)[0].strip()
+        return _family_case(a.split(",", 1)[0].strip())
     tokens = a.split(" ")
     while len(tokens) > 1 and tokens[-1].casefold() in _SUFFIXES:
         tokens.pop()
     if len(tokens) == 2 and tokens[0].casefold() in _PARTICLES:
-        return " ".join(tokens)  # "El Aidi", "Al Ghazali": the whole name is the family name
+        return _family_case(" ".join(tokens))  # "El Aidi", "Al Ghazali": the whole name is the family name
     i = len(tokens) - 1
     while i > 1 and tokens[i - 1].casefold() in _PARTICLES:
         i -= 1
-    return " ".join(tokens[i:])
+    return _family_case(" ".join(tokens[i:]))
 
 
 _MACHINE_RE = re.compile(r"(?:imac|macbook|mac|pc|laptop|desktop)$|^(?:admin|administrator|user|owner|unknown)$", re.IGNORECASE)
@@ -431,7 +470,7 @@ def _lookup_crossref(doi: str, http: Http) -> Meta | None:
             year = int(parts[0])
             break
     container = (msg.get("container-title") or [None])[0] or msg.get("publisher")
-    return Meta(clean_title(titles[0]), creators, year, meta_container=container, meta_doi=doi, meta_source="crossref")
+    return Meta(clean_title(strip_markup(titles[0])), creators, year, meta_container=container, meta_doi=doi, meta_source="crossref")
 
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
@@ -450,7 +489,7 @@ def _lookup_arxiv(aid: str, http: Http) -> Meta | None:
     creators = [family_name(n.text or "") for n in entry.findall(f"{_ATOM}author/{_ATOM}name") if (n.text or "").strip()]
     doi = entry.findtext(f"{_ARXIV_NS}doi")
     return Meta(
-        clean_title(title),
+        clean_title(strip_markup(title)),
         creators,
         _year(entry.findtext(f"{_ATOM}published")),
         meta_container=(entry.findtext(f"{_ARXIV_NS}journal_ref") or None),
@@ -503,7 +542,7 @@ def _from_openalex(result: dict) -> Meta:
     source = ((result.get("primary_location") or {}).get("source") or {}).get("display_name")
     doi = result.get("doi")
     return Meta(
-        clean_title(result.get("display_name") or result.get("title") or ""),
+        clean_title(strip_markup(result.get("display_name") or result.get("title") or "")),
         [family_name(n) for n in rnames if n.strip()],
         int(result["publication_year"]) if result.get("publication_year") else None,
         meta_container=source,
@@ -517,7 +556,7 @@ def _parsed(doc: dict) -> Meta:
 
 
 def _from_bib(bib: dict, parsed: Meta) -> Meta:
-    title = clean_title((bib.get("title") or "").replace("{", "").replace("}", "")) or parsed.meta_title
+    title = clean_title(tex_quotes((bib.get("title") or "").replace("{", "").replace("}", ""))) or parsed.meta_title
     creators = creators_from(bib.get("authors")) or parsed.meta_creators
     year = _year(bib.get("year"))
     return Meta(title, creators, year if year is not None else parsed.meta_year, meta_source="bib")

@@ -75,3 +75,23 @@ npm run package   # builds desktop/out/Zapiski-darwin-arm64/Zapiski.app (git-ign
 ```
 
 `zapiski serve` alone serves the same UI at http://127.0.0.1:7700 in a browser (no folder picker there).
+
+## Paper names (`zapiski meta`)
+
+Each document gets a clean label (`Family 2022 — Title`) from, in order: its BibTeX entry, a DOI or arXiv id (Crossref, arXiv), a title search on OpenAlex (accepted only at high title similarity), and finally what parsing found. `zapiski update` resolves new or changed documents; offline it keeps the parsed name and reports what is unresolved.
+
+```bash
+zapiski meta                       # resolve documents not yet resolved
+zapiski meta --refresh             # resolve every document again (manual overrides are kept)
+zapiski meta --set REF title="…" creators="A; B" year=2022 doi=10.1017/…   # record a manual override
+```
+
+Looked-up titles are stripped of HTML markup; BibTeX TeX quotes become typographic quotes.
+
+## Reader
+
+The Reader renders each document's Markdown (footnotes, tables, links) with its source line numbers kept, so `#docid:line` opens at that line. Web links open in the system browser; relative links never navigate the app window.
+
+## Environment
+
+- `ZAPISKI_BIN`: path to the `zapiski` executable the desktop app starts (default: found on PATH / the usual tool locations).

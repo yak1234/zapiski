@@ -185,8 +185,17 @@ $("#r-wrap").addEventListener("scroll", () => {
 
 // In-page links (footnotes and their back links): render everything, then scroll there.
 $("#r-paper").addEventListener("click", (ev) => {
-  const a = ev.target.closest("a[href^='#']");
-  if (!a || !state.render) return;
+  const link = ev.target.closest("a[href]");
+  if (!link) return;
+  const c = ZapiskiReader.classifyHref(link.getAttribute("href"));
+  if (c.kind !== "anchor") {
+    // Never let a link navigate the app window; web links open outside (target=_blank).
+    ev.preventDefault();
+    if (c.kind === "external") window.open(c.href, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const a = link;
+  if (!state.render) return;
   ev.preventDefault();
   renderUpTo(state.render.parsed.blocks.length - 1);
   const el = document.getElementById(decodeURIComponent(a.getAttribute("href").slice(1)));

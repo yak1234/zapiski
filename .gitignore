@@ -7,3 +7,4 @@ build/
 .qmd/
 desktop/node_modules/
 desktop/out/
+.zapiski/

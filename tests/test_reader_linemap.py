@@ -145,3 +145,22 @@ def test_long_document_maps_every_block_in_order():
     b = out["blocks"][idx]
     assert b["ls"] <= 8274 <= b["le"]
     assert sum(1 for _ in out["blocks"]) > 3000
+
+
+def _classify(hrefs: list[str]) -> list[dict]:
+    script = 'const R = require(process.argv[1] + "/reader.js"); console.log(JSON.stringify(JSON.parse(process.argv[2]).map(R.classifyHref)));'
+    out = subprocess.run([NODE, "-e", script, str(UI), json.dumps(hrefs)], capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def test_link_classification_guards_the_app_window():
+    got = _classify(["#fn1", "https://x.org/a", "http://x.org", "www.doi.org/10.1017/pan.2022.10", "/docs/models/qwen3.8.md", "other.md", ""])
+    assert [g["kind"] for g in got] == ["anchor", "external", "external", "external", "block", "block", "block"]
+    assert got[3]["href"] == "https://www.doi.org/10.1017/pan.2022.10"
+
+
+def test_desktop_blocks_same_origin_path_navigation():
+    main = (Path(__file__).resolve().parent.parent / "desktop" / "main.js").read_text(encoding="utf-8")
+    guard = main[main.index('"will-navigate"'):]
+    guard = guard[: guard.index("});")]
+    assert 'pathname' in guard and 'path !== "/"' in guard and "preventDefault" in guard

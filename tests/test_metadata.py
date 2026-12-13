@@ -535,3 +535,77 @@ def test_old_schema_store_gains_meta_columns(tmp_path: Path):
         assert store.document_by_key("lit/a")["label"] == "Paper A"
     finally:
         store.close()
+
+
+def test_looked_up_titles_lose_html_markup():
+    crossref = {"message": {"title": ["Reporting on 1962: the Evolution of<i>pied-noir</i>Identity &amp; Memory"], "author": [{"family": "Smith"}], "issued": {"date-parts": [[2022]]}}}
+    got = metadata._lookup_crossref("10.1/x", StubHttp({"crossref": crossref}))
+    assert got.meta_title == "Reporting on 1962: the Evolution of pied-noir Identity & Memory"
+    oa = metadata._from_openalex({"display_name": "On <b>bold</b> titles"})
+    assert oa.meta_title == "On bold titles"
+    assert metadata.strip_markup("A<sub>2</sub>B") == "A 2 B"
+
+
+def test_bibtex_tex_quotes_and_caps_family_names():
+    assert metadata.tex_quotes("``Nous Voulons'' and `Emancipation'") == "“Nous Voulons” and ‘Emancipation’"
+    assert metadata.tex_quotes("Emancipation''") == "Emancipation”"
+    assert metadata.tex_quotes("Don't") == "Don't"
+    assert metadata.family_name("Abdellatif EL AIDI") == "El Aidi"
+    assert metadata.family_name("EL AIDI, Abdellatif") == "El Aidi"
+    assert metadata.family_name("McDougall, James") == "McDougall"
+    assert metadata.family_name("السيد") == "السيد"
+
+
+def _http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
+    import email.message
+
+    hdrs = email.message.Message()
+    if retry_after is not None:
+        hdrs["Retry-After"] = retry_after
+    return urllib.error.HTTPError("https://api.openalex.org/works", code, "x", hdrs, None)
+
+
+def test_urllib_http_retries_once_on_429_honouring_retry_after(monkeypatch):
+    import io
+
+    assert metadata.UrllibHttp.MIN_INTERVAL["api.openalex.org"] == 1.0
+    sleeps: list[float] = []
+    monkeypatch.setattr(metadata.time, "sleep", sleeps.append)
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    outcomes = [_http_error(429, "100"), Resp(b'{"ok": 1}')]
+
+    def fake_open(req, timeout):
+        o = outcomes.pop(0)
+        if isinstance(o, Exception):
+            raise o
+        return o
+
+    monkeypatch.setattr(metadata.urllib.request, "urlopen", fake_open)
+    http = metadata.UrllibHttp()
+    assert http.get_json("https://api.openalex.org/works?x=1", 10) == {"ok": 1}
+    assert sleeps == [30.0]  # capped
+
+    outcomes[:] = [_http_error(429, "1"), _http_error(429, "1")]
+    with pytest.raises(urllib.error.HTTPError):
+        http.get_json("https://api.openalex.org/works?x=1", 10)
+
+
+def test_429_does_not_trip_circuit_breaker():
+    class Limited:
+        def get_json(self, url, timeout):
+            raise _http_error(429)
+
+        get_text = get_json
+
+    cb = metadata.CircuitBreakerHttp(Limited())
+    for _ in range(2):
+        with pytest.raises(urllib.error.HTTPError):
+            cb.get_json("https://api.openalex.org/works", 10)
+    assert cb.tripped is None

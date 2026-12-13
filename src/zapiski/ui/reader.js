@@ -12,6 +12,17 @@
   // Table parts get line attributes (for jumping) but no gutter number of their own.
   const NO_GUTTER = new Set(["thead_open", "tbody_open", "tr_open"]);
 
+  // What a click on a link in the rendered text should do: "anchor" (#…, handled in the page),
+  // "external" (web link, `www.…` made https), or "block" (anything else, e.g. a relative path: it must
+  // never navigate the app window).
+  function classifyHref(href) {
+    const h = String(href || "").trim();
+    if (h.startsWith("#")) return { kind: "anchor", href: h };
+    if (/^https?:\/\//i.test(h)) return { kind: "external", href: h };
+    if (/^www\./i.test(h)) return { kind: "external", href: "https://" + h };
+    return { kind: "block", href: h };
+  }
+
   function createMarkdown(markdownit, footnote) {
     const md = markdownit({ html: false, linkify: true, typographer: false });
     if (footnote) md.use(footnote);
@@ -21,7 +32,9 @@
     const linkOpen = r.link_open || ((tokens, idx, opts, env, slf) => slf.renderToken(tokens, idx, opts));
     r.link_open = (tokens, idx, opts, env, slf) => {
       const t = tokens[idx];
-      if (/^https?:\/\//i.test(t.attrGet("href") || "")) {
+      const c = classifyHref(t.attrGet("href"));
+      if (c.kind === "external") {
+        t.attrSet("href", c.href);
         t.attrSet("target", "_blank");
         t.attrSet("rel", "noopener noreferrer");
       }
@@ -181,5 +194,5 @@
     return cands.filter((el, i) => !(cands[i + 1] && el.contains(cands[i + 1]) && el !== cands[i + 1]));
   }
 
-  return { createMarkdown, parseBlocks, renderBlocks, blockForLine, targetsIn };
+  return { classifyHref, createMarkdown, parseBlocks, renderBlocks, blockForLine, targetsIn };
 });

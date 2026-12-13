@@ -63,7 +63,11 @@ function createWindow() {
   // Stay on the local app; web links (http/https only) open in the default browser, nothing else is opened.
   const openOutside = (url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); };
   win.webContents.on("will-navigate", (e, url) => {
-    if (!url.startsWith(serverUrl)) { e.preventDefault(); openOutside(url); }
+    if (!url.startsWith(serverUrl)) { e.preventDefault(); openOutside(url); return; }
+    // Same origin: only the app's own page ("/", hash changes included) may load, never a path such as /docs/x.md.
+    let path = "/";
+    try { path = new URL(url).pathname; } catch { e.preventDefault(); return; }
+    if (path !== "/") e.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
 }
