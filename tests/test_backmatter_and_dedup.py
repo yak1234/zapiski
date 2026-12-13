@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from qmd_next.config import CollectionConfig, QmdConfig
-from qmd_next.indexer import sync_collection
-from qmd_next.parser import parse_markdown_text
-from qmd_next.search import SearchFilters, search_bm25
-from qmd_next.store import Store
+from zapiski.config import CollectionConfig, ZapiskiConfig
+from zapiski.indexer import sync_collection
+from zapiski.parser import parse_markdown_text
+from zapiski.search import SearchFilters, search_bm25
+from zapiski.store import Store
 
 FILLER = [f"Body sentence {i} about the settler press and colonial politics in Algeria." for i in range(600)]
 BIB = [
@@ -74,7 +74,7 @@ def test_term_in_chunk_overlap_is_returned_once(tmp_path: Path):
     col = tmp_path / "docs"
     col.mkdir()
     (col / "a.md").write_text(f"# A\n\n{p1}\n\n{p2}\n\n{p3}\n", encoding="utf-8")
-    cfg = QmdConfig(
+    cfg = ZapiskiConfig(
         config_path=tmp_path / "i.yml",
         db_path=tmp_path / "i.sqlite",
         run_dir=tmp_path / "run",

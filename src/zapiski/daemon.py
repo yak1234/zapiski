@@ -18,7 +18,7 @@ from typing import Sequence
 
 import numpy as np
 
-from .config import QmdConfig, resolve_gguf_path
+from .config import ZapiskiConfig, resolve_gguf_path
 
 DEFAULT_IDLE_SECONDS = 600
 
@@ -158,10 +158,10 @@ class DaemonRoleStatus:
 class LlamaDaemonManager:
     """Manages on-demand local `llama-server` processes over user-private Unix sockets."""
 
-    def __init__(self, cfg: QmdConfig) -> None:
+    def __init__(self, cfg: ZapiskiConfig) -> None:
         self.cfg = cfg
         self.run_dir = cfg.run_dir
-        self.idle_seconds = int(os.environ.get("QMD_DAEMON_IDLE_SECS", str(DEFAULT_IDLE_SECONDS)))
+        self.idle_seconds = int(os.environ.get("ZAPISKI_DAEMON_IDLE_SECS", str(DEFAULT_IDLE_SECONDS)))
 
     def _ensure_run_dir(self) -> None:
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -197,7 +197,7 @@ class LlamaDaemonManager:
         if path is None:
             raise DaemonError(
                 f"Could not find local GGUF for {role} model ({spec}) in {self.cfg.models_dir}. "
-                f"Run `qmd doctor` to verify model paths."
+                f"Run `zapiski doctor` to verify model paths."
             )
         return path
 

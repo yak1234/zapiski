@@ -1,4 +1,4 @@
-"""`qmd mcp` serves the qmd-next index with the same tool names and arguments as upstream QMD."""
+"""`zapiski mcp` serves the zapiski index with the same tool names and arguments as upstream QMD."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import sys
 
 import pytest
 
-from qmd_next.config import load_config
-from qmd_next.mcp_server import build_server
+from zapiski.config import load_config
+from zapiski.mcp_server import build_server
 
 
 def _call(server, name, args):
@@ -99,12 +99,12 @@ def test_status_reports_counts(server):
     assert "lit:" in text
 
 
-def test_qmd_mcp_speaks_stdio(cli_env):
+def test_zapiski_mcp_speaks_stdio(cli_env):
     from mcp.client.session import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "qmd_next.cli", "mcp"], env=dict(os.environ), cwd=str(cli_env.parent)
+        command=sys.executable, args=["-m", "zapiski.cli", "mcp"], env=dict(os.environ), cwd=str(cli_env.parent)
     )
 
     async def run():

@@ -1,7 +1,7 @@
 """Record today's SQLite-qmd results as the parity baseline (run before any storage change).
 
 Runs the installed `qmd` as a subprocess against the real index and writes baseline.json.
-`rel_path` is the `file` field of each result (qmd://collection/relative-path).
+`rel_path` is the `file` field of each result (qmd://collection/relative-path; the baseline keeps the old scheme, test_parity.py compares without it).
 """
 
 from __future__ import annotations

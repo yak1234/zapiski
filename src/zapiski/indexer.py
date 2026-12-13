@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import lexical
-from .config import CollectionConfig, QmdConfig
+from .config import CollectionConfig, ZapiskiConfig
 from .daemon import DaemonError, LlamaDaemonManager
 from .parser import (
     BibEntry,
@@ -57,7 +57,7 @@ def _discover_files(col: CollectionConfig) -> list[tuple[str, Path, str]]:
     if not root.is_dir():
         return []
 
-    ignored_dirs = {".git", ".qmd", ".lit", "node_modules", "__pycache__", ".venv", ".obsidian"}
+    ignored_dirs = {".git", ".zapiski", ".lit", "node_modules", "__pycache__", ".venv", ".obsidian"}
     md_files: dict[str, Path] = {}
     md_stems: set[str] = set()
 
@@ -155,7 +155,7 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
             )
             report.errors.append(msg)
             if not quiet:
-                print(f"[qmd] error: {msg}", file=sys.stderr)
+                print(f"[zapiski] error: {msg}", file=sys.stderr)
             collided.update(paths)
             collided_keys.add(key)
             seen_paths.update(paths)
@@ -285,7 +285,7 @@ def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet:
         except Exception as exc:
             report.errors.append(f"{rel_path}: {exc}")
             if not quiet:
-                print(f"[qmd] warning: failed to index {rel_path}: {exc}", file=sys.stderr)
+                print(f"[zapiski] warning: failed to index {rel_path}: {exc}", file=sys.stderr)
 
     # Remove deleted files cleanly (documents, sections, chunks and their vectors). A row whose
     # doc_key was just rewritten under another rel_path (x.pdf -> x.md) is already gone.
@@ -323,7 +323,7 @@ def sync_collection(
 
 def sync_all(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     *,
     collections: list[str] | None = None,
     force: bool = False,
@@ -355,7 +355,7 @@ class EmbedReport:
 
 def embed_missing(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     *,
     collections: list[str] | None = None,
     force: bool = False,
@@ -423,7 +423,7 @@ def embed_missing(
                 progress(done, total)
             if show_progress:
                 pct = 100.0 * done / total
-                print(f"\r[qmd] embedding {done}/{total} chunks ({pct:.1f}%)...", end="", file=sys.stderr, flush=True)
+                print(f"\r[zapiski] embedding {done}/{total} chunks ({pct:.1f}%)...", end="", file=sys.stderr, flush=True)
     except BaseException:
         # The original error (e.g. the DaemonError naming the chunk) is what the caller sees; a
         # maintenance failure while it propagates is printed, not raised in its place.
@@ -432,18 +432,18 @@ def embed_missing(
                 with store.writing():
                     _maintain(store)
             except Exception as maint_exc:
-                print(f"[qmd] error: store maintenance after a failed embed also failed: {maint_exc}", file=sys.stderr)
+                print(f"[zapiski] error: store maintenance after a failed embed also failed: {maint_exc}", file=sys.stderr)
         raise
     if embedded:
         with store.writing():
             _maintain(store)
 
     if show_progress:
-        print(f"\r[qmd] embedded {embedded}/{total} chunks in {time.time() - t0:.1f}s.          ", file=sys.stderr)
+        print(f"\r[zapiski] embedded {embedded}/{total} chunks in {time.time() - t0:.1f}s.          ", file=sys.stderr)
     if stale and not quiet:
         print(
-            f"[qmd] warning: {stale} chunk(s) changed or were removed while being embedded; "
-            "not written. Run `qmd embed` again to embed their new text.",
+            f"[zapiski] warning: {stale} chunk(s) changed or were removed while being embedded; "
+            "not written. Run `zapiski embed` again to embed their new text.",
             file=sys.stderr,
         )
 

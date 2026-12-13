@@ -1,4 +1,4 @@
-"""Configuration, project-local .qmd/ discovery, and model path resolution."""
+"""Configuration, project-local .zapiski/ discovery, and model path resolution."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class CollectionConfig:
 
 
 @dataclass
-class QmdConfig:
+class ZapiskiConfig:
     config_path: Path
     db_path: Path  # legacy SQLite index, read only by migration
     run_dir: Path
@@ -38,28 +38,31 @@ class QmdConfig:
 
     def __post_init__(self) -> None:
         if self.store_path is None:
-            self.store_path = self.db_path.parent / "qmd.lancedb"
+            self.store_path = self.db_path.parent / "zapiski.lancedb"
 
 
-def default_config_dir() -> Path:
-    return Path(os.environ.get("QMD_CONFIG_DIR", "~/.config/qmd")).expanduser()
+LEGACY_CACHE_DIR = Path("~/.cache/qmd")  # where the previous tool kept `index-v2.sqlite`; migrate reads it
 
 
-def default_cache_dir() -> Path:
-    return Path(os.environ.get("QMD_CACHE_DIR", "~/.cache/qmd")).expanduser()
+def config_dir() -> Path:
+    return Path(os.environ.get("ZAPISKI_CONFIG_DIR", "~/.config/zapiski")).expanduser()
 
 
-def find_project_qmd_dir(start: Path | None = None) -> Path | None:
-    """Walk upward from CWD like git to find a project-local `.qmd/` directory."""
+def cache_dir() -> Path:
+    return Path(os.environ.get("ZAPISKI_CACHE_DIR", "~/.cache/zapiski")).expanduser()
+
+
+def find_project_zapiski_dir(start: Path | None = None) -> Path | None:
+    """Walk upward from CWD like git to find a project-local `.zapiski/` directory."""
     cur = (start or Path.cwd()).resolve()
     for candidate in (cur, *cur.parents):
-        qmd_dir = candidate / ".qmd"
-        if qmd_dir.is_dir() and (
-            (qmd_dir / "config.yml").exists()
-            or (qmd_dir / "index.sqlite").exists()
-            or (qmd_dir / "qmd.lancedb").exists()
+        zapiski_dir = candidate / ".zapiski"
+        if zapiski_dir.is_dir() and (
+            (zapiski_dir / "config.yml").exists()
+            or (zapiski_dir / "index.sqlite").exists()
+            or (zapiski_dir / "zapiski.lancedb").exists()
         ):
-            return qmd_dir
+            return zapiski_dir
     return None
 
 
@@ -89,31 +92,32 @@ def load_config(
     force_global: bool = False,
     index_name: str | None = None,
     cwd: Path | None = None,
-) -> QmdConfig:
-    """Load either project-local `.qmd/` config or global `~/.config/qmd/index.yml`."""
-    cache_dir = default_cache_dir()
-    models_dir = cache_dir / "models"
-    run_dir = cache_dir / "run"
+) -> ZapiskiConfig:
+    """Load either project-local `.zapiski/` config or global `~/.config/zapiski/index.yml`."""
+    cache_root = cache_dir()
+    models_dir = cache_root / "models"
+    run_dir = cache_root / "run"
 
-    local_dir = None if (force_global or index_name) else find_project_qmd_dir(cwd)
+    local_dir = None if (force_global or index_name) else find_project_zapiski_dir(cwd)
     if local_dir is not None:
         config_path = local_dir / "config.yml"
         db_path = local_dir / "index.sqlite"
-        store_path = local_dir / "qmd.lancedb"
+        store_path = local_dir / "zapiski.lancedb"
         is_local = True
     else:
         cfg_name = index_name or "index"
-        config_path = default_config_dir() / f"{cfg_name}.yml"
+        config_path = config_dir() / f"{cfg_name}.yml"
         db_name = f"{cfg_name}-v2.sqlite"
-        db_path = Path(os.environ.get("QMD_DB_PATH", str(cache_dir / db_name))).expanduser()
-        store_name = "qmd.lancedb" if cfg_name == "index" else f"{cfg_name}.lancedb"
-        store_path = cache_dir / store_name
+        # The legacy SQLite index lives where the old tool put it, not under the Zapiski cache.
+        db_path = Path(os.environ.get("ZAPISKI_DB_PATH", str(LEGACY_CACHE_DIR / db_name))).expanduser()
+        store_name = "zapiski.lancedb" if cfg_name == "index" else f"{cfg_name}.lancedb"
+        store_path = cache_root / store_name
         is_local = False
 
     data = _parse_yaml_config(config_path)
     models = data.get("models") or {}
-    embed_model = os.environ.get("QMD_EMBED_MODEL") or models.get("embed") or DEFAULT_EMBED_MODEL
-    rerank_model = os.environ.get("QMD_RERANK_MODEL") or models.get("rerank") or DEFAULT_RERANK_MODEL
+    embed_model = os.environ.get("ZAPISKI_EMBED_MODEL") or models.get("embed") or DEFAULT_EMBED_MODEL
+    rerank_model = os.environ.get("ZAPISKI_RERANK_MODEL") or models.get("rerank") or DEFAULT_RERANK_MODEL
 
     collections: dict[str, CollectionConfig] = {}
     for name, cdata in (data.get("collections") or {}).items():
@@ -134,7 +138,7 @@ def load_config(
             context={str(k): str(v) for k, v in ctx.items()},
         )
 
-    return QmdConfig(
+    return ZapiskiConfig(
         config_path=config_path,
         db_path=db_path,
         store_path=store_path,
@@ -148,7 +152,7 @@ def load_config(
     )
 
 
-def save_config(cfg: QmdConfig) -> None:
+def save_config(cfg: ZapiskiConfig) -> None:
     """Persist collection and context changes back to YAML without clobbering unknown keys."""
     existing = _parse_yaml_config(cfg.config_path)
     cols_out: dict[str, Any] = {}
@@ -208,7 +212,7 @@ def resolve_gguf_path(model_spec: str, models_dir: Path) -> Path | None:
     return None
 
 
-def resolve_context_for_file(cfg: QmdConfig, collection: str, rel_path: str) -> str:
+def resolve_context_for_file(cfg: ZapiskiConfig, collection: str, rel_path: str) -> str:
     """Resolve longest-prefix context description for a file inside a collection."""
     col = cfg.collections.get(collection)
     if not col or not col.context:
@@ -225,7 +229,7 @@ def resolve_context_for_file(cfg: QmdConfig, collection: str, rel_path: str) -> 
     return best_val or cfg.global_context
 
 
-def infer_default_collections(cfg: QmdConfig, explicit: list[str] | None, cwd: Path | None = None) -> list[str] | None:
+def infer_default_collections(cfg: ZapiskiConfig, explicit: list[str] | None, cwd: Path | None = None) -> list[str] | None:
     """If the user omitted -c, infer collection from CWD or single-collection setup."""
     if explicit:
         return explicit

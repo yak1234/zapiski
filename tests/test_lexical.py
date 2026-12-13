@@ -6,9 +6,9 @@ import hashlib
 
 import pytest
 
-from qmd_next import lexical
-from qmd_next.filters import SearchFilters
-from qmd_next.store import Store, docid_for, stable_doc_key
+from zapiski import lexical
+from zapiski.filters import SearchFilters
+from zapiski.store import Store, docid_for, stable_doc_key
 
 # Twelve long words that occur nowhere in the corpus, longest first (relaxed / fuzzy cap tests).
 _NONSENSE = [
@@ -89,7 +89,7 @@ DOCS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
 
 @pytest.fixture(scope="module")
 def store(tmp_path_factory) -> Store:
-    st = Store.open(tmp_path_factory.mktemp("lex") / "qmd.lancedb")
+    st = Store.open(tmp_path_factory.mktemp("lex") / "zapiski.lancedb")
     for collection, rel_path, title, chunks in DOCS:
         st.replace_document(
             _doc(collection, rel_path, title),
@@ -262,7 +262,7 @@ def test_lancedb_errors_propagate(store, monkeypatch):
 
 @pytest.fixture(scope="module")
 def lig_store(tmp_path_factory) -> Store:
-    st = Store.open(tmp_path_factory.mktemp("lig") / "qmd.lancedb")
+    st = Store.open(tmp_path_factory.mktemp("lig") / "zapiski.lancedb")
     texts = [
         "Une œuvre majeure du roman algérien.",
         "Cette oeuvre fut publiée à Paris.",
@@ -279,7 +279,7 @@ def lig_store(tmp_path_factory) -> Store:
 
 
 def test_fold_text_expands_ligatures_like_ascii_folding():
-    from qmd_next.query_parser import fold_for_index, fold_text
+    from zapiski.query_parser import fold_for_index, fold_text
 
     assert fold_text("œuvre Œuvre æther Æther Straße STRAẞE") == "oeuvre OEuvre aether AEther Strasse STRASSE"
     assert fold_for_index("Cœur") == "coeur"

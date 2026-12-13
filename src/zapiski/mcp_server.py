@@ -1,6 +1,6 @@
-"""MCP server over the qmd-next index, with upstream QMD's tool names, arguments and result shapes.
+"""MCP server over the zapiski index, with upstream QMD's tool names, arguments and result shapes.
 
-Tools: `query`, `get`, `multi_get`, `status`. Served over stdio by `qmd mcp`.
+Tools: `query`, `get`, `multi_get`, `status`. Served over stdio by `zapiski mcp`.
 """
 
 from __future__ import annotations
@@ -13,11 +13,11 @@ from mcp_types import CallToolResult, EmbeddedResource, TextContent, TextResourc
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .config import QmdConfig
+from .config import ZapiskiConfig
 from .daemon import DaemonError, LlamaDaemonManager
 from .query_parser import parse_structured_query
 from .search import SearchFilters, get_document_passage, search_hybrid
-from .store import Store
+from .store import SCHEME, Store, strip_scheme
 
 DEFAULT_MULTI_GET_MAX_BYTES = 65536  # upstream default; documents over it are skipped with a notice
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -60,13 +60,13 @@ def _error(msg: str) -> CallToolResult:
 def _resource(uri_path: str, text: str) -> EmbeddedResource:
     return EmbeddedResource(
         type="resource",
-        resource=TextResourceContents(uri=f"qmd://{uri_path}", mime_type="text/markdown", text=text),
+        resource=TextResourceContents(uri=f"{SCHEME}{uri_path}", mime_type="text/markdown", text=text),
     )
 
 
-def build_instructions(cfg: QmdConfig, store: Store) -> str:
+def build_instructions(cfg: ZapiskiConfig, store: Store) -> str:
     st = store.stats()
-    lines = [f"QMD is your local search engine over {st['documents']} markdown documents (qmd-next {__version__})."]
+    lines = [f"Zapiski is your local search engine over {st['documents']} markdown documents (zapiski {__version__})."]
     if cfg.global_context:
         lines.append(f"Context: {cfg.global_context}")
     if cfg.collections:
@@ -76,9 +76,9 @@ def build_instructions(cfg: QmdConfig, store: Store) -> str:
             "Call the `status` tool for collection descriptions, paths, and per-collection doc counts.",
         ]
     if st["chunks"] and not st["embedded_chunks"]:
-        lines += ["", "Note: No vector embeddings yet. Run `qmd embed` to enable semantic search (vec/hyde)."]
+        lines += ["", "Note: No vector embeddings yet. Run `zapiski embed` to enable semantic search (vec/hyde)."]
     elif st["unembedded_chunks"]:
-        lines += ["", f"Note: {st['unembedded_chunks']} chunks need embedding. Run `qmd embed` to update."]
+        lines += ["", f"Note: {st['unembedded_chunks']} chunks need embedding. Run `zapiski embed` to update."]
     lines += [
         "",
         "Search: Use `query` with sub-queries (lex/vec/hyde):",
@@ -111,11 +111,11 @@ def _split_line_suffix(file: str) -> tuple[str, int | None, int | None]:
     return file, None, None
 
 
-def build_server(cfg: QmdConfig) -> MCPServer:
+def build_server(cfg: ZapiskiConfig) -> MCPServer:
     # One Store for the server's lifetime; it reads with zero consistency lag, so it sees
-    # `qmd update` / `qmd embed` writes from other processes.
+    # `zapiski update` / `zapiski embed` writes from other processes.
     store = Store.open(cfg.store_path)
-    server = MCPServer(name="qmd", version=__version__, instructions=build_instructions(cfg, store))
+    server = MCPServer(name="zapiski", version=__version__, instructions=build_instructions(cfg, store))
     daemon = LlamaDaemonManager(cfg)
 
     @server.tool(name="query", title="Query", description=QUERY_DESCRIPTION, annotations=READ_ONLY)
@@ -224,7 +224,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
             header.append(f"<!-- citekey: {res.citekey} -->")
         if header:
             text = "\n".join(header) + "\n\n" + text
-        return CallToolResult(content=[_resource(res.file[len("qmd://") :], text)])
+        return CallToolResult(content=[_resource(strip_scheme(res.file), text)])
 
     @server.tool(
         name="multi_get",
@@ -252,7 +252,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
         if errors:
             content.append(TextContent(type="text", text="Errors:\n" + "\n".join(errors)))
         for d in docs:
-            path = d["file"][len("qmd://") :]
+            path = strip_scheme(d["file"])
             if d["skipped"]:
                 content.append(
                     TextContent(
@@ -270,7 +270,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
     @server.tool(
         name="status",
         title="Index Status",
-        description="Show the status of the QMD index: collections, document counts, and health information.",
+        description="Show the status of the Zapiski index: collections, document counts, and health information.",
         annotations=READ_ONLY,
     )
     def status() -> CallToolResult:
@@ -291,7 +291,7 @@ def build_server(cfg: QmdConfig) -> MCPServer:
                 }
             )
         lines = [
-            "QMD Index Status:",
+            "Zapiski Index Status:",
             f"  Index: {cfg.store_path}",
             f"  Total documents: {st['documents']}",
             f"  Chunks: {st['chunks']} ({st['embedded_chunks']} embedded, {st['unembedded_chunks']} pending)",

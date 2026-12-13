@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from qmd_next.config import load_config
-from qmd_next.cli import main as cli_main
-from qmd_next.server import build_app
-from qmd_next.store import EMBED_DIM
+from zapiski.config import load_config
+from zapiski.cli import main as cli_main
+from zapiski.server import build_app
+from zapiski.store import EMBED_DIM
 
 
 @pytest.fixture
@@ -131,7 +131,7 @@ def test_embed_job_reports_progress_and_finishes(client, monkeypatch):
             calls.append(len(texts))
             return np.ones((len(texts), EMBED_DIM), dtype=np.float32)
 
-    monkeypatch.setattr("qmd_next.indexer.LlamaDaemonManager", FakeDaemon)
+    monkeypatch.setattr("zapiski.indexer.LlamaDaemonManager", FakeDaemon)
     job = client.post("/api/jobs", json={"action": "embed"}).json()
     done = _wait_job(client, job["id"])
     assert done["state"] == "done", done
@@ -146,7 +146,7 @@ def test_unknown_job_action_is_400(client):
 def test_index_page_is_served(client):
     r = client.get("/")
     assert r.status_code == 200
-    assert "<title>QMD</title>" in r.text
+    assert "<title>Zapiski</title>" in r.text
 
 
 def test_server_sees_cli_writes_through_its_long_lived_store(client, cli_env, capsys):

@@ -1,4 +1,4 @@
-"""Local HTTP API and web UI for the qmd index. Served by `qmd serve`; the Electron app in `desktop/` opens it.
+"""Local HTTP API and web UI for the zapiski index. Served by `zapiski serve`; the Electron app in `desktop/` opens it.
 
 Binds to 127.0.0.1 only. The app keeps one long-lived LanceDB `Store` per store path for the whole process:
 requests read through it (it reads with zero consistency lag, so writes by the CLI show up at once), and
@@ -23,7 +23,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__
-from .config import CollectionConfig, QmdConfig, load_config, save_config
+from .config import CollectionConfig, ZapiskiConfig, load_config, save_config
 from .daemon import DaemonError, LlamaDaemonManager
 from .indexer import embed_missing, sync_all
 from .query_parser import parse_structured_query
@@ -42,7 +42,7 @@ class StorePool:
         self._stores: dict[Path, Store] = {}
         self._lock = threading.Lock()
 
-    def get(self, cfg: QmdConfig) -> Store:
+    def get(self, cfg: ZapiskiConfig) -> Store:
         path = Path(cfg.store_path)
         with self._lock:
             store = self._stores.get(path)
@@ -103,7 +103,7 @@ class JobRunner:
         return next((j for j in self.jobs.values() if j.state == "running"), None)
 
     def start(
-        self, cfg_loader, store_for: Callable[[QmdConfig], Store], action: str, collection: str | None, force: bool
+        self, cfg_loader, store_for: Callable[[ZapiskiConfig], Store], action: str, collection: str | None, force: bool
     ) -> Job:
         with self._lock:
             if self.busy():
@@ -113,9 +113,9 @@ class JobRunner:
         threading.Thread(target=self._run, args=(job, cfg_loader, store_for, force), daemon=True).start()
         return job
 
-    def _run(self, job: Job, cfg_loader, store_for: Callable[[QmdConfig], Store], force: bool) -> None:
+    def _run(self, job: Job, cfg_loader, store_for: Callable[[ZapiskiConfig], Store], force: bool) -> None:
         try:
-            cfg: QmdConfig = cfg_loader()
+            cfg: ZapiskiConfig = cfg_loader()
             cols = [job.collection] if job.collection else None
             store = store_for(cfg)
             if job.action in ("update", "add"):
@@ -159,13 +159,13 @@ class JobRunner:
             job.finished = time.time()
 
 
-def build_app(cfg: QmdConfig | None = None) -> Starlette:
+def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
     """`cfg` is used for tests; otherwise the config is re-read on each request so CLI edits show up."""
     fixed_cfg = cfg
     runner = JobRunner()
     stores = StorePool()
 
-    def current_cfg() -> QmdConfig:
+    def current_cfg() -> ZapiskiConfig:
         return load_config() if fixed_cfg is None else _reload(fixed_cfg)
 
     async def status(request: Request) -> JSONResponse:
@@ -228,7 +228,7 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
             )
         return JSONResponse(out)
 
-    def _add_collection(cfg: QmdConfig, body: dict[str, Any]) -> JSONResponse:
+    def _add_collection(cfg: ZapiskiConfig, body: dict[str, Any]) -> JSONResponse:
         raw = (body.get("path") or "").strip()
         if not raw:
             return _err(400, "path is required")
@@ -349,7 +349,7 @@ def build_app(cfg: QmdConfig | None = None) -> Starlette:
     return Starlette(routes=routes)
 
 
-def _reload(cfg: QmdConfig) -> QmdConfig:
+def _reload(cfg: ZapiskiConfig) -> ZapiskiConfig:
     """Re-read collections from the same config file, keeping the given paths (tests pin these)."""
     fresh = load_config()
     if fresh.config_path == cfg.config_path:
@@ -366,5 +366,5 @@ def serve(host: str = "127.0.0.1", port: int = 7700) -> None:
         with socket.socket() as s:
             s.bind((host, 0))
             port = s.getsockname()[1]
-    print(f"QMD_SERVE_READY http://{host}:{port}", flush=True)
+    print(f"ZAPISKI_SERVE_READY http://{host}:{port}", flush=True)
     uvicorn.run(build_app(), host=host, port=port, log_level="warning")

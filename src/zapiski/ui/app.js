@@ -1,5 +1,5 @@
 "use strict";
-// QMD app: Reader, Search, Collections over the local qmd API (/api/*).
+// Zapiski app: Reader, Search, Collections over the local Zapiski API (/api/*).
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -32,7 +32,7 @@ async function refreshStatus() {
   try {
     state.status = await api("/api/status");
   } catch (e) {
-    $("#health").innerHTML = `<span class="dot bad"></span>Can't reach qmd`;
+    $("#health").innerHTML = `<span class="dot bad"></span>Can't reach zapiski`;
     return;
   }
   const st = state.status;
@@ -174,10 +174,10 @@ function shq(s) { return `'${s.replace(/'/g, "'\\''")}'`; }
 function updateCli() {
   const b = searchBody();
   const parts = [];
-  if (b.mode === "keyword") parts.push(`qmd search ${shq(b.lex || b.vec || "")}`);
-  else if (b.mode === "meaning") parts.push(`qmd vsearch ${shq(b.vec || b.lex || "")}`);
+  if (b.mode === "keyword") parts.push(`zapiski search ${shq(b.lex || b.vec || "")}`);
+  else if (b.mode === "meaning") parts.push(`zapiski vsearch ${shq(b.vec || b.lex || "")}`);
   else {
-    parts.push("qmd query");
+    parts.push("zapiski query");
     if (b.intent) parts.push(`--intent ${shq(b.intent)}`);
     if (b.lex) parts.push(`--lex ${shq(b.lex)}`);
     if (b.vec) parts.push(`--vec ${shq(b.vec)}`);

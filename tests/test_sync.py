@@ -9,16 +9,16 @@ from pathlib import Path
 import fitz
 import numpy as np
 
-from qmd_next import lexical
-from qmd_next.cli import main as cli_main
-from qmd_next.filters import SearchFilters
-from qmd_next.config import CollectionConfig, QmdConfig, find_project_qmd_dir
-from qmd_next.indexer import sync_all, sync_collection
-from qmd_next.store import EMBED_DIM, Store, docid_for, stable_doc_key
+from zapiski import lexical
+from zapiski.cli import main as cli_main
+from zapiski.filters import SearchFilters
+from zapiski.config import CollectionConfig, ZapiskiConfig, find_project_zapiski_dir
+from zapiski.indexer import sync_all, sync_collection
+from zapiski.store import EMBED_DIM, Store, docid_for, stable_doc_key
 
 
-def _make_cfg(tmp_path: Path, col_dir: Path, bib_path: Path | None = None) -> QmdConfig:
-    return QmdConfig(
+def _make_cfg(tmp_path: Path, col_dir: Path, bib_path: Path | None = None) -> ZapiskiConfig:
+    return ZapiskiConfig(
         config_path=tmp_path / "index.yml",
         db_path=tmp_path / "index.sqlite",
         run_dir=tmp_path / "run",
@@ -36,7 +36,7 @@ def _make_cfg(tmp_path: Path, col_dir: Path, bib_path: Path | None = None) -> Qm
     )
 
 
-def _store(cfg: QmdConfig) -> Store:
+def _store(cfg: ZapiskiConfig) -> Store:
     return Store.open(cfg.store_path)
 
 
@@ -133,10 +133,10 @@ def test_embedding_reuse_across_minor_document_edits(tmp_path: Path):
 
 
 def test_content_edit_keeps_docid(cli_env, tmp_path: Path):
-    from qmd_next.config import load_config
+    from zapiski.config import load_config
 
     cfg = load_config()
-    assert cfg.store_path.name == "qmd.lancedb" and cfg.store_path.exists()
+    assert cfg.store_path.name == "zapiski.lancedb" and cfg.store_path.exists()
     store = _store(cfg)
     before = store.document_by_key(stable_doc_key("lit", "short.md"))
     assert before is not None
@@ -182,7 +182,7 @@ def test_doc_key_collision_is_an_error_and_writes_nothing(tmp_path: Path, capsys
     col_dir.mkdir()
     (col_dir / "x.md").write_text("# X md\n\nmarkdown body alpha\n", encoding="utf-8")
     col = CollectionConfig(name="lit", path=col_dir, pattern="**/*", include_pdf=False)
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     sync_collection(store, col, quiet=True)
     stored = store.document_by_key(stable_doc_key("lit", "x.md"))
     chunks_before = _chunks(store)
@@ -211,7 +211,7 @@ def test_doc_key_collision_keeps_stored_row_of_another_rel_path(tmp_path: Path):
     old = col_dir / "x.markdown"
     old.write_text("# X\n\nold body\n", encoding="utf-8")
     col = CollectionConfig(name="lit", path=col_dir, pattern="**/*", include_pdf=False)
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     sync_collection(store, col, quiet=True)
     stored = store.document_by_key(stable_doc_key("lit", "x.md"))
     assert stored["rel_path"] == "x.markdown"
@@ -364,9 +364,9 @@ def test_chunk_snippets_ocr_fallback_footnote_filter_and_citation_verify_contrac
     ]
     (col_dir / "gosnell.md").write_text("\n".join(body_lines), encoding="utf-8")
 
-    # Configure isolated QMD config & cache dirs via env vars
-    monkeypatch.setenv("QMD_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("QMD_CACHE_DIR", str(tmp_path / "cache"))
+    # Configure isolated Zapiski config & cache dirs via env vars
+    monkeypatch.setenv("ZAPISKI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("ZAPISKI_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.chdir(tmp_path)
 
     assert cli_main(["collection", "add", str(col_dir), "--name", "algerian_literature", "--bib", str(bib)]) == 0
@@ -374,12 +374,12 @@ def test_chunk_snippets_ocr_fallback_footnote_filter_and_citation_verify_contrac
     assert cli_main(["update"]) == 0
     capsys.readouterr()
 
-    # 1. verify_citations.py contract: `qmd search <title> -c <col> -n 3 --format json`
+    # 1. verify_citations.py contract: `zapiski search <title> -c <col> -n 3 --format json`
     rc = cli_main(["search", "The Politics of Frenchness in Colonial Algeria", "-c", "algerian_literature", "-n", "3", "--format", "json"])
     assert rc == 0
     hits = json.loads(capsys.readouterr().out)
     assert len(hits) >= 1
-    assert hits[0]["file"] == "qmd://algerian_literature/gosnell.md"
+    assert hits[0]["file"] == "zapiski://algerian_literature/gosnell.md"
     assert hits[0]["citekey"] == "gosnell2002"
     assert hits[0]["docid"].startswith("#")
 
@@ -398,7 +398,7 @@ def test_chunk_snippets_ocr_fallback_footnote_filter_and_citation_verify_contrac
     assert all(h["kind"] != "footnote" for h in saada_hits)
     assert any("Al-Saada" in h["snippet"] for h in saada_hits)
 
-    # 4. verify_citations.py contract: `qmd get "#docid:start:count" --no-line-numbers`
+    # 4. verify_citations.py contract: `zapiski get "#docid:start:count" --no-line-numbers`
     docid = echo_hits[0]["docid"]
     start = max(1, echo_hits[0]["line"] - 2)
     rc = cli_main(["get", f"{docid}:{start}:5", "--no-line-numbers"])
@@ -408,7 +408,7 @@ def test_chunk_snippets_ocr_fallback_footnote_filter_and_citation_verify_contrac
     passage_body = got.split("\n---\n", 1)[1]
     assert "UEcho d'Alger" in passage_body
 
-    # 5. Citekey lookup in `qmd get`
+    # 5. Citekey lookup in `zapiski get`
     rc = cli_main(["get", f"gosnell2002:{start}-{start+4}", "--no-line-numbers"])
     assert rc == 0
     assert "UEcho d'Alger" in capsys.readouterr().out
@@ -419,11 +419,11 @@ def test_chunk_snippets_ocr_fallback_footnote_filter_and_citation_verify_contrac
     assert json.loads(capsys.readouterr().out) == []
 
 
-def test_project_local_qmd_discovery(tmp_path: Path):
+def test_project_local_zapiski_discovery(tmp_path: Path):
     proj = tmp_path / "my_paper"
     nested = proj / "sections" / "drafts"
     nested.mkdir(parents=True)
-    qmd_dir = proj / ".qmd"
-    qmd_dir.mkdir()
-    (qmd_dir / "config.yml").write_text("collections: {}\n", encoding="utf-8")
-    assert find_project_qmd_dir(nested) == qmd_dir.resolve()
+    zapiski_dir = proj / ".zapiski"
+    zapiski_dir.mkdir()
+    (zapiski_dir / "config.yml").write_text("collections: {}\n", encoding="utf-8")
+    assert find_project_zapiski_dir(nested) == zapiski_dir.resolve()

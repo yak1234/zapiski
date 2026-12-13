@@ -7,11 +7,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qmd_next.config import CollectionConfig, QmdConfig
-from qmd_next.indexer import sync_collection
-from qmd_next.query_parser import parse_structured_query
-from qmd_next.search import SearchFilters, search_bm25, search_hybrid, search_vector
-from qmd_next.store import EMBED_DIM, Store
+from zapiski.config import CollectionConfig, ZapiskiConfig
+from zapiski.indexer import sync_collection
+from zapiski.query_parser import parse_structured_query
+from zapiski.search import SearchFilters, search_bm25, search_hybrid, search_vector
+from zapiski.store import EMBED_DIM, Store
 
 FILLER = [f"Body sentence {i} about the settler press and colonial politics in Algeria." for i in range(600)]
 BIB = ["* Ageron, Charles-Robert. *Histoire de l'Algérie contemporaine.* Paris: PUF, 1979."]
@@ -54,7 +54,7 @@ def env(tmp_path: Path):
     lines = ["# The Politics of Frenchness", ""] + FILLER + ["", "# Bibliography", ""] + BIB
     (col / "book.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (col / "short.md").write_text("# Short\n\nAl-Umma was founded in 1930.\n", encoding="utf-8")
-    cfg = QmdConfig(
+    cfg = ZapiskiConfig(
         config_path=tmp_path / "i.yml",
         db_path=tmp_path / "i.sqlite",
         run_dir=tmp_path / "run",
@@ -109,7 +109,7 @@ def test_vector_search_kind_weight_ranks_beyond_raw_top_k(tmp_path: Path):
     entries = [f"* Author{i}, Name. *Title number {i} of a book.* Paris: PUF, 19{i % 100:02d}." for i in range(2000)]
     lines = ["# T", ""] + FILLER + ["", "# Bibliography", ""] + entries
     (col / "big.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    cfg = QmdConfig(
+    cfg = ZapiskiConfig(
         config_path=tmp_path / "i.yml",
         db_path=tmp_path / "i.sqlite",
         run_dir=tmp_path / "run",
@@ -185,7 +185,7 @@ def test_bm25_search_hits_carry_store_fields(env):
     hits = search_bm25(store, cfg, "Al-Umma", SearchFilters(), limit=5)
     assert hits and hits[0].rel_path == "short.md"
     h = hits[0]
-    assert h.file == "qmd://lit/short.md" and h.title == "Short" and h.docid.startswith("#")
+    assert h.file == "zapiski://lit/short.md" and h.title == "Short" and h.docid.startswith("#")
     assert h.line == 3 and "3: Al-Umma was founded in 1930." in h.snippet
     assert h.abs_path.endswith("short.md") and h.chunk_text.endswith("Al-Umma was founded in 1930.")
 

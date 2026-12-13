@@ -11,13 +11,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qmd_next import daemon as daemon_mod
-from qmd_next.config import QmdConfig
-from qmd_next.daemon import DaemonError, LlamaDaemonManager
+from zapiski import daemon as daemon_mod
+from zapiski.config import ZapiskiConfig
+from zapiski.daemon import DaemonError, LlamaDaemonManager
 
 
-def _cfg(tmp_path: Path) -> QmdConfig:
-    return QmdConfig(
+def _cfg(tmp_path: Path) -> ZapiskiConfig:
+    return ZapiskiConfig(
         config_path=tmp_path / "index.yml",
         db_path=tmp_path / "index.sqlite",
         run_dir=tmp_path / "run",
@@ -113,9 +113,9 @@ class _NoModels:
 
 
 def _synced_store(tmp_path: Path, files: dict[str, str]):
-    from qmd_next.config import CollectionConfig
-    from qmd_next.indexer import sync_collection
-    from qmd_next.store import Store
+    from zapiski.config import CollectionConfig
+    from zapiski.indexer import sync_collection
+    from zapiski.store import Store
 
     col = tmp_path / "docs"
     col.mkdir()
@@ -129,9 +129,9 @@ def _synced_store(tmp_path: Path, files: dict[str, str]):
 
 
 def test_hybrid_warns_on_stderr_when_models_unavailable(tmp_path, capsys):
-    from qmd_next.query_parser import parse_structured_query
-    from qmd_next.search import SearchFilters, search_hybrid
-    from qmd_next.store import EMBED_DIM
+    from zapiski.query_parser import parse_structured_query
+    from zapiski.search import SearchFilters, search_hybrid
+    from zapiski.store import EMBED_DIM
 
     cfg, store = _synced_store(tmp_path, {"a.md": "# A\n\nAl-Umma was founded in 1930.\n"})
     cids = store._column("chunks", "chunk_id")
@@ -145,8 +145,8 @@ def test_hybrid_warns_on_stderr_when_models_unavailable(tmp_path, capsys):
 
 
 def test_embed_missing_fills_vectors_and_reports_chunk_on_failure(tmp_path, monkeypatch):
-    from qmd_next.indexer import embed_missing
-    from qmd_next.store import EMBED_DIM
+    from zapiski.indexer import embed_missing
+    from zapiski.store import EMBED_DIM
 
     cfg, store = _synced_store(tmp_path, {"a.md": "# A\n\nshort\n\n# B\n\n" + ("long " * 400) + "\n"})
     rows = store._rows("chunks", columns=["chunk_id", "text"])
@@ -180,7 +180,7 @@ def test_embed_missing_fills_vectors_and_reports_chunk_on_failure(tmp_path, monk
 
 
 def test_embed_missing_rejects_vectors_of_the_wrong_dimension(tmp_path, monkeypatch):
-    from qmd_next.indexer import embed_missing
+    from zapiski.indexer import embed_missing
 
     cfg, store = _synced_store(tmp_path, {"a.md": "# A\n\nAl-Umma.\n"})
     monkeypatch.setattr(LlamaDaemonManager, "ensure_running", lambda self, role: tmp_path / "embed.sock")
@@ -191,8 +191,8 @@ def test_embed_missing_rejects_vectors_of_the_wrong_dimension(tmp_path, monkeypa
 
 
 def test_embed_failure_error_survives_failing_maintenance(tmp_path, monkeypatch, capsys):
-    from qmd_next import indexer
-    from qmd_next.store import EMBED_DIM
+    from zapiski import indexer
+    from zapiski.store import EMBED_DIM
 
     cfg, store = _synced_store(
         tmp_path, {"a.md": "# A\n\nshort\n\n# B\n\n" + ("long " * 400) + "\n"}

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "qmd-next"
+name = "zapiski"
 version = "3.1.0"
 description = "Chunk-first, BibTeX-aware local literature & markdown hybrid search CLI with warm Metal llama-server daemon"
 requires-python = ">=3.10"
@@ -22,10 +22,10 @@ dev = [
 ]
 
 [project.scripts]
-qmd = "qmd_next.cli:main"
+zapiski = "zapiski.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/qmd_next"]
+packages = ["src/zapiski"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

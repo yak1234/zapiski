@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from qmd_next.query_parser import parse_structured_query
+from zapiski.query_parser import parse_structured_query
 
 
 def test_parse_legacy_dsl_and_typed_flags():
@@ -15,7 +15,7 @@ def test_parse_legacy_dsl_and_typed_flags():
 
 # ---------------------------------------------------------------- neutral plan API (LanceDB)
 
-from qmd_next.query_parser import QueryPlan, build_query_plan, fold_text  # noqa: E402
+from zapiski.query_parser import QueryPlan, build_query_plan, fold_text  # noqa: E402
 
 
 def test_plan_elision_and_folding():

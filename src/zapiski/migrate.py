@@ -1,4 +1,4 @@
-"""`qmd migrate`: move a legacy SQLite index (`index-v2.sqlite`) into the LanceDB store.
+"""`zapiski migrate`: move a legacy SQLite index (`index-v2.sqlite`) into the LanceDB store.
 
 Nothing is re-parsed, re-chunked or re-embedded: every document, section, chunk and BibTeX entry
 is copied as stored, and each chunk's float16 embedding is widened to float32 with its model id.
@@ -16,8 +16,8 @@ is copied as stored, and each chunk's float16 embedding is widened to float32 wi
   are deleted from the store (after the tag) and written again, and the number of store documents
   removed is reported.
 - If a write fails, the error names how many documents were fully written and the exact recovery
-  command: `qmd versions --restore <N>` (the store version from before the migration), or
-  `qmd migrate --force` to write everything again.
+  command: `zapiski versions --restore <N>` (the store version from before the migration), or
+  `zapiski migrate --force` to write everything again.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 
 from . import lexical
-from .config import QmdConfig
+from .config import ZapiskiConfig
 from .indexer import _rebuild_tag
 from .store import EMBED_DIM, Store, stable_doc_key
 
@@ -208,7 +208,7 @@ def _open_read_only(path: Path) -> sqlite3.Connection:
     missing = [t for t in _REQUIRED_TABLES if t not in names]
     if missing:
         con.close()
-        raise MigrationError(f"{path} is not a qmd index-v2 SQLite file (missing tables: {', '.join(missing)})")
+        raise MigrationError(f"{path} is not a legacy index-v2 SQLite file (missing tables: {', '.join(missing)})")
     return con
 
 
@@ -286,7 +286,7 @@ def _chunk_rows(doc: dict, rows: list[dict], report: MigrateReport) -> list[dict
     return out
 
 
-def migrate_sqlite(sqlite_path: Path, store: Store, cfg: QmdConfig, *, force: bool = False) -> MigrateReport:
+def migrate_sqlite(sqlite_path: Path, store: Store, cfg: ZapiskiConfig, *, force: bool = False) -> MigrateReport:
     """Copy a legacy index-v2 SQLite file into `store` without re-embedding; see the module doc."""
     sqlite_path = Path(sqlite_path).expanduser()
     if not sqlite_path.is_file():
@@ -346,8 +346,8 @@ def migrate_sqlite(sqlite_path: Path, store: Store, cfg: QmdConfig, *, force: bo
             detail = f" (document {report.documents} has its rows but no alias)" if partial else ""
             raise MigrationError(
                 f"migration failed after writing {written} of {len(planned)} documents{detail} "
-                f"({type(exc).__name__}: {exc}). Recover with `qmd versions --restore {pre_version}` "
+                f"({type(exc).__name__}: {exc}). Recover with `zapiski versions --restore {pre_version}` "
                 f"(the state before migration, tag {report.tag}), or write everything again with "
-                "`qmd migrate --force`."
+                "`zapiski migrate --force`."
             ) from exc
     return report

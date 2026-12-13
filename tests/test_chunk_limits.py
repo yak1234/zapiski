@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from qmd_next.parser import MAX_CHUNK_CHARS, parse_markdown_text
+from zapiski.parser import MAX_CHUNK_CHARS, parse_markdown_text
 
 
 def _words(text: str) -> list[str]:

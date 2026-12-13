@@ -1,4 +1,4 @@
-"""One LanceDB store for the QMD index: tables, writes, reads, filters and store-wide versions.
+"""One LanceDB store for the Zapiski index: tables, writes, reads, filters and store-wide versions.
 
 LanceDB has no joins, so every chunk row carries the document fields that search filters on
 (collection, docid, rel_path, abs_path, doc_title, citekey, authors, year).
@@ -11,7 +11,7 @@ version), and `tag(name)` puts a LanceDB tag with that same name on every data t
 current version, so `optimize()` never prunes a tagged state.
 
 Writes. Every write operation runs inside `Store.writing()`: an exclusive `fcntl.flock` on
-`<store>/.qmd-write.lock`, held for the whole operation, so two processes never interleave
+`<store>/.zapiski-write.lock`, held for the whole operation, so two processes never interleave
 writes or allocate the same chunk id / store version. Readers take no lock.
 """
 
@@ -37,8 +37,8 @@ from .query_parser import fold_for_index
 
 EMBED_DIM = 768
 RETENTION = timedelta(days=30)
-LOCK_FILE = ".qmd-write.lock"
-WAITING_MESSAGE = "waiting for another qmd write to finish…"
+LOCK_FILE = ".zapiski-write.lock"
+WAITING_MESSAGE = "waiting for another zapiski write to finish…"
 
 DOCUMENTS_SCHEMA = pa.schema(
     [
@@ -160,6 +160,32 @@ def stable_doc_key(collection: str, rel_path: str) -> str:
     return f"{collection}/{stem}"
 
 
+SCHEME = "zapiski://"
+LEGACY_SCHEME = "qmd://"  # accepted on input only; never written
+
+
+def strip_scheme(ref: str) -> str | None:
+    """The part after `zapiski://` (or the legacy `qmd://`), or None when `ref` has neither scheme."""
+    for scheme in (SCHEME, LEGACY_SCHEME):
+        if ref.startswith(scheme):
+            return ref[len(scheme) :]
+    return None
+
+
+def parse_uri(ref: str) -> tuple[str, str] | None:
+    """`zapiski://col/rel/path` (or legacy `qmd://col/rel/path`) -> (collection, rel_path); None otherwise."""
+    rest = strip_scheme(ref.strip())
+    if rest is None or "/" not in rest:
+        return None
+    col, rel = rest.split("/", 1)
+    return col, rel
+
+
+def uri_for(collection: str, rel_path: str) -> str:
+    """The URI Zapiski prints for a document."""
+    return f"{SCHEME}{collection}/{rel_path}"
+
+
 def docid_for(collection: str, rel_path: str) -> str:
     """Short docid `#xxxxxx` from the stable doc key (not the content hash)."""
     return "#" + hashlib.sha256(stable_doc_key(collection, rel_path).encode("utf-8")).hexdigest()[:6]
@@ -189,7 +215,7 @@ class RollbackError(RuntimeError):
 
 
 class Store:
-    """The QMD LanceDB database. Open with `Store.open(path)`."""
+    """The Zapiski LanceDB database. Open with `Store.open(path)`."""
 
     def __init__(self, path: Path, db: Any) -> None:
         self.path = path
@@ -231,7 +257,7 @@ class Store:
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        # Another process holds the lock (e.g. a long `qmd update`); say so once
+                        # Another process holds the lock (e.g. a long `zapiski update`); say so once
                         # instead of hanging silently, then wait for it.
                         print(WAITING_MESSAGE, file=sys.stderr, flush=True)
                         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -631,7 +657,7 @@ class Store:
         return self._column("doc_aliases", "doc_key", f"old_docid = {sql_str(docid)}")
 
     def find_document(self, ref: str, collections: list[str] | None = None) -> dict | None:
-        """Resolve `#docid` (or an alias), `qmd://col/path`, citekey, `col/path`, path, or substring.
+        """Resolve `#docid` (or an alias), `zapiski://col/path` (or legacy `qmd://col/path`), citekey, `col/path`, path, or substring.
 
         Same precedence as the SQLite `get_document_passage`.
         """
@@ -646,11 +672,11 @@ class Store:
                     row = self._first_doc(f"doc_key IN {_sql_in(keys)}{col_sql}")
             return row
 
-        if ref.startswith("qmd://"):
-            rest = ref[len("qmd://") :]
-            if "/" not in rest:
+        if strip_scheme(ref) is not None:
+            parsed = parse_uri(ref)
+            if parsed is None:
                 return None
-            col_name, rel_path = rest.split("/", 1)
+            col_name, rel_path = parsed
             return self._first_doc(f"collection = {sql_str(col_name)} AND rel_path = {sql_str(rel_path)}")
 
         # 1. exact citekey (case-insensitive)
@@ -692,8 +718,8 @@ class Store:
                     clauses.append(f"(docid = {sql_str(df)} OR doc_key IN {_sql_in(alias_keys)})")
                 else:
                     clauses.append(f"docid = {sql_str(df)}")
-            elif df.startswith("qmd://"):
-                rest = df[len("qmd://") :]
+            elif strip_scheme(df) is not None:
+                rest = strip_scheme(df)
                 if "/" in rest:
                     col_part, path_part = rest.split("/", 1)
                     clauses.append(f"(collection = {sql_str(col_part)} AND rel_path = {sql_str(path_part)})")

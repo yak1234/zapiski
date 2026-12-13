@@ -9,11 +9,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qmd_next import cli as cli_mod
-from qmd_next.cli import main as cli_main
-from qmd_next.config import load_config
-from qmd_next.daemon import gguf_embedding_length
-from qmd_next.store import EMBED_DIM, Store, docid_for
+from zapiski import cli as cli_mod
+from zapiski.cli import main as cli_main
+from zapiski.config import load_config
+from zapiski.daemon import gguf_embedding_length
+from zapiski.store import EMBED_DIM, Store, docid_for
 
 
 def _open() -> Store:
@@ -72,7 +72,7 @@ def test_collection_remove_deletes_every_row_of_the_collection(cli_env, tmp_path
         store.close()
     assert cli_main(["search", "Al-Umma", "--json", "--all-kinds"]) == 0
     assert json.loads(capsys.readouterr().out) == []
-    assert cli_main(["get", "qmd://lit/short.md"]) == 1
+    assert cli_main(["get", "zapiski://lit/short.md"]) == 1
 
 
 def test_collection_rename_keeps_vectors_and_old_docid(cli_env, capsys):
@@ -97,7 +97,7 @@ def test_collection_rename_keeps_vectors_and_old_docid(cli_env, capsys):
 
     assert cli_main(["search", "Al-Umma", "--json"]) == 0
     hits = json.loads(capsys.readouterr().out)
-    assert hits[0]["file"] == "qmd://press/short.md"
+    assert hits[0]["file"] == "zapiski://press/short.md"
     assert hits[0]["docid"] == docid_for("press", "short.md")
     assert cli_main(["get", f"{old_docid}:3:1", "--no-line-numbers"]) == 0
     assert capsys.readouterr().out.rstrip("\n").endswith("Al-Umma was founded in 1930.")
@@ -121,7 +121,7 @@ def test_update_force_tags_exactly_once(cli_env, capsys):
 
 
 def test_embed_force_tags_exactly_once(cli_env, capsys, monkeypatch):
-    monkeypatch.setattr("qmd_next.indexer.LlamaDaemonManager", FakeDaemon)
+    monkeypatch.setattr("zapiski.indexer.LlamaDaemonManager", FakeDaemon)
     store = _open()
     try:
         before = _rebuild_tags(store)
@@ -160,7 +160,7 @@ def test_status_json_keeps_keys_and_adds_store_fields(cli_env, capsys):
     for key in ("version", "scope", "config_path", "db_path", "db_size_mb", "stats", "integrity_ok", "orphans", "daemons"):
         assert key in out
     assert out["db_path"] == out["store_path"] == str(cfg.store_path)
-    assert isinstance(out["version"], str)  # the qmd-next version, as before
+    assert isinstance(out["version"], str)  # the zapiski version, as before
     store = _open()
     try:
         assert out["store_version"] == store.version()
@@ -230,22 +230,22 @@ def test_cleanup_optimizes_the_store(cli_env, capsys):
 
 
 def test_init_creates_local_lancedb_store(tmp_path: Path, monkeypatch, capsys):
-    monkeypatch.setenv("QMD_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("QMD_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("ZAPISKI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("ZAPISKI_CACHE_DIR", str(tmp_path / "cache"))
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "a.md").write_text("# A\n\nLocal text.\n", encoding="utf-8")
     monkeypatch.chdir(proj)
     assert cli_main(["init"]) == 0
     capsys.readouterr()
-    assert (proj / ".qmd" / "qmd.lancedb").is_dir()
-    assert not (proj / ".qmd" / "index.sqlite").exists()
+    assert (proj / ".zapiski" / "zapiski.lancedb").is_dir()
+    assert not (proj / ".zapiski" / "index.sqlite").exists()
     cfg = load_config()
-    assert cfg.is_project_local and cfg.store_path == proj / ".qmd" / "qmd.lancedb"
+    assert cfg.is_project_local and cfg.store_path == proj / ".zapiski" / "zapiski.lancedb"
     assert cli_main(["update"]) == 0
     capsys.readouterr()
     assert cli_main(["search", "Local", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)[0]["file"] == "qmd://proj/a.md"
+    assert json.loads(capsys.readouterr().out)[0]["file"] == "zapiski://proj/a.md"
 
 
 # ---------------------------------------------------------------- doctor
@@ -318,8 +318,8 @@ def test_doctor_fails_on_missing_fts_index_and_fix_rebuilds(cli_env, healthy_mod
 
 
 def test_doctor_fails_when_store_is_missing(tmp_path: Path, monkeypatch, healthy_models, capsys):
-    monkeypatch.setenv("QMD_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("QMD_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("ZAPISKI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("ZAPISKI_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.chdir(tmp_path)
     assert cli_main(["doctor"]) == 1
     assert "does not exist" in capsys.readouterr().out
@@ -330,7 +330,7 @@ def test_doctor_fails_when_store_is_missing(tmp_path: Path, monkeypatch, healthy
 
 
 def _data_versions(store: Store) -> dict[str, int]:
-    from qmd_next.store import DATA_TABLES
+    from zapiski.store import DATA_TABLES
 
     return {t: int(store._table(t).version) for t in DATA_TABLES}
 
@@ -341,7 +341,7 @@ def test_rename_writes_each_table_at_most_once(cli_env, tmp_path: Path):
     cfg = load_config()
     store = _open()
     try:
-        from qmd_next.indexer import sync_all
+        from zapiski.indexer import sync_all
 
         sync_all(store, cfg, quiet=True)
         before, log_before = _data_versions(store), len(store.list_versions())
@@ -394,7 +394,7 @@ def test_rename_restores_store_when_config_cannot_be_saved(cli_env, capsys, monk
         assert any(t.startswith("pre-rename-lit-") for t in tags)
     finally:
         store.close()
-    assert cli_main(["get", "qmd://lit/short.md"]) == 0
+    assert cli_main(["get", "zapiski://lit/short.md"]) == 0
 
 
 def test_gguf_huge_string_length_is_a_value_error(tmp_path: Path):
@@ -431,7 +431,7 @@ def test_versions_restore_of_pruned_version_is_a_clear_error(cli_env, capsys, mo
         store.close()
     (cli_env / "new.md").write_text("# New\n\nMore.\n", encoding="utf-8")
     assert cli_main(["update"]) == 0
-    monkeypatch.setattr("qmd_next.store.RETENTION", timedelta(0))
+    monkeypatch.setattr("zapiski.store.RETENTION", timedelta(0))
     assert cli_main(["cleanup"]) == 0
     capsys.readouterr()
     assert cli_main(["versions", "--restore", str(old)]) == 1
@@ -446,8 +446,8 @@ def test_rename_holds_the_write_lock_while_saving_config(cli_env, capsys, monkey
     import fcntl
     import os
 
-    from qmd_next.config import save_config as real_save
-    from qmd_next.store import LOCK_FILE
+    from zapiski.config import save_config as real_save
+    from zapiski.store import LOCK_FILE
 
     seen: list[bool] = []
 
@@ -480,12 +480,12 @@ def test_rename_reports_recovery_when_restore_also_fails(cli_env, capsys, monkey
     assert cli_main(["collection", "rename", "lit", "press"]) == 1
     err = capsys.readouterr().err
     assert "restoring the store also failed" in err and "manifest unreadable" in err
-    assert "qmd versions --restore " in err and "pre-rename-lit-" in err
+    assert "zapiski versions --restore " in err and "pre-rename-lit-" in err
     assert "Traceback" not in err
 
 
 def test_rename_rollback_names_tables_it_could_not_restore(cli_env):
-    from qmd_next.store import RollbackError
+    from zapiski.store import RollbackError
 
     store = _open()
     try:
@@ -513,7 +513,7 @@ def test_rename_rollback_names_tables_it_could_not_restore(cli_env):
 
 
 def test_versions_restore_to_before_indexes_rebuilds_them(cli_env, capsys):
-    from qmd_next import lexical
+    from zapiski import lexical
 
     store = _open()
     try:
@@ -566,7 +566,7 @@ def test_status_suggests_migrate_when_store_is_empty_and_legacy_index_exists(cli
     _empty_store_with_legacy_index()
     assert cli_main(["status"]) == 0
     out = capsys.readouterr().out
-    lines = [ln for ln in out.splitlines() if "qmd migrate" in ln]
+    lines = [ln for ln in out.splitlines() if "zapiski migrate" in ln]
     assert len(lines) == 1 and str(load_config().db_path) in lines[0]
 
     assert cli_main(["status", "--json"]) == 0
@@ -574,7 +574,7 @@ def test_status_suggests_migrate_when_store_is_empty_and_legacy_index_exists(cli
     for key in ("version", "scope", "config_path", "db_path", "store_path", "store_version", "db_size_mb",
                 "stats", "integrity_ok", "orphans", "daemons"):
         assert key in data
-    assert "qmd migrate" in data["migrate_notice"]
+    assert "zapiski migrate" in data["migrate_notice"]
 
 
 def test_status_has_no_migrate_notice_when_store_has_documents(cli_env, capsys):
@@ -582,7 +582,7 @@ def test_status_has_no_migrate_notice_when_store_has_documents(cli_env, capsys):
     cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.db_path.write_bytes(b"SQLite format 3\x00")
     assert cli_main(["status"]) == 0
-    assert "qmd migrate" not in capsys.readouterr().out
+    assert "zapiski migrate" not in capsys.readouterr().out
     assert cli_main(["status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["migrate_notice"] is None
 
@@ -595,18 +595,18 @@ def test_status_has_no_migrate_notice_without_legacy_index(cli_env, capsys):
         store.close()
     assert not load_config().db_path.exists()
     assert cli_main(["status"]) == 0
-    assert "qmd migrate" not in capsys.readouterr().out
+    assert "zapiski migrate" not in capsys.readouterr().out
 
 
 def test_doctor_suggests_migrate_when_store_is_empty_and_legacy_index_exists(cli_env, healthy_models, capsys):
     _empty_store_with_legacy_index()
     cli_main(["doctor"])
     out = capsys.readouterr().out
-    lines = [ln for ln in out.splitlines() if "qmd migrate" in ln]
+    lines = [ln for ln in out.splitlines() if "zapiski migrate" in ln]
     assert len(lines) == 1 and str(load_config().db_path) in lines[0]
     cli_main(["doctor", "--json"])
     rep = json.loads(capsys.readouterr().out)
     for key in ("ok", "db_path", "store_path", "store", "integrity", "llama_server", "embed_model_gguf",
                 "rerank_model_gguf", "daemons"):
         assert key in rep
-    assert "qmd migrate" in rep["migrate_notice"]
+    assert "zapiski migrate" in rep["migrate_notice"]

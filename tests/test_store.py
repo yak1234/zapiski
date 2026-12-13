@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from qmd_next.filters import SearchFilters
-from qmd_next.store import Store, docid_for, stable_doc_key
+from zapiski.filters import SearchFilters
+from zapiski.store import Store, docid_for, stable_doc_key
 
 
 def _doc(collection: str, rel_path: str, *, citekey: str | None = None, title: str = "A Title") -> dict:
@@ -85,7 +85,7 @@ def test_docid_is_stable_across_content_and_extension():
 
 
 def test_replace_document_roundtrip(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     doc = _add(store, "lit", "x.md", n_chunks=3)
     assert store.stats()["chunks"] == 3
     assert store.stats()["documents"] == 1
@@ -110,14 +110,14 @@ def test_replace_document_roundtrip(tmp_path):
 
 
 def test_find_document_precedence(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     doc = _add(store, "lit", "x.md", citekey="smith2020", title="On Things")
     other = _add(store, "lit", "deep/folder/other_paper.md", title="Something Else")
 
     assert store.find_document(doc["docid"])["doc_key"] == doc["doc_key"]
     store.add_alias("#abc123", doc["doc_key"])
     assert store.find_document("#abc123")["doc_key"] == doc["doc_key"]
-    assert store.find_document("qmd://lit/x.md")["doc_key"] == doc["doc_key"]
+    assert store.find_document("zapiski://lit/x.md")["doc_key"] == doc["doc_key"]
     assert store.find_document("Smith2020")["doc_key"] == doc["doc_key"]
     assert store.find_document("other_pap")["doc_key"] == other["doc_key"]
     assert store.find_document("lit/deep/folder/other_paper.md")["doc_key"] == other["doc_key"]
@@ -127,13 +127,13 @@ def test_find_document_precedence(tmp_path):
 
 
 def test_delete_collection_leaves_nothing(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     _add(store, "a", "one.md")
     _add(store, "a", "two.md")
     _add(store, "b", "three.md")
     store.add_bib_entries([{"collection": "a", "citekey": "k1", "title": "T", "authors": "", "year": "", "entry_type": "misc"}])
-    from qmd_next import lexical
-    from qmd_next.store import EMBED_DIM
+    from zapiski import lexical
+    from zapiski.store import EMBED_DIM
 
     ids = sorted(store._column("chunks", "chunk_id"))
     store.set_vectors(ids, [[1.0] * EMBED_DIM] * len(ids), "m")
@@ -157,7 +157,7 @@ def test_delete_collection_leaves_nothing(tmp_path):
 
 
 def test_filter_sql_quotes_values(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     _add(store, "lit", "x.md", citekey="o'brien")
     _add(store, "lit", "y.md")
     chunks = store.db.open_table("chunks")
@@ -172,14 +172,14 @@ def test_filter_sql_quotes_values(tmp_path):
     assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter=doc["docid"]))) == 3
     store.add_alias("#00aa11", doc["doc_key"])
     assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter="#00aa11"))) == 3
-    assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter="qmd://lit/y.md"))) == 3
+    assert chunks.count_rows(store.filter_sql(SearchFilters(doc_filter="zapiski://lit/y.md"))) == 3
     assert chunks.count_rows(store.filter_sql(SearchFilters(include_kinds={"footnote"}))) == 0
     assert store.filter_sql(SearchFilters()) == ""
     store.close()
 
 
 def test_versions_tag_and_restore(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     _add(store, "lit", "x.md", n_chunks=3)
     store.tag("t1")
     v1 = next(v["version"] for v in store.list_versions() if "t1" in v["tags"])
@@ -195,7 +195,7 @@ def test_versions_tag_and_restore(tmp_path):
 
 
 def test_failed_replace_leaves_previous_document_intact(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     doc = _add(store, "lit", "x.md", n_chunks=3)
     old_ids = sorted(c["chunk_id"] for c in store._chunks_for(doc["doc_key"]))
     bad = _chunks(3)
@@ -212,7 +212,7 @@ def test_failed_replace_leaves_previous_document_intact(tmp_path):
 
 
 def test_integrity_reports_documents_without_chunks(tmp_path):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     doc = _add(store, "lit", "x.md", n_chunks=2)
     store.db.open_table("chunks").delete(f"doc_key = '{doc['doc_key']}'")
     report = store.integrity()
@@ -230,7 +230,7 @@ def _replace_many(path: str, collection: str, n_docs: int) -> None:
 
 
 def test_concurrent_writers_allocate_unique_chunk_ids(tmp_path):
-    path = tmp_path / "qmd.lancedb"
+    path = tmp_path / "zapiski.lancedb"
     Store.open(path).close()
     ctx = multiprocessing.get_context("spawn")
     procs = [ctx.Process(target=_replace_many, args=(str(path), col, 15)) for col in ("a", "b")]
@@ -253,7 +253,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, {tests_dir!r})
 from test_store import _add, _doc, _sections, _chunks
-from qmd_next.store import Store
+from zapiski.store import Store
 
 store = Store.open(Path({path!r}))
 action = sys.argv[1]
@@ -271,7 +271,7 @@ store.close()
 
 
 def test_long_lived_store_sees_other_process_writes(tmp_path):
-    """The app server keeps one Store open; a separate `qmd update` process must show up without reopening."""
+    """The app server keeps one Store open; a separate `zapiski update` process must show up without reopening."""
     import subprocess
     import sys
 
@@ -318,7 +318,7 @@ def test_long_lived_store_sees_other_process_writes(tmp_path):
 
 
 def test_set_vectors_writes_only_unchanged_existing_chunks(tmp_path: Path):
-    from qmd_next.store import EMBED_DIM
+    from zapiski.store import EMBED_DIM
 
     store = Store.open(tmp_path / "s.lancedb")
     _add(store, "lit", "a.md", 3)
@@ -351,7 +351,7 @@ def test_update_document_fields_copies_title_to_chunk_doc_title(tmp_path: Path):
 def test_open_repairs_an_empty_store_log(tmp_path):
     """A crash between creating the tables and writing the first log row leaves store_log empty;
     the next open writes the `create` row so version() and every write work."""
-    path = tmp_path / "qmd.lancedb"
+    path = tmp_path / "zapiski.lancedb"
     Store.open(path).close()
     store = Store.open(path)
     store._log_table().delete("true")
@@ -373,7 +373,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, {tests_dir!r})
 from test_store import _add
-from qmd_next.store import Store
+from zapiski.store import Store
 
 store = Store.open(Path({path!r}))
 _add(store, "lit", "second.md", n_chunks=1)
@@ -390,9 +390,9 @@ def test_second_writer_says_it_is_waiting_for_the_lock(tmp_path):
     import sys
     import time
 
-    path = tmp_path / "qmd.lancedb"
+    path = tmp_path / "zapiski.lancedb"
     Store.open(path).close()
-    fd = os.open(path / ".qmd-write.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(path / ".zapiski-write.lock", os.O_RDWR | os.O_CREAT, 0o644)
     fcntl.flock(fd, fcntl.LOCK_EX)
     code = _HOLDER_WAITER.format(tests_dir=str(Path(__file__).parent), path=str(path))
     proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -405,7 +405,7 @@ def test_second_writer_says_it_is_waiting_for_the_lock(tmp_path):
         sel.close()
         assert ready, "the waiting writer printed nothing to stderr"
         first = proc.stderr.readline()
-        assert first.strip() == "waiting for another qmd write to finish…"
+        assert first.strip() == "waiting for another zapiski write to finish…"
         time.sleep(0.5)
         assert proc.poll() is None  # still blocked while the lock is held
     finally:
@@ -414,7 +414,7 @@ def test_second_writer_says_it_is_waiting_for_the_lock(tmp_path):
     out, err = proc.communicate(timeout=120)
     assert proc.returncode == 0, err
     assert out.strip() == "done"
-    assert "waiting for another qmd write" not in err  # printed once only
+    assert "waiting for another zapiski write" not in err  # printed once only
     store = Store.open(path)
     try:
         assert store.stats()["documents"] == 1
@@ -423,7 +423,7 @@ def test_second_writer_says_it_is_waiting_for_the_lock(tmp_path):
 
 
 def test_uncontended_writer_prints_nothing(tmp_path, capsys):
-    store = Store.open(tmp_path / "qmd.lancedb")
+    store = Store.open(tmp_path / "zapiski.lancedb")
     _add(store, "lit", "x.md", n_chunks=1)
     store.close()
     assert "waiting" not in capsys.readouterr().err

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import fitz
 
-from qmd_next.parser import (
+from zapiski.parser import (
     clean_latex_str,
     match_bib_entry,
     parse_bib_file,

@@ -20,7 +20,7 @@ from typing import Iterator, Sequence
 from . import __version__
 from .config import (
     CollectionConfig,
-    QmdConfig,
+    ZapiskiConfig,
     infer_default_collections,
     load_config,
     resolve_gguf_path,
@@ -38,11 +38,11 @@ from .search import (
     search_hybrid,
     search_vector,
 )
-from .store import RollbackError, Store
+from .store import RollbackError, Store, strip_scheme, uri_for
 
 
 @contextmanager
-def _open_store(cfg: QmdConfig) -> Iterator[Store]:
+def _open_store(cfg: ZapiskiConfig) -> Iterator[Store]:
     store = Store.open(cfg.store_path)
     try:
         yield store
@@ -71,7 +71,7 @@ def _disk_path(abs_path: str) -> str:
 
 
 def _apply_full_path(hits: list[SearchHit]) -> None:
-    """Replace qmd:// URIs with on-disk paths; the path becomes the identifier, so docids are dropped."""
+    """Replace zapiski:// URIs with on-disk paths; the path becomes the identifier, so docids are dropped."""
     for h in hits:
         if h.abs_path:
             h.file = _disk_path(h.abs_path)
@@ -193,7 +193,7 @@ def _resolve_format(args: argparse.Namespace) -> str:
     return getattr(args, "format", None) or "compact"
 
 
-def _build_filters(cfg: QmdConfig, args: argparse.Namespace) -> SearchFilters:
+def _build_filters(cfg: ZapiskiConfig, args: argparse.Namespace) -> SearchFilters:
     cols = infer_default_collections(cfg, getattr(args, "collection", None))
     exclude: set[str] = set()
     include: set[str] | None = None
@@ -238,7 +238,7 @@ def _add_search_flags(p: argparse.ArgumentParser, *, with_structured: bool = Fal
     p.add_argument(
         "--format", choices=["compact", "cli", "json", "jsonl", "files", "md", "csv", "xml"], default=None
     )
-    p.add_argument("--full-path", action="store_true", help="Show on-disk paths instead of qmd:// URIs and docids")
+    p.add_argument("--full-path", action="store_true", help="Show on-disk paths instead of zapiski:// URIs and docids")
     p.add_argument("--explain", action="store_true", help="Show per-retriever score breakdown for each hit")
     p.add_argument("--json", dest="json_out", action="store_true", help="Output JSON array")
     p.add_argument("--jsonl", dest="jsonl_out", action="store_true", help="Output newline-delimited JSON")
@@ -269,7 +269,7 @@ def _render_output(hits: list[SearchHit], args: argparse.Namespace) -> str:
     )
 
 
-def _cmd_search(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_search(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     query = " ".join(args.query).strip()
     if not query:
         print("Error: search requires a non-empty query.", file=sys.stderr)
@@ -284,7 +284,7 @@ def _cmd_search(cfg: QmdConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
-def _cmd_vsearch(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_vsearch(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     query = " ".join(args.query).strip()
     if not query:
         print("Error: vsearch requires a non-empty query.", file=sys.stderr)
@@ -302,7 +302,7 @@ def _cmd_vsearch(cfg: QmdConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
-def _cmd_query(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_query(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     pos = " ".join(args.query).strip() if args.query else None
     sq = parse_structured_query(
         pos,
@@ -337,7 +337,7 @@ def _cmd_query(cfg: QmdConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
-def _cmd_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     store = Store.open(cfg.store_path)
     try:
         cols = infer_default_collections(cfg, args.collection) if args.collection else None
@@ -410,13 +410,13 @@ def _multi_get_targets(store, pattern: str) -> list[str]:
     for r in store.documents(columns=["collection", "rel_path"]):
         full_p = f"{r['collection']}/{r['rel_path']}"
         if fnmatch.fnmatch(r["rel_path"], pattern) or fnmatch.fnmatch(full_p, pattern):
-            targets.append(f"qmd://{full_p}")
+            targets.append(uri_for(r["collection"], r["rel_path"]))
     return targets
 
 
 def collect_documents(
     store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     pattern: str,
     *,
     max_lines: int | None = None,
@@ -459,7 +459,7 @@ def collect_documents(
     return docs, errors
 
 
-def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_multi_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     store = Store.open(cfg.store_path)
     try:
         docs, errors = collect_documents(
@@ -524,7 +524,7 @@ def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
                 if d["context"]:
                     b += f"**Context:** {d['context']}\n\n"
                 if d["skipped"]:
-                    b += f"> {d['reason']}. Use 'qmd get {d['file']}' to retrieve."
+                    b += f"> {d['reason']}. Use 'zapiski get {d['file']}' to retrieve."
                 else:
                     b += f"```\n{d['text']}\n```"
                 blocks.append(b)
@@ -535,7 +535,7 @@ def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
         blocks = []
         for d in docs:
             if d["skipped"]:
-                blocks.append(f"[SKIPPED: {d['file']} - {d['reason']}. Use 'qmd get {d['file']}' to retrieve.]")
+                blocks.append(f"[SKIPPED: {d['file']} - {d['reason']}. Use 'zapiski get {d['file']}' to retrieve.]")
                 continue
             ident = f"  {d['docid']}" if d["docid"] else ""
             ck = f"  [{d['citekey']}]" if d["citekey"] else ""
@@ -549,7 +549,7 @@ def _cmd_multi_get(cfg: QmdConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
-def _cmd_ls(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_ls(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     store = Store.open(cfg.store_path)
     try:
         target = (args.path or "").strip()
@@ -567,8 +567,8 @@ def _cmd_ls(cfg: QmdConfig, args: argparse.Namespace) -> int:
                 print(f"{name:<24} {docs:>4} docs  {chunks:>6} chunks  {emb:>6} embedded  {col.path}{bib}")
             return 0
 
-        if target.startswith("qmd://"):
-            target = target[len("qmd://") :]
+        if strip_scheme(target) is not None:
+            target = strip_scheme(target)
         if "/" in target:
             col_name, prefix = target.split("/", 1)
         else:
@@ -599,14 +599,14 @@ def _cmd_ls(cfg: QmdConfig, args: argparse.Namespace) -> int:
             ck = f"[{r['citekey']}]" if r["citekey"] else ""
             print(
                 f"{r['docid_short']}  {r['source_type']:<3}  {r['line_count']:>6}L  "
-                f"{r['chunks']:>4}ch  {ck:<28}  qmd://{col_name}/{r['rel_path']}"
+                f"{r['chunks']:>4}ch  {ck:<28}  {uri_for(col_name, r['rel_path'])}"
             )
         return 0
     finally:
         store.close()
 
 
-def _cmd_update(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_update(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     store = Store.open(cfg.store_path)
     try:
         cols = args.collection or None
@@ -655,7 +655,7 @@ def _cmd_update(cfg: QmdConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
-def _cmd_embed(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_embed(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     store = Store.open(cfg.store_path)
     try:
         rep = embed_missing(store, cfg, collections=args.collection or None, force=args.force, quiet=args.quiet)
@@ -682,7 +682,7 @@ def _cmd_embed(cfg: QmdConfig, args: argparse.Namespace) -> int:
         store.close()
 
 
-def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_collection(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     sub = args.col_action
     if sub == "list":
         for name, col in sorted(cfg.collections.items()):
@@ -754,7 +754,7 @@ def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
             tag = f"pre-rename-{safe}-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
             store.tag(tag)
             pre_version = store.version()
-            recovery = f"Recover with `qmd versions --restore {pre_version}` (tag {tag})."
+            recovery = f"Recover with `zapiski versions --restore {pre_version}` (tag {tag})."
             try:
                 store.rename_collection(args.old_name, args.new_name)
             except ValueError as exc:
@@ -793,14 +793,14 @@ def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 2
 
 
-def _cmd_context(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_context(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     sub = args.ctx_action
     if sub == "list":
         if cfg.global_context:
             print(f"/  {cfg.global_context}")
         for name, col in sorted(cfg.collections.items()):
             for prefix, text in sorted(col.context.items()):
-                uri = f"qmd://{name}/{prefix.lstrip('/')}" if prefix else f"qmd://{name}/"
+                uri = uri_for(name, prefix.lstrip("/"))
                 print(f"{uri}  {text}")
         return 0
 
@@ -808,8 +808,8 @@ def _cmd_context(cfg: QmdConfig, args: argparse.Namespace) -> int:
     if sub == "add":
         if target in ("/", "global"):
             cfg.global_context = args.description
-        elif target.startswith("qmd://"):
-            rest = target[len("qmd://") :]
+        elif strip_scheme(target) is not None:
+            rest = strip_scheme(target)
             col_name, _, prefix = rest.partition("/")
             col = cfg.collections.get(col_name)
             if not col:
@@ -817,7 +817,7 @@ def _cmd_context(cfg: QmdConfig, args: argparse.Namespace) -> int:
                 return 1
             col.context[prefix.strip("/")] = args.description
         else:
-            print("Target must be `/` or `qmd://<collection>/[prefix]`.", file=sys.stderr)
+            print("Target must be `/` or `zapiski://<collection>/[prefix]`.", file=sys.stderr)
             return 2
         save_config(cfg)
         print(f"Saved context for {target}.")
@@ -826,8 +826,8 @@ def _cmd_context(cfg: QmdConfig, args: argparse.Namespace) -> int:
     if sub == "rm":
         if target in ("/", "global"):
             cfg.global_context = ""
-        elif target.startswith("qmd://"):
-            rest = target[len("qmd://") :]
+        elif strip_scheme(target) is not None:
+            rest = strip_scheme(target)
             col_name, _, prefix = rest.partition("/")
             col = cfg.collections.get(col_name)
             if col:
@@ -841,22 +841,22 @@ def _cmd_context(cfg: QmdConfig, args: argparse.Namespace) -> int:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.path or ".").expanduser().resolve()
-    qmd_dir = root / ".qmd"
-    qmd_dir.mkdir(parents=True, exist_ok=True)
+    zapiski_dir = root / ".zapiski"
+    zapiski_dir.mkdir(parents=True, exist_ok=True)
     col_dir = Path(args.dir).expanduser().resolve() if args.dir else root
     col_name = args.name or col_dir.name
     cfg = load_config(cwd=root)
-    cfg.config_path = qmd_dir / "config.yml"
-    cfg.db_path = qmd_dir / "index.sqlite"  # legacy SQLite path; only migration reads it
-    cfg.store_path = qmd_dir / "qmd.lancedb"
+    cfg.config_path = zapiski_dir / "config.yml"
+    cfg.db_path = zapiski_dir / "index.sqlite"  # legacy SQLite path; only migration reads it
+    cfg.store_path = zapiski_dir / "zapiski.lancedb"
     cfg.collections[col_name] = CollectionConfig(name=col_name, path=col_dir)
     save_config(cfg)
     Store.open(cfg.store_path).close()
-    print(f"Initialized project-local QMD index at {qmd_dir} (collection '{col_name}' -> {col_dir}).")
+    print(f"Initialized project-local Zapiski index at {zapiski_dir} (collection '{col_name}' -> {col_dir}).")
     return 0
 
 
-def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_status(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     with _open_store(cfg) as store:
         st = store.stats()
         integ = store.integrity()
@@ -897,10 +897,10 @@ def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"qmd-next v{__version__} ({out['scope']})")
+    print(f"zapiski v{__version__} ({out['scope']})")
     print(f"  Config : {cfg.config_path}")
     print(f"  Index  : {cfg.store_path} ({size_mb} MB)")
-    print(f"  Version: {store_version} (store version; `qmd versions` lists them)")
+    print(f"  Version: {store_version} (store version; `zapiski versions` lists them)")
     print(
         f"  Totals : {st['documents']} docs, {st['chunks']} chunks "
         f"({st['embedded_chunks']} embedded, {st['unembedded_chunks']} pending), "
@@ -919,18 +919,18 @@ def _cmd_status(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def _migrate_notice(cfg: QmdConfig, documents: int | None) -> str | None:
+def _migrate_notice(cfg: ZapiskiConfig, documents: int | None) -> str | None:
     """One-line hint when the store is empty (or missing: `documents` None) but the legacy SQLite
     index still exists, so its contents have not been moved into LanceDB yet."""
     if (documents is None or documents == 0) and cfg.db_path.is_file():
         return (
             f"the store holds no documents but the legacy SQLite index {cfg.db_path} exists; "
-            "run `qmd migrate` to move it into LanceDB"
+            "run `zapiski migrate` to move it into LanceDB"
         )
     return None
 
 
-def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
+def _store_check(cfg: ZapiskiConfig, fix: bool) -> dict[str, object]:
     """Doctor checks on the store: it exists and opens, the FTS indexes exist, the vector dim
     matches the embedding model. Never creates a store."""
     check: dict[str, object] = {
@@ -947,7 +947,7 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
         "documents": None,
     }
     if not cfg.store_path.is_dir():
-        check["error"] = f"store {cfg.store_path} does not exist (run `qmd update` to create it)"
+        check["error"] = f"store {cfg.store_path} does not exist (run `zapiski update` to create it)"
         return check
     try:
         store = Store.open(cfg.store_path)
@@ -982,7 +982,7 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
     return check
 
 
-def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_doctor(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     sc = _store_check(cfg, args.fix)
     integ = dict(sc["integrity"] or {})
     if integ:
@@ -1024,7 +1024,7 @@ def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
     else:
         print(f"Store              : OK ({cfg.store_path})")
         missing = sc["fts_missing"]
-        fts = "OK" if not missing else f"MISSING {', '.join(missing)} (run `qmd doctor --fix`)"
+        fts = "OK" if not missing else f"MISSING {', '.join(missing)} (run `zapiski doctor --fix`)"
         if sc["fts_rebuilt"]:
             fts += " (rebuilt)"
         print(f"  FTS indexes      : {fts}")
@@ -1051,7 +1051,7 @@ def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
-def _cmd_cleanup(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_cleanup(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     with _open_store(cfg) as store:
         before = store.size_bytes()
         store.optimize()
@@ -1065,7 +1065,7 @@ def _cmd_cleanup(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_versions(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_versions(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     with _open_store(cfg) as store:
         if args.restore is not None:
             with store.writing():
@@ -1075,7 +1075,7 @@ def _cmd_versions(cfg: QmdConfig, args: argparse.Namespace) -> int:
                     print(f"Error: {exc}", file=sys.stderr)
                     return 1
                 # A version from before the FTS indexes existed brings back a `chunks` table
-                # without them; rebuild them so search, doctor and `qmd update` keep working.
+                # without them; rebuild them so search, doctor and `zapiski update` keep working.
                 if set(lexical.INDEX_NAMES) - set(store.index_names()):
                     lexical.ensure_indexes(store)
             st = store.stats()
@@ -1095,7 +1095,7 @@ def _cmd_versions(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_daemon(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_daemon(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     dm = LlamaDaemonManager(cfg)
     action = args.daemon_action
     roles = ("embed", "rerank") if not args.role else (args.role,)
@@ -1126,7 +1126,7 @@ def _cmd_daemon(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 2
 
 
-def _cmd_migrate(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_migrate(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     from .migrate import MigrationError, migrate_sqlite
 
     src = Path(args.from_path).expanduser() if args.from_path else cfg.db_path
@@ -1144,11 +1144,11 @@ def _cmd_migrate(cfg: QmdConfig, args: argparse.Namespace) -> int:
         f"(previous state tagged {rep.tag})."
     )
     if rep.missing_vectors:
-        print(f"{rep.missing_vectors} chunk(s) had no embedding and have no vector (run `qmd embed`):", file=sys.stderr)
+        print(f"{rep.missing_vectors} chunk(s) had no embedding and have no vector (run `zapiski embed`):", file=sys.stderr)
         for label in rep.missing_vector_chunks:
             print(f"  {label}", file=sys.stderr)
     if rep.bad_dim_vectors:
-        print(f"{rep.bad_dim_vectors} embedding(s) were not 768-dimensional and were not copied (run `qmd embed`):", file=sys.stderr)
+        print(f"{rep.bad_dim_vectors} embedding(s) were not 768-dimensional and were not copied (run `zapiski embed`):", file=sys.stderr)
         for label in rep.bad_dim_chunks:
             print(f"  {label}", file=sys.stderr)
     if rep.unconfigured_collections:
@@ -1159,9 +1159,9 @@ def _cmd_migrate(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_mcp(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_mcp(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     if args.http:
-        print("Error: qmd-next serves MCP over stdio only (`qmd mcp`).", file=sys.stderr)
+        print("Error: zapiski serves MCP over stdio only (`zapiski mcp`).", file=sys.stderr)
         return 2
     from .mcp_server import build_server
 
@@ -1169,7 +1169,7 @@ def _cmd_mcp(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve(cfg: QmdConfig, args: argparse.Namespace) -> int:
+def _cmd_serve(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     from .server import serve
 
     serve(host="127.0.0.1", port=args.port)
@@ -1178,11 +1178,11 @@ def _cmd_serve(cfg: QmdConfig, args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="qmd",
+        prog="zapiski",
         description="Chunk-first, BibTeX-aware local literature & markdown hybrid search CLI.",
     )
-    parser.add_argument("--version", action="version", version=f"qmd-next {__version__}")
-    parser.add_argument("--global", dest="force_global", action="store_true", help="Ignore project-local .qmd/ and use global index")
+    parser.add_argument("--version", action="version", version=f"zapiski {__version__}")
+    parser.add_argument("--global", dest="force_global", action="store_true", help="Ignore project-local .zapiski/ and use global index")
     parser.add_argument("--index", dest="index_name", default=None, help="Named global index (default: index)")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress progress/warnings on stderr")
 
@@ -1204,8 +1204,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_search_flags(p_query, with_structured=True)
 
     # get
-    p_get = sub.add_parser("get", help="Retrieve a passage by #docid, citekey, qmd:// URI, or path")
-    p_get.add_argument("target", help="Target (#docid:start:count, citekey:start-end, qmd://col/path, etc.)")
+    p_get = sub.add_parser("get", help="Retrieve a passage by #docid, citekey, zapiski:// (or legacy qmd://) URI, or path")
+    p_get.add_argument("target", help="Target (#docid:start:count, citekey:start-end, zapiski://col/path, etc.)")
     p_get.add_argument("-c", "--collection", action="append", help="Restrict lookup to collection")
     p_get.add_argument("--from", dest="from_line", type=int, default=None, help="Start line (1-based)")
     p_get.add_argument("-l", "--lines", type=int, default=None, help="Max lines to return")
@@ -1224,7 +1224,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mget.add_argument("--format", choices=["cli", "json", "md", "xml", "files"], default=None)
     p_mget.add_argument("--no-line-numbers", action="store_true", help="Omit line numbers")
-    p_mget.add_argument("--full-path", action="store_true", help="Show on-disk paths instead of qmd:// URIs")
+    p_mget.add_argument("--full-path", action="store_true", help="Show on-disk paths instead of zapiski:// URIs")
     p_mget.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 
     # ls
@@ -1233,7 +1233,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--json", dest="json_out", action="store_true", help="Output JSON")
 
     # init
-    p_init = sub.add_parser("init", help="Initialize a project-local .qmd/ index in the current directory")
+    p_init = sub.add_parser("init", help="Initialize a project-local .zapiski/ index in the current directory")
     p_init.add_argument("path", nargs="?", default=".", help="Project root (default: .)")
     p_init.add_argument("--dir", help="Collection directory to index (default: project root)")
     p_init.add_argument("--name", help="Collection name")
@@ -1275,7 +1275,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx = sub.add_parser("context", help="Manage collection context descriptions")
     ctx_sub = p_ctx.add_subparsers(dest="ctx_action", required=True)
     ctx_sub.add_parser("list", help="List contexts")
-    p_ctx_add = ctx_sub.add_parser("add", help="Set context for / or qmd://col/[prefix]")
+    p_ctx_add = ctx_sub.add_parser("add", help="Set context for / or zapiski://col/[prefix]")
     p_ctx_add.add_argument("target")
     p_ctx_add.add_argument("description")
     p_ctx_rm = ctx_sub.add_parser("rm", help="Remove context")
@@ -1310,12 +1310,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--json", dest="json_out", action="store_true")
 
     # mcp
-    p_mcp = sub.add_parser("mcp", help="Serve this index over MCP (stdio) with upstream QMD's tool names")
+    p_mcp = sub.add_parser("mcp", help="Serve this index over MCP (stdio) with the same tool names as upstream QMD")
     p_mcp.add_argument("--http", action="store_true", help="(Not supported; stdio only)")
     p_mcp.add_argument("--port", type=int, default=None, help="(Not supported; stdio only)")
 
     # serve (desktop app / browser UI)
-    p_srv = sub.add_parser("serve", help="Serve the QMD app and its local API on 127.0.0.1")
+    p_srv = sub.add_parser("serve", help="Serve the Zapiski app and its local API on 127.0.0.1")
     p_srv.add_argument("--port", type=int, default=7700, help="Port (0 picks a free one and prints it)")
 
     return parser

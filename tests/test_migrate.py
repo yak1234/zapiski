@@ -1,4 +1,4 @@
-"""`qmd migrate`: move a legacy index-v2.sqlite into the LanceDB store without re-embedding."""
+"""`zapiski migrate`: move a legacy index-v2.sqlite into the LanceDB store without re-embedding."""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qmd_next.cli import main as cli_main
-from qmd_next.config import CollectionConfig, QmdConfig, load_config
-from qmd_next.migrate import LEGACY_SCHEMA_SQL, MigrationError, migrate_sqlite
-from qmd_next.search import SearchFilters, search_vector
-from qmd_next.store import EMBED_DIM, Store, docid_for, stable_doc_key
+from zapiski.cli import main as cli_main
+from zapiski.config import CollectionConfig, ZapiskiConfig, load_config
+from zapiski.migrate import LEGACY_SCHEMA_SQL, MigrationError, migrate_sqlite
+from zapiski.search import SearchFilters, search_vector
+from zapiski.store import EMBED_DIM, Store, docid_for, stable_doc_key
 
 LONG_TEXT = " ".join(f"Phrase {i} sur la presse coloniale à Alger, الجزائر." for i in range(2500))
 
@@ -114,7 +114,7 @@ def _file_digest(path: Path) -> str:
 
 @pytest.fixture
 def env(tmp_path: Path):
-    cfg = QmdConfig(
+    cfg = ZapiskiConfig(
         config_path=tmp_path / "i.yml",
         db_path=tmp_path / "index-v2.sqlite",
         run_dir=tmp_path / "run",
@@ -244,8 +244,8 @@ def test_migrate_failure_names_written_count_and_recovery_command(env, monkeypat
     pre = [v for v in store.list_versions() if any(t.startswith("rebuild-") for t in v["tags"])]
     assert len(pre) == 1
     assert "after writing 1 of 2 documents (OSError: disk full)" in msg
-    assert f"`qmd versions --restore {pre[0]['version']}`" in msg
-    assert "`qmd migrate --force`" in msg
+    assert f"`zapiski versions --restore {pre[0]['version']}`" in msg
+    assert "`zapiski migrate --force`" in msg
 
 
 def test_migrate_failure_on_alias_counts_document_without_alias(env, monkeypatch):
@@ -268,9 +268,9 @@ def test_migrate_missing_file_is_an_error(env):
 
 
 def test_cli_migrate_and_get_by_old_docid(tmp_path: Path, monkeypatch, capsys):
-    monkeypatch.setenv("QMD_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("QMD_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.delenv("QMD_DB_PATH", raising=False)
+    monkeypatch.setenv("ZAPISKI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("ZAPISKI_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("ZAPISKI_DB_PATH", str(tmp_path / "cache" / "index-v2.sqlite"))
     monkeypatch.chdir(tmp_path)
     cfg = load_config()
     src = tmp_path / "legacy" / "index-v2.sqlite"

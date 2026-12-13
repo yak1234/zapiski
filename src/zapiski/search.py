@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .config import QmdConfig, resolve_context_for_file
+from .config import ZapiskiConfig, resolve_context_for_file
 from .daemon import DaemonError, LlamaDaemonManager
 from .filters import SearchFilters
 from .lexical import KIND_WEIGHTS, bm25_candidates, fuzzy_candidates
@@ -20,7 +20,7 @@ from .query_parser import (
     fold_text,
     parse_structured_query,
 )
-from .store import Store, _sql_in, sql_str
+from .store import Store, _sql_in, sql_str, uri_for
 
 __all__ = [
     "KIND_WEIGHTS",
@@ -85,7 +85,7 @@ class SearchHit:
 
 
 def _warn(msg: str) -> None:
-    print(f"[qmd] warning: {msg}", file=sys.stderr)
+    print(f"[zapiski] warning: {msg}", file=sys.stderr)
 
 
 def _kind_multiplier(kind: str, filters: SearchFilters) -> float:
@@ -164,7 +164,7 @@ def _weight_groups(filters: SearchFilters) -> list[str]:
     return groups
 
 
-def _embedded_where(store: Store, cfg: QmdConfig, filters: SearchFilters) -> str:
+def _embedded_where(store: Store, cfg: ZapiskiConfig, filters: SearchFilters) -> str:
     parts = [f"embed_model = {sql_str(cfg.embed_model)}", "vector IS NOT NULL"]
     fs = store.filter_sql(filters)
     if fs:
@@ -172,14 +172,14 @@ def _embedded_where(store: Store, cfg: QmdConfig, filters: SearchFilters) -> str
     return " AND ".join(parts)
 
 
-def _has_embeddings(store: Store, cfg: QmdConfig) -> bool:
+def _has_embeddings(store: Store, cfg: ZapiskiConfig) -> bool:
     where = f"embed_model = {sql_str(cfg.embed_model)} AND vector IS NOT NULL"
     return store._table("chunks").count_rows(where) > 0
 
 
 def _vector_candidates(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     query_vec: np.ndarray,
     filters: SearchFilters,
     limit: int = 80,
@@ -214,7 +214,7 @@ def _vector_candidates(
 
 def _assemble_hits(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     ranked_items: Sequence[tuple[int, float, dict[str, float]]],
     highlight_terms: Sequence[str],
     filters: SearchFilters,
@@ -257,7 +257,7 @@ def _assemble_hits(
                 docid=row["docid"],
                 collection=col_name,
                 rel_path=rel_path,
-                file=f"qmd://{col_name}/{rel_path}",
+                file=uri_for(col_name, rel_path),
                 title=row["doc_title"],
                 citekey=row["citekey"],
                 authors=row["authors"],
@@ -284,7 +284,7 @@ def _assemble_hits(
 
 def search_bm25(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     query: str,
     filters: SearchFilters,
     limit: int = 10,
@@ -318,7 +318,7 @@ def search_bm25(
 
 def search_vector(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     query: str,
     filters: SearchFilters,
     limit: int = 10,
@@ -336,7 +336,7 @@ def search_vector(
 
 def search_hybrid(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     sq: StructuredQuery,
     filters: SearchFilters,
     limit: int = 10,
@@ -506,7 +506,7 @@ def _parse_target_spec(target: str) -> tuple[str, int | None, int | None]:
 
 def get_document_passage(
     store: Store,
-    cfg: QmdConfig,
+    cfg: ZapiskiConfig,
     target: str,
     *,
     from_line: int | None = None,
@@ -514,7 +514,7 @@ def get_document_passage(
     full: bool = False,
     collections: list[str] | None = None,
 ) -> PassageResult | None:
-    """Resolve `#docid`, `qmd://col/path`, `citekey`, or path and return the requested line slice."""
+    """Resolve `#docid`, `zapiski://col/path` (or legacy `qmd://col/path`), `citekey`, or path and return the requested line slice."""
     doc_ref, spec_start, spec_count = _parse_target_spec(target.strip())
     start_line = from_line if from_line is not None else (spec_start or 1)
     count = None if full else (max_lines if max_lines is not None else spec_count)
@@ -536,7 +536,7 @@ def get_document_passage(
     rel_path = row["rel_path"]
     return PassageResult(
         docid=row["docid"],
-        file=f"qmd://{col_name}/{rel_path}",
+        file=uri_for(col_name, rel_path),
         abs_path=row["abs_path"],
         title=row["title"],
         citekey=row["citekey"],
