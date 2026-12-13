@@ -334,3 +334,15 @@ def test_set_vectors_writes_only_unchanged_existing_chunks(tmp_path: Path):
 
     with pytest.raises(ValueError, match="dimensions"):
         store.set_vectors([ids[0]], [[0.5] * 3], "m")
+
+
+def test_update_document_fields_copies_title_to_chunk_doc_title(tmp_path: Path):
+    store = Store.open(tmp_path / "s.lancedb")
+    doc = _add(store, "lit", "a.md", title="Old Title")
+    key = stable_doc_key("lit", "a.md")
+    store.update_document_fields(key, {"title": "New Title", "citekey": "doe2020"})
+    assert store.document_by_key(key)["title"] == "New Title"
+    rows = store.document_chunks(key)
+    assert rows and all(r["doc_title"] == "New Title" and r["citekey"] == "doe2020" for r in rows)
+    assert all(r["title"] == "" for r in rows)  # the chunk's own section title is untouched
+    assert doc["title"] == "Old Title"

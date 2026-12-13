@@ -391,7 +391,8 @@ class Store:
             self._log("replace_bib_entries")
 
     def update_document_fields(self, doc_key: str, values: dict[str, Any]) -> None:
-        """Change fields of one document row; citekey/authors/year are also changed on its chunk rows."""
+        """Change fields of one document row; the fields chunks carry (abs_path, citekey, authors,
+        year, and title as `doc_title`) are also changed on its chunk rows."""
         allowed = set(DOCUMENTS_SCHEMA.names) - {"doc_key", "docid", "collection", "rel_path"}
         bad = sorted(set(values) - allowed)
         if bad:
@@ -406,6 +407,8 @@ class Store:
             pa.array([value], type=field.type)
         where = f"doc_key = {sql_str(doc_key)}"
         chunk_values = {k: v for k, v in values.items() if k in _DOC_FIELDS_ON_CHUNK}
+        if "title" in values:
+            chunk_values["doc_title"] = values["title"]  # chunks carry the document title as doc_title
         with self.writing():
             if self._table("documents").count_rows(where) != 1:
                 raise ValueError(f"no document {doc_key!r}")

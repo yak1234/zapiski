@@ -188,3 +188,14 @@ def test_bm25_search_hits_carry_store_fields(env):
     assert h.file == "qmd://lit/short.md" and h.title == "Short" and h.docid.startswith("#")
     assert h.line == 3 and "3: Al-Umma was founded in 1930." in h.snippet
     assert h.abs_path.endswith("short.md") and h.chunk_text.endswith("Al-Umma was founded in 1930.")
+
+
+def test_vector_search_writes_nothing_to_stderr(env, capfd):
+    """Lance warns on stderr when `_distance` is not selected explicitly; a search must be silent."""
+    cfg, store = env
+    _set(store, cfg, {r["chunk_id"]: Q for r in _chunks(store)})
+    capfd.readouterr()
+    hits = search_vector(store, cfg, "press", SearchFilters(), limit=5, daemon=_Daemon())
+    assert hits
+    out = capfd.readouterr()
+    assert out.err == ""

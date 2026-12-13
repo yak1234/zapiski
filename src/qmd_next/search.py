@@ -199,7 +199,7 @@ def _vector_candidates(
             .search(qv, vector_column_name="vector")
             .distance_type("cosine")
             .where(where, prefilter=True)
-            .select(["chunk_id", "kind"])
+            .select(["chunk_id", "kind", "_distance"])  # explicit: Lance stops auto-adding it
             .limit(limit)
             .to_arrow()
             .to_pylist()
