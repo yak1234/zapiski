@@ -1,11 +1,10 @@
-"""Safe FTS5 & trigram query parser plus backward-compatible multi-line QMD DSL parser."""
+"""Keyword query plan parser (backend-neutral) plus backward-compatible multi-line QMD DSL parser."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
 from dataclasses import dataclass, field
-
 
 # Arabic harakat, shadda, sukun, maddah/hamza marks (U+064B-U+065F) and superscript alef (U+0670).
 # unicodedata.combining() already reports all of them as combining; listed explicitly so the
@@ -36,149 +35,10 @@ _STOPWORDS = {
 
 
 def _fts_words(fragment: str) -> list[str]:
-    """Split a fragment into safe alphanumeric/Arabic/Unicode word tokens for FTS5 unicode61."""
+    """Split a fragment into folded, lowercased Unicode word tokens (Latin, French, Arabic, ...)."""
     folded = fold_text(fragment).lower()
     # Keep Unicode letters and digits (works for Latin, French, Arabic, etc.)
     return re.findall(r"[^\W_]+", folded, flags=re.UNICODE)
-
-
-def _quote_fts_term(words: list[str], prefix: bool = False) -> str | None:
-    if not words:
-        return None
-    if len(words) == 1:
-        w = words[0].replace('"', "")
-        return f'"{w}"*' if prefix else f'"{w}"'
-    phrase = " ".join(w.replace('"', "") for w in words)
-    return f'"{phrase}"'
-
-
-@dataclass
-class FtsQueryPlan:
-    strict_match: str | None     # AND over all terms/phrases
-    relaxed_match: str | None    # OR over meaningful terms (fallback for long queries)
-    highlight_terms: list[str]   # Lowercase diacritic-folded tokens for snippet centering
-    trigram_terms: list[str]     # Distinctive >=3-char substrings for OCR typo fallback
-
-
-def build_fts_query(raw_query: str) -> FtsQueryPlan:
-    """Parse arbitrary user text into safe FTS5 MATCH expressions that can never throw syntax errors."""
-    raw = fold_text(raw_query).strip()
-    if not raw:
-        return FtsQueryPlan(None, None, [], [])
-
-    pos_clauses: list[str] = []
-    neg_clauses: list[str] = []
-    or_terms: list[str] = []
-    highlight: list[str] = []
-    trigram: list[str] = []
-
-    for m in _TOKEN_RE.finditer(raw):
-        quoted, bare = m.group(1), m.group(2)
-        if quoted is not None:
-            words = _fts_words(quoted)
-            clause = _quote_fts_term(words)
-            if clause:
-                pos_clauses.append(clause)
-                or_terms.append(clause)
-                highlight.extend(words)
-                for w in words:
-                    if len(w) >= 4 and w not in _STOPWORDS:
-                        trigram.append(w)
-            continue
-
-        assert bare is not None
-        # Skip raw FTS boolean keywords if typed by accident
-        if bare.upper() in ("AND", "OR", "NOT", "NEAR"):
-            continue
-
-        is_neg = bare.startswith("-") and len(bare) > 1
-        token = bare[1:] if is_neg else bare
-        is_prefix = token.endswith("*") and len(token) > 2
-        if is_prefix:
-            token = token[:-1]
-
-        # Handle French/Arabic contractions & hyphenated compounds like L'Echo, d'Alger, al-Umma
-        # Drop single-char French elisions (l', d', c', s', n', qu') from strict phrase if followed by a longer word
-        elision_parts = re.split(r"['’]", token)
-        if len(elision_parts) >= 2 and len(elision_parts[0]) <= 2 and len(elision_parts[-1]) >= 3:
-            words = _fts_words(elision_parts[-1])
-        else:
-            words = _fts_words(token)
-
-        clause = _quote_fts_term(words, prefix=is_prefix)
-        if not clause:
-            continue
-
-        if is_neg:
-            neg_clauses.append(clause)
-        else:
-            pos_clauses.append(clause)
-            for w in words:
-                highlight.append(w)
-                if len(w) >= 3 and w not in _STOPWORDS:
-                    or_terms.append(f'"{w}"')
-                if len(w) >= 4 and w not in _STOPWORDS:
-                    trigram.append(w)
-            if len(words) > 1:
-                or_terms.append(clause)
-
-    # Deduplicate while preserving order
-    def dedup(items: list[str]) -> list[str]:
-        seen: set[str] = set()
-        out: list[str] = []
-        for x in items:
-            if x not in seen:
-                seen.add(x)
-                out.append(x)
-        return out
-
-    pos_clauses = dedup(pos_clauses)
-    neg_clauses = dedup(neg_clauses)
-    or_terms = dedup(or_terms)
-    highlight = dedup(highlight)
-    trigram = dedup(trigram)
-
-    if not pos_clauses:
-        return FtsQueryPlan(None, None, highlight, trigram)
-
-    strict = " AND ".join(pos_clauses)
-    if neg_clauses:
-        strict = f"({strict}) " + " ".join(f"NOT {nc}" for nc in neg_clauses)
-
-    # Relaxed OR query for multi-word natural-language queries
-    relaxed: str | None = None
-    if len(or_terms) >= 2:
-        # Cap to top 12 longest/distinctive terms so FTS5 stays super fast
-        picked = sorted(or_terms, key=lambda s: -len(s))[:12]
-        relaxed = " OR ".join(picked)
-        if neg_clauses:
-            relaxed = f"({relaxed}) " + " ".join(f"NOT {nc}" for nc in neg_clauses)
-
-    return FtsQueryPlan(
-        strict_match=strict,
-        relaxed_match=relaxed,
-        highlight_terms=highlight,
-        trigram_terms=trigram[:6],
-    )
-
-
-def build_trigram_match(terms: list[str]) -> str | None:
-    """Build a safe FTS5 trigram MATCH expression from >=3-char substrings.
-
-    For OCR typos like `UEcho` vs `echo`, querying `"echo" OR "alger"` on the trigram index
-    finds substring matches even when leading/trailing letters were corrupted by OCR.
-    """
-    usable = []
-    for t in terms:
-        clean = re.sub(r'["*\\]', "", t).strip()
-        if len(clean) >= 4:
-            usable.append(f'"{clean}"')
-    if not usable:
-        return None
-    if len(usable) >= 2:
-        # Prefer chunks matching the two most distinctive terms, or fall back to OR
-        return " OR ".join(usable[:5])
-    return usable[0]
 
 
 @dataclass
@@ -208,10 +68,11 @@ def _dedup(items: list[str]) -> list[str]:
 
 
 def build_query_plan(raw_query: str) -> QueryPlan:
-    """Parse arbitrary user text into a QueryPlan, with the same rules as `build_fts_query`.
+    """Parse arbitrary user text into a QueryPlan (elisions, hyphenated compounds, quoted
+    phrases, `-negation`, `prefix*`; stray AND/OR/NOT/NEAR ignored).
 
     Junk input (punctuation, quotes, stop words or negations only) gives an empty plan.
-    Unlike `build_fts_query`, no term list is capped.
+    No term list is capped.
     """
     empty = QueryPlan([], [], [], [], [])
     raw = fold_text(raw_query).strip()
@@ -264,7 +125,7 @@ def build_query_plan(raw_query: str) -> QueryPlan:
             words = _fts_words(token)
         if not words:
             continue
-        # A prefix marker only applies to a single word (FTS5 quoted a phrase without it).
+        # A prefix marker only applies to a single word.
         prefix = is_prefix and len(words) == 1
 
         if is_neg:
@@ -284,7 +145,7 @@ def build_query_plan(raw_query: str) -> QueryPlan:
     terms = _dedup(terms)
     phrases = _dedup(phrases)
     prefixes = _dedup(prefixes)
-    # Stop words alone carry no search intent (and FTS5 needed a real term): empty plan.
+    # Stop words alone carry no search intent: empty plan.
     if not phrases and not prefixes and all(t in _STOPWORDS for t in terms):
         return empty
 

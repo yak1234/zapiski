@@ -1,39 +1,45 @@
-"""Chunk-level BM25, trigram OCR fallback, BLAS vector cosine, RRF fusion, Qwen3 reranking, and exact snippets."""
+"""Chunk-level hybrid search over the LanceDB Store: BM25 + typo pass (lexical.py), cosine vector
+search, RRF fusion, Qwen3 reranking, and exact snippets."""
 
 from __future__ import annotations
 
 import re
-import sqlite3
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Sequence
 
 import numpy as np
 
 from .config import QmdConfig, resolve_context_for_file
 from .daemon import DaemonError, LlamaDaemonManager
 from .filters import SearchFilters
+from .lexical import KIND_WEIGHTS, bm25_candidates, fuzzy_candidates
 from .query_parser import (
     StructuredQuery,
-    build_fts_query,
-    build_trigram_match,
+    build_query_plan,
     fold_text,
     parse_structured_query,
 )
+from .store import Store, _sql_in, sql_str
 
-KIND_WEIGHTS: dict[str, float] = {
-    "body": 1.00,
-    "footnote": 0.72,
-    "frontmatter": 0.55,
-    "bibliography": 0.45,
-    "index": 0.35,
-}
+__all__ = [
+    "KIND_WEIGHTS",
+    "PassageResult",
+    "SearchFilters",
+    "SearchHit",
+    "StructuredQuery",
+    "get_document_passage",
+    "parse_structured_query",
+    "search_bm25",
+    "search_hybrid",
+    "search_vector",
+]
 
 
 @dataclass
 class SearchHit:
     chunk_id: int
-    doc_id: int
+    doc_id: str  # the Store's stable doc_key (`collection/rel_path` without extension)
     docid: str
     collection: str
     rel_path: str
@@ -76,49 +82,6 @@ class SearchHit:
             "snippet": self.snippet,
             "scores": {k: round(v, 4) for k, v in self.scores.items()},
         }
-
-
-def _build_where_clause(filters: SearchFilters) -> tuple[str, list[object]]:
-    clauses: list[str] = []
-    params: list[object] = []
-
-    if filters.collections:
-        ph = ",".join("?" for _ in filters.collections)
-        clauses.append(f"d.collection IN ({ph})")
-        params.extend(filters.collections)
-
-    if filters.doc_filter:
-        df = filters.doc_filter.strip()
-        if df.startswith("#"):
-            clauses.append("d.docid_short = ?")
-            params.append(df)
-        elif df.startswith("qmd://"):
-            rest = df[len("qmd://") :]
-            if "/" in rest:
-                col_part, path_part = rest.split("/", 1)
-                clauses.append("d.collection = ? AND d.rel_path = ?")
-                params.extend([col_part, path_part])
-            else:
-                clauses.append("d.collection = ?")
-                params.append(rest)
-        else:
-            clauses.append("(LOWER(COALESCE(d.citekey, '')) = LOWER(?) OR LOWER(d.rel_path) LIKE LOWER(?) OR LOWER(d.title) LIKE LOWER(?))")
-            like = f"%{df}%"
-            params.extend([df, like, like])
-
-    if filters.include_kinds:
-        ph = ",".join("?" for _ in filters.include_kinds)
-        clauses.append(f"c.kind IN ({ph})")
-        params.extend(sorted(filters.include_kinds))
-
-    if filters.exclude_kinds:
-        ph = ",".join("?" for _ in filters.exclude_kinds)
-        clauses.append(f"c.kind NOT IN ({ph})")
-        params.extend(sorted(filters.exclude_kinds))
-
-    if not clauses:
-        return "", params
-    return " AND " + " AND ".join(clauses), params
 
 
 def _warn(msg: str) -> None:
@@ -182,170 +145,75 @@ def _center_snippet(
     return line_start + best_idx, snippet
 
 
-def _fetch_chunk_rows(con: sqlite3.Connection, chunk_ids: Sequence[int]) -> dict[int, sqlite3.Row]:
-    if not chunk_ids:
-        return {}
-    ph = ",".join("?" for _ in chunk_ids)
-    rows = con.execute(
-        f"""
-        SELECT c.chunk_id, c.doc_id, c.kind, c.heading_path, c.text,
-               c.line_start, c.line_end, c.page_num,
-               d.collection, d.rel_path, d.abs_path, d.docid_short, d.title,
-               d.citekey, d.authors, d.year
-        FROM chunks c
-        JOIN documents d ON d.doc_id = c.doc_id
-        WHERE c.chunk_id IN ({ph})
-        """,
-        list(chunk_ids),
-    ).fetchall()
-    return {int(r["chunk_id"]): r for r in rows}
+def _weight_groups(filters: SearchFilters) -> list[str]:
+    """One `kind` filter per distinct kind weight (no filter when kind weights are off).
+
+    Within one group the weight is constant, so the group's top-k by cosine is its top-k by
+    weighted score; the union of the groups' top-k therefore holds the exact overall weighted
+    top-k (as the SQLite full scan computed it).
+    """
+    if filters.no_kind_penalty:
+        return [""]
+    by_weight: dict[float, list[str]] = {}
+    for kind, w in KIND_WEIGHTS.items():
+        if w != 1.0:
+            by_weight.setdefault(w, []).append(kind)
+    weighted_kinds = sorted(k for ks in by_weight.values() for k in ks)
+    groups = [f"kind NOT IN {_sql_in(weighted_kinds)}"] if weighted_kinds else [""]
+    groups += [f"kind IN {_sql_in(sorted(ks))}" for _, ks in sorted(by_weight.items(), reverse=True)]
+    return groups
 
 
-def _bm25_candidates(
-    con: sqlite3.Connection,
-    raw_query: str,
-    filters: SearchFilters,
-    limit: int = 80,
-) -> tuple[list[tuple[int, float]], list[str]]:
-    """Run safe chunk-level FTS5 BM25 (strict AND first, then relaxed OR supplement)."""
-    plan = build_fts_query(raw_query)
-    if not plan.strict_match:
-        return [], plan.highlight_terms
-
-    where_extra, extra_params = _build_where_clause(filters)
-    scores: dict[int, float] = {}
-
-    def run_match(match_expr: str, discount: float, cap: int) -> None:
-        try:
-            rows = con.execute(
-                f"""
-                SELECT c.chunk_id, c.kind, bm25(chunks_fts, 4.0, 2.0, 1.0) AS raw_bm25
-                FROM chunks_fts
-                JOIN chunks c ON c.chunk_id = chunks_fts.rowid
-                JOIN documents d ON d.doc_id = c.doc_id
-                WHERE chunks_fts MATCH ?{where_extra}
-                ORDER BY raw_bm25 ASC
-                LIMIT ?
-                """,
-                [match_expr, *extra_params, cap],
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return
-        for r in rows:
-            cid = int(r["chunk_id"])
-            # SQLite bm25() is negative (more negative = better match). Map smoothly to (0, 1].
-            neg = max(0.0, -float(r["raw_bm25"]))
-            norm = (neg / (neg + 4.0)) * discount * _kind_multiplier(r["kind"], filters)
-            if cid not in scores or norm > scores[cid]:
-                scores[cid] = norm
-
-    run_match(plan.strict_match, discount=1.0, cap=limit)
-    if len(scores) < limit and plan.relaxed_match:
-        run_match(plan.relaxed_match, discount=0.72, cap=limit)
-
-    ranked = sorted(scores.items(), key=lambda x: -x[1])[:limit]
-    return ranked, plan.highlight_terms
+def _embedded_where(store: Store, cfg: QmdConfig, filters: SearchFilters) -> str:
+    parts = [f"embed_model = {sql_str(cfg.embed_model)}", "vector IS NOT NULL"]
+    fs = store.filter_sql(filters)
+    if fs:
+        parts.append(f"({fs})")
+    return " AND ".join(parts)
 
 
-def _trigram_candidates(
-    con: sqlite3.Connection,
-    raw_query: str,
-    filters: SearchFilters,
-    limit: int = 40,
-) -> list[tuple[int, float]]:
-    """Run FTS5 trigram substring lookup to catch OCR typos (e.g. `UEcho` for `Echo`)."""
-    plan = build_fts_query(raw_query)
-    tri_expr = build_trigram_match(plan.trigram_terms)
-    if not tri_expr:
-        return []
-
-    where_extra, extra_params = _build_where_clause(filters)
-    try:
-        rows = con.execute(
-            f"""
-            SELECT c.chunk_id, c.kind, c.text, bm25(chunks_trigram) AS raw_bm25
-            FROM chunks_trigram
-            JOIN chunks c ON c.chunk_id = chunks_trigram.rowid
-            JOIN documents d ON d.doc_id = c.doc_id
-            WHERE chunks_trigram MATCH ?{where_extra}
-            ORDER BY raw_bm25 ASC
-            LIMIT ?
-            """,
-            [tri_expr, *extra_params, limit * 2],
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-
-    # Score by how many distinctive query substrings appear inside the chunk
-    terms = [t.lower() for t in plan.trigram_terms]
-    scored: list[tuple[int, float]] = []
-    for r in rows:
-        folded = fold_text(r["text"]).lower()
-        matched_terms = sum(1 for t in terms if t in folded)
-        if matched_terms == 0:
-            continue
-        coverage = matched_terms / max(1, len(terms))
-        neg = max(0.0, -float(r["raw_bm25"]))
-        bm = neg / (neg + 6.0)
-        sc = (0.65 * coverage + 0.35 * bm) * _kind_multiplier(r["kind"], filters)
-        scored.append((int(r["chunk_id"]), sc))
-
-    scored.sort(key=lambda x: -x[1])
-    return scored[:limit]
+def _has_embeddings(store: Store, cfg: QmdConfig) -> bool:
+    where = f"embed_model = {sql_str(cfg.embed_model)} AND vector IS NOT NULL"
+    return store._table("chunks").count_rows(where) > 0
 
 
 def _vector_candidates(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     query_vec: np.ndarray,
     filters: SearchFilters,
     limit: int = 80,
 ) -> list[tuple[int, float]]:
-    """Fast BLAS cosine search over float16 L2-normalized chunk embeddings in SQLite."""
-    where_extra, extra_params = _build_where_clause(filters)
-    rows = con.execute(
-        f"""
-        SELECT e.chunk_id, e.dim, e.vec, c.kind
-        FROM chunk_embeddings e
-        JOIN chunks c ON c.chunk_id = e.chunk_id
-        JOIN documents d ON d.doc_id = c.doc_id
-        WHERE e.model_id = ?{where_extra}
-        """,
-        [cfg.embed_model, *extra_params],
-    ).fetchall()
-    if not rows:
-        return []
+    """Exact (brute-force, no ANN index) cosine search over chunks embedded with `cfg.embed_model`.
 
-    dim = int(rows[0]["dim"])
-    if query_vec.shape[0] != dim:
-        return []
+    Similarity = 1 - cosine distance, clipped to [0, 1], times the kind weight; top `limit` by
+    that weighted score, zero-score chunks dropped.
+    """
+    base = _embedded_where(store, cfg, filters)
+    qv = np.asarray(query_vec, dtype=np.float32)
+    weighted: dict[int, float] = {}
+    for group in _weight_groups(filters):
+        where = f"{base} AND {group}" if group else base
+        rows = (
+            store._table("chunks")
+            .search(qv, vector_column_name="vector")
+            .distance_type("cosine")
+            .where(where, prefilter=True)
+            .select(["chunk_id", "kind"])
+            .limit(limit)
+            .to_arrow()
+            .to_pylist()
+        )
+        for r in rows:
+            sim = min(1.0, max(0.0, 1.0 - float(r["_distance"])))
+            weighted[int(r["chunk_id"])] = sim * _kind_multiplier(r["kind"], filters)
 
-    n = len(rows)
-    chunk_ids = np.empty(n, dtype=np.int64)
-    kind_mults = np.empty(n, dtype=np.float32)
-    mat = np.empty((n, dim), dtype=np.float32)
-
-    for i, r in enumerate(rows):
-        chunk_ids[i] = int(r["chunk_id"])
-        kind_mults[i] = _kind_multiplier(r["kind"], filters)
-        mat[i] = np.frombuffer(r["vec"], dtype=np.float16)
-
-    sims = mat @ query_vec.astype(np.float32)
-    # Clamp cosine similarity to [0, 1] and apply kind weighting
-    weighted = np.clip(sims, 0.0, 1.0) * kind_mults
-
-    k = min(limit, n)
-    if k < n:
-        top_idx = np.argpartition(-weighted, k - 1)[:k]
-        top_idx = top_idx[np.argsort(-weighted[top_idx])]
-    else:
-        top_idx = np.argsort(-weighted)
-
-    return [(int(chunk_ids[i]), float(weighted[i])) for i in top_idx if weighted[i] > 0.0]
+    ranked = sorted(weighted.items(), key=lambda x: -x[1])[:limit]
+    return [(cid, sc) for cid, sc in ranked if sc > 0.0]
 
 
 def _assemble_hits(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     ranked_items: Sequence[tuple[int, float, dict[str, float]]],
     highlight_terms: Sequence[str],
@@ -355,8 +223,8 @@ def _assemble_hits(
     if not ranked_items:
         return []
 
-    chunk_map = _fetch_chunk_rows(con, [cid for cid, _, _ in ranked_items])
-    per_doc_counts: dict[int, int] = {}
+    chunk_map = store.chunks_by_ids([cid for cid, _, _ in ranked_items])
+    per_doc_counts: dict[str, int] = {}
     hits: list[SearchHit] = []
 
     for cid, score, detail_scores in ranked_items:
@@ -365,7 +233,7 @@ def _assemble_hits(
         row = chunk_map.get(cid)
         if row is None:
             continue
-        doc_id = int(row["doc_id"])
+        doc_id = row["doc_key"]
         if filters.per_doc is not None and per_doc_counts.get(doc_id, 0) >= filters.per_doc:
             continue
 
@@ -386,11 +254,11 @@ def _assemble_hits(
             SearchHit(
                 chunk_id=cid,
                 doc_id=doc_id,
-                docid=row["docid_short"],
+                docid=row["docid"],
                 collection=col_name,
                 rel_path=rel_path,
                 file=f"qmd://{col_name}/{rel_path}",
-                title=row["title"],
+                title=row["doc_title"],
                 citekey=row["citekey"],
                 authors=row["authors"],
                 year=row["year"],
@@ -415,22 +283,22 @@ def _assemble_hits(
 
 
 def search_bm25(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     query: str,
     filters: SearchFilters,
     limit: int = 10,
 ) -> list[SearchHit]:
-    """Chunk-level BM25 search with automatic trigram OCR-typo fallback."""
+    """Chunk-level BM25 search with automatic typo / OCR (fuzzy + 3-gram) fallback."""
     cand_cap = max(limit * 4, 60)
-    bm25_list, hl_terms = _bm25_candidates(con, query, filters, limit=cand_cap)
+    bm25_list, hl_terms = bm25_candidates(store, query, filters, limit=cand_cap)
 
     combined: dict[int, tuple[float, dict[str, float]]] = {
         cid: (sc, {"bm25": sc}) for cid, sc in bm25_list
     }
 
     if filters.fuzzy or len(combined) < max(3, limit // 2):
-        tri_list = _trigram_candidates(con, query, filters, limit=max(limit * 2, 30))
+        tri_list = fuzzy_candidates(store, query, filters, limit=max(limit * 2, 30))
         for cid, tsc in tri_list:
             if cid in combined:
                 old_sc, det = combined[cid]
@@ -445,11 +313,11 @@ def search_bm25(
         [(cid, sc, det) for cid, (sc, det) in combined.items()],
         key=lambda x: -x[1],
     )
-    return _assemble_hits(con, cfg, ranked, hl_terms, filters, limit)
+    return _assemble_hits(store, cfg, ranked, hl_terms, filters, limit)
 
 
 def search_vector(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     query: str,
     filters: SearchFilters,
@@ -460,14 +328,14 @@ def search_vector(
     dm = daemon or LlamaDaemonManager(cfg)
     q_vec = dm.embed_query(query)
     cand_cap = max(limit * 4, 60)
-    vec_list = _vector_candidates(con, cfg, q_vec, filters, limit=cand_cap)
-    plan = build_fts_query(query)
+    vec_list = _vector_candidates(store, cfg, q_vec, filters, limit=cand_cap)
+    plan = build_query_plan(query)
     ranked = [(cid, sc, {"vec": sc}) for cid, sc in vec_list]
-    return _assemble_hits(con, cfg, ranked, plan.highlight_terms, filters, limit)
+    return _assemble_hits(store, cfg, ranked, plan.highlight_terms, filters, limit)
 
 
 def search_hybrid(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     sq: StructuredQuery,
     filters: SearchFilters,
@@ -475,7 +343,7 @@ def search_hybrid(
     daemon: LlamaDaemonManager | None = None,
     candidate_limit: int | None = None,
 ) -> list[SearchHit]:
-    """Full hybrid retrieval: chunk BM25 + trigram OCR fallback + vector cosine -> RRF -> Qwen3 rerank."""
+    """Full hybrid retrieval: chunk BM25 + typo/OCR fallback + vector cosine -> RRF -> Qwen3 rerank."""
     dm = daemon or LlamaDaemonManager(cfg)
     cand_cap = max(limit * 3, 60)
 
@@ -495,15 +363,15 @@ def search_hybrid(
             if key not in det or raw_sc > det[key]:
                 det[key] = raw_sc
 
-    # 1. Lexical BM25 + trigram fallback across all lex queries
+    # 1. Lexical BM25 + typo/OCR fallback across all lex queries
     lex_qs = sq.lex_queries or ([sq.raw] if sq.raw else [])
     for idx, lq in enumerate(lex_qs):
         w = 1.6 if idx == 0 else 1.0
-        bm25_list, terms = _bm25_candidates(con, lq, filters, limit=cand_cap)
+        bm25_list, terms = bm25_candidates(store, lq, filters, limit=cand_cap)
         hl_terms.extend(terms)
         add_ranking(bm25_list, "bm25", weight=w)
         if filters.fuzzy or len(bm25_list) < max(5, limit // 2):
-            tri_list = _trigram_candidates(con, lq, filters, limit=30)
+            tri_list = fuzzy_candidates(store, lq, filters, limit=30)
             add_ranking(tri_list, "trigram", weight=0.75 * w)
 
     # 2. Semantic vector retrieval across all vec & hyde queries
@@ -513,20 +381,16 @@ def search_hybrid(
     if sq.intent and sq.intent not in vec_qs and not sq.vec_queries:
         vec_qs.append(sq.intent)
 
-    has_embeddings = con.execute(
-        "SELECT 1 FROM chunk_embeddings WHERE model_id = ? LIMIT 1", (cfg.embed_model,)
-    ).fetchone() is not None
-
-    if has_embeddings:
+    if _has_embeddings(store, cfg):
         try:
             for idx, vq in enumerate(vec_qs):
                 w = 1.8 if idx == 0 else 1.0
                 q_vec = dm.embed_query(vq)
-                vec_list = _vector_candidates(con, cfg, q_vec, filters, limit=cand_cap)
+                vec_list = _vector_candidates(store, cfg, q_vec, filters, limit=cand_cap)
                 add_ranking(vec_list, "vec", weight=w)
             for hq in sq.hyde_queries:
                 q_vec = dm.embed_texts([dm.format_document(hq, None)], batch_size=1)[0]
-                vec_list = _vector_candidates(con, cfg, q_vec, filters, limit=cand_cap)
+                vec_list = _vector_candidates(store, cfg, q_vec, filters, limit=cand_cap)
                 add_ranking(vec_list, "hyde", weight=1.1)
         except DaemonError as exc:
             # Degrade to lexical+trigram, but say so: results are not semantic
@@ -546,7 +410,7 @@ def search_hybrid(
     default_pool = max(limit, 24) if limit <= 24 else 32
     rerank_pool_size = min(len(pre_ranked), candidate_limit or default_pool)
     pool = pre_ranked[:rerank_pool_size]
-    chunk_rows = _fetch_chunk_rows(con, [cid for cid, _ in pool])
+    chunk_rows = store.chunks_by_ids([cid for cid, _ in pool])
 
     final_ranked: list[tuple[int, float, dict[str, float]]] = []
     rerank_ok = False
@@ -560,7 +424,7 @@ def search_hybrid(
             row = chunk_rows.get(cid)
             if row is None:
                 continue
-            prefix = f"{row['title']}"
+            prefix = f"{row['doc_title']}"
             if row["heading_path"]:
                 prefix += f" | {row['heading_path']}"
             doc_texts.append(f"{prefix}\n{row['text']}")
@@ -593,7 +457,7 @@ def search_hybrid(
             final_ranked.append((cid, norm_rrf, det))
     elif len(pre_ranked) > rerank_pool_size:
         # Append remaining tail below reranked pool if caller requested a large `-n`
-        tail_rows = _fetch_chunk_rows(con, [cid for cid, _ in pre_ranked[rerank_pool_size : limit * 2]])
+        tail_rows = store.chunks_by_ids([cid for cid, _ in pre_ranked[rerank_pool_size : limit * 2]])
         for cid, rrf in pre_ranked[rerank_pool_size : limit * 2]:
             row = tail_rows.get(cid)
             kw = _kind_multiplier(row["kind"], filters) if row is not None else 1.0
@@ -603,7 +467,7 @@ def search_hybrid(
             final_ranked.append((cid, norm_rrf, det))
 
     final_ranked.sort(key=lambda x: -x[1])
-    return _assemble_hits(con, cfg, final_ranked, uniq_hl, filters, limit)
+    return _assemble_hits(store, cfg, final_ranked, uniq_hl, filters, limit)
 
 
 @dataclass
@@ -641,7 +505,7 @@ def _parse_target_spec(target: str) -> tuple[str, int | None, int | None]:
 
 
 def get_document_passage(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     target: str,
     *,
@@ -655,58 +519,7 @@ def get_document_passage(
     start_line = from_line if from_line is not None else (spec_start or 1)
     count = None if full else (max_lines if max_lines is not None else spec_count)
 
-    row: sqlite3.Row | None = None
-    col_filter_sql = ""
-    col_params: list[object] = []
-    if collections:
-        ph = ",".join("?" for _ in collections)
-        col_filter_sql = f" AND collection IN ({ph})"
-        col_params.extend(collections)
-
-    if doc_ref.startswith("#"):
-        row = con.execute(
-            f"SELECT * FROM documents WHERE docid_short = ?{col_filter_sql} LIMIT 1",
-            [doc_ref, *col_params],
-        ).fetchone()
-    elif doc_ref.startswith("qmd://"):
-        rest = doc_ref[len("qmd://") :]
-        if "/" in rest:
-            col_name, rel_path = rest.split("/", 1)
-            row = con.execute(
-                "SELECT * FROM documents WHERE collection = ? AND rel_path = ? LIMIT 1",
-                (col_name, rel_path),
-            ).fetchone()
-    else:
-        # 1. Exact citekey match
-        row = con.execute(
-            f"SELECT * FROM documents WHERE LOWER(COALESCE(citekey, '')) = LOWER(?){col_filter_sql} LIMIT 1",
-            [doc_ref, *col_params],
-        ).fetchone()
-        # 2. collection/rel_path match
-        if row is None and "/" in doc_ref:
-            col_name, rel_path = doc_ref.split("/", 1)
-            row = con.execute(
-                "SELECT * FROM documents WHERE collection = ? AND rel_path = ? LIMIT 1",
-                (col_name, rel_path),
-            ).fetchone()
-        # 3. Exact rel_path match
-        if row is None:
-            row = con.execute(
-                f"SELECT * FROM documents WHERE rel_path = ?{col_filter_sql} LIMIT 1",
-                [doc_ref, *col_params],
-            ).fetchone()
-        # 4. Safe literal substring match (no SQL LIKE wildcards leaking `_` or `%`)
-        if row is None:
-            all_docs = con.execute(
-                f"SELECT doc_id, rel_path, title FROM documents WHERE 1=1{col_filter_sql}",
-                col_params,
-            ).fetchall()
-            needle = doc_ref.lower()
-            for cand in all_docs:
-                if needle in cand["rel_path"].lower() or needle in cand["title"].lower():
-                    row = con.execute("SELECT * FROM documents WHERE doc_id = ?", (cand["doc_id"],)).fetchone()
-                    break
-
+    row = store.find_document(doc_ref, collections)
     if row is None:
         return None
 
@@ -722,7 +535,7 @@ def get_document_passage(
     col_name = row["collection"]
     rel_path = row["rel_path"]
     return PassageResult(
-        docid=row["docid_short"],
+        docid=row["docid"],
         file=f"qmd://{col_name}/{rel_path}",
         abs_path=row["abs_path"],
         title=row["title"],

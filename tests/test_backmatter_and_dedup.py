@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from qmd_next.config import CollectionConfig, QmdConfig
-from qmd_next.db import connect
 from qmd_next.indexer import sync_collection
 from qmd_next.parser import parse_markdown_text
 from qmd_next.search import SearchFilters, search_bm25
+from qmd_next.store import Store
 
 FILLER = [f"Body sentence {i} about the settler press and colonial politics in Algeria." for i in range(600)]
 BIB = [
@@ -81,13 +81,14 @@ def test_term_in_chunk_overlap_is_returned_once(tmp_path: Path):
         models_dir=tmp_path / "m",
         collections={"lit": CollectionConfig(name="lit", path=col)},
     )
-    con = connect(cfg.db_path)
-    sync_collection(con, cfg.collections["lit"], quiet=True)
-    n_chunks_with_term = con.execute("SELECT COUNT(*) FROM chunks WHERE text LIKE '%Zanzibarite%'").fetchone()[0]
+    store = Store.open(cfg.store_path)
+    sync_collection(store, cfg.collections["lit"], quiet=True)
+    n_chunks_with_term = sum("Zanzibarite" in t for t in store._column("chunks", "text"))
     assert n_chunks_with_term == 2  # the overlap really duplicates the paragraph
 
-    hits = search_bm25(con, cfg, "Zanzibarite", SearchFilters(), limit=10)
+    hits = search_bm25(store, cfg, "Zanzibarite", SearchFilters(), limit=10)
     assert len(hits) == 1
+    assert hits[0].rel_path == "a.md" and "Zanzibarite" in hits[0].snippet
 
 
 def test_numeric_citation_list_late_in_book_stays_body():

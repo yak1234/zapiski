@@ -7,7 +7,7 @@ Indexes (`ensure_indexes`):
 - `text_ng_idx`: 3-gram index on the raw `text` column, for OCR-damaged words (`UEcho` for `Echo`).
   It sits on its own column because a query cannot pick between two FTS indexes on one column.
 
-Scoring follows the SQLite FTS5 code it replaces (search.py `_bm25_candidates` /
+Scoring follows the SQLite FTS5 code it replaced (the former search.py `_bm25_candidates` /
 `_trigram_candidates`): field weights title 4, heading_path 2, text 1; strict pass (all terms)
 discount 1.0, relaxed pass (any term) discount 0.72 only when strict found fewer than `limit`;
 `s / (s + 4)` x discount x kind weight; best score per chunk kept.
