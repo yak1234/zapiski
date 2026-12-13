@@ -26,13 +26,13 @@ from . import __version__
 from .config import CollectionConfig, ZapiskiConfig, load_config, save_config
 from .daemon import DaemonError, LlamaDaemonManager
 from .indexer import embed_missing, sync_all
+from .metadata import DISPLAY_COLUMNS, display_label, meta_dict
 from .query_parser import parse_structured_query
 from .search import SearchFilters, SearchHit, get_document_passage, search_bm25, search_hybrid, search_vector
 from .store import Store
 
 UI_DIR = Path(__file__).parent / "ui"
 KINDS = ("body", "footnote", "frontmatter", "bibliography", "index")
-_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 class StorePool:
@@ -75,6 +75,8 @@ def _hit_json(h: SearchHit) -> dict[str, Any]:
         "score": round(float(h.score), 4),
         "snippet": h.snippet,
         "scores": {k: round(float(v), 4) for k, v in (h.scores or {}).items()},
+        "label": h.label,
+        "meta": h.meta,
     }
 
 
@@ -262,11 +264,15 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
         counts = store.chunk_counts(name)
         fields = ["doc_key", "docid", "rel_path", "title", "citekey", "authors", "year", "source_type", "line_count"]
         rows = [
-            {**{f: d[f] for f in fields if f != "doc_key"}, "chunks": counts.get(d["doc_key"], 0)}
-            for d in store.documents(name, fields)
+            {
+                **{f: d[f] for f in fields if f != "doc_key"},
+                "chunks": counts.get(d["doc_key"], 0),
+                "label": display_label(d),
+                "meta": meta_dict(d),
+            }
+            for d in store.documents(name, list(dict.fromkeys([*fields, *DISPLAY_COLUMNS])))
         ]
-        # SQLite's ORDER BY title COLLATE NOCASE folded ASCII letters only.
-        rows.sort(key=lambda r: r["title"].translate(_ASCII_LOWER))
+        rows.sort(key=lambda r: r["label"].casefold())
         return JSONResponse(rows)
 
     async def search(request: Request) -> JSONResponse:

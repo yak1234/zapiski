@@ -70,20 +70,19 @@ async function loadDocs() {
   renderDocs();
 }
 
-function docLabel(d) {
-  const ck = (d.citekey || "").match(/^([a-z]+)(?:-etal)?-?(\d{4})/i);
-  if (ck) return `${ck[1][0].toUpperCase()}${ck[1].slice(1)} ${ck[2]}`;
-  const who = (d.authors || "").split(/,| and /)[0].trim().split(" ").slice(-1)[0];
-  return who ? `${who}${d.year ? " " + d.year : ""}` : d.title;
+// "container · source" under the label: where the paper appeared, and where its details came from.
+function docSub(d) {
+  const m = d.meta || {};
+  return [m.meta_container, m.meta_source].filter(Boolean).join(" · ");
 }
 
 function renderDocs() {
   const q = $("#doc-filter").value.trim().toLowerCase();
-  const docs = state.docs.filter((d) => !q || `${d.title} ${d.authors || ""} ${d.citekey || ""} ${d.rel_path}`.toLowerCase().includes(q));
+  const docs = state.docs.filter((d) => !q || `${d.label} ${d.title} ${d.authors || ""} ${d.citekey || ""} ${d.rel_path}`.toLowerCase().includes(q));
   $("#doc-list").innerHTML = docs
     .map((d) => `<button class="doc ${state.doc?.docid === d.docid ? "on" : ""}" data-docid="${esc(d.docid)}">
-      <span class="t">${esc(docLabel(d))}</span>
-      ${docLabel(d) !== d.title ? `<span class="s">${esc(d.title)}</span>` : ""}
+      <span class="t">${esc(d.label)}</span>
+      ${docSub(d) ? `<span class="s">${esc(docSub(d))}</span>` : ""}
       <span class="m">${fmt(d.chunks)} chunks${d.citekey ? " · " + esc(d.citekey) : ""}</span></button>`)
     .join("");
   $$("#doc-list .doc").forEach((b) => b.addEventListener("click", () => openDoc(b.dataset.docid)));
@@ -128,7 +127,7 @@ function inline(t) {
 
 function setLoc(line) {
   if (!state.doc) return;
-  $("#r-loc").textContent = `${state.doc.title} · L${fmt(line)} of ${fmt(state.doc.total_lines)}`;
+  $("#r-loc").textContent = `${state.doc.label} · L${fmt(line)} of ${fmt(state.doc.total_lines)}`;
   state.docLine = line;
 }
 
@@ -141,8 +140,7 @@ $("#r-wrap").addEventListener("scroll", () => {
 
 $("#r-copy").addEventListener("click", async () => {
   if (!state.doc) return;
-  const ref = `${state.doc.docid}:${state.docLine || 1}`;
-  await navigator.clipboard.writeText(state.doc.citekey ? `${ref} (${state.doc.citekey})` : ref);
+  await navigator.clipboard.writeText(`${state.doc.label}, ${state.doc.docid}:${state.docLine || 1}`);
   $("#r-copy").textContent = "Copied";
   setTimeout(() => ($("#r-copy").textContent = "Copy reference"), 1200);
 });
@@ -238,7 +236,7 @@ $("#s-form").addEventListener("submit", async (ev) => {
       .map(([k, [label, color]]) => `<div><span>${label} ${h.scores[k].toFixed(3)}</span><div class="bar"><b style="width:${Math.max(0, Math.min(1, h.scores[k])) * 100}%;background:${color}"></b></div></div>`)
       .join("");
     return `<article class="hit">
-      <div class="head"><span class="score">${h.score.toFixed(2)}</span><span class="strong">${esc(h.title)}</span>
+      <div class="head"><span class="score">${h.score.toFixed(2)}</span><span class="strong">${esc(h.label)}</span>
         <span class="mono muted">${esc(h.docid)}:${h.line}</span><span class="grow"></span><span class="kind">${esc(h.kind)}</span></div>
       ${h.section ? `<div class="sec">${esc(h.section)}</div>` : ""}
       <div class="snip">${snippetHtml(h.snippet, terms)}</div>

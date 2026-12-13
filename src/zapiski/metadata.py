@@ -588,6 +588,15 @@ def display_label(row: dict) -> str:
     return row.get("label") or _parsed(row).label
 
 
+DISPLAY_COLUMNS = ("title", "authors", "year", "label", "meta_title", "meta_creators", "meta_year",
+                   "meta_container", "meta_doi", "meta_arxiv", "meta_source", "meta_checked_at")
+
+
+def meta_dict(row: dict) -> dict[str, Any]:
+    """The `meta_*` fields of a document row, for the API."""
+    return {f: row.get(f) for f in META_FIELDS if f != "label"}
+
+
 def manual_meta(row: dict, assignments: dict[str, str]) -> Meta:
     """A manual override (`title=`, `creators="A; B"`, `year=`, `container=`, `doi=`, `arxiv=`) on top of
     the document's current metadata. Creators are family names, stored as given."""

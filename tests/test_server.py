@@ -158,7 +158,8 @@ def test_server_sees_cli_writes_through_its_long_lived_store(client, cli_env, ca
     docs = client.get("/api/collections/lit/documents").json()
     assert [d["title"] for d in docs] == ["Long Document", "Short", "Third"]
     assert set(docs[0]) == {
-        "docid", "rel_path", "title", "citekey", "authors", "year", "source_type", "line_count", "chunks"
+        "docid", "rel_path", "title", "citekey", "authors", "year", "source_type", "line_count", "chunks",
+            "label", "meta",
     }
     assert cli_main(["collection", "remove", "lit"]) == 0
     capsys.readouterr()
@@ -189,3 +190,38 @@ def test_desktop_files_use_zapiski_names_only():
     for name in ("main.js", "preload.js", "package.json"):
         assert "qmd" not in (root / name).read_text().lower().replace("~/documents/qmd", ""), name
     assert "qmd" not in (root.parent / "src/zapiski/ui/app.js").read_text().lower().replace("qmd://", "")
+
+
+def _set_label(cli_env, rel: str, label: str, **meta):
+    from zapiski.store import Store, stable_doc_key
+
+    store = Store.open(load_config().store_path)
+    try:
+        store.set_metadata(stable_doc_key("lit", rel), {"meta_source": "manual", "label": label, **meta})
+    finally:
+        store.close()
+
+
+def test_documents_list_has_label_and_meta_sorted_by_label(client, cli_env):
+    _set_label(cli_env, "long.md", "zeta 2001 — Long", meta_title="Long", meta_year=2001)
+    _set_label(cli_env, "short.md", "Beta 1999 — Short", meta_title="Short", meta_year=1999)
+    docs = client.get("/api/collections/lit/documents").json()
+    assert [d["label"] for d in docs] == ["Beta 1999 — Short", "zeta 2001 — Long"]  # casefold order
+    assert docs[0]["meta"]["meta_year"] == 1999 and docs[0]["meta"]["meta_title"] == "Short"
+    assert {"title", "rel_path", "docid", "chunks"} <= set(docs[0])
+
+
+def test_unresolved_documents_get_a_computed_label(client):
+    docs = client.get("/api/collections/lit/documents").json()
+    assert all(d["label"] for d in docs)
+
+
+def test_search_hits_and_document_carry_label(client, cli_env):
+    _set_label(cli_env, "short.md", "Beta 1999 — Short", meta_year=1999)
+    h = client.post("/api/search", json={"mode": "keyword", "query": "Al-Umma founded"}).json()["results"][0]
+    assert h["label"] == "Beta 1999 — Short"
+    assert h["meta"]["meta_year"] == 1999
+    doc = client.get("/api/document", params={"ref": h["docid"]}).json()
+    assert doc["label"] == "Beta 1999 — Short"
+    assert doc["meta"]["meta_year"] == 1999
+    assert "title" in doc and "text" in doc

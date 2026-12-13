@@ -48,8 +48,9 @@ a { color: var(--accent); }
 .doc { background: none; border: 1px solid transparent; border-radius: 8px; padding: 7px 8px; text-align: left; display: flex; flex-direction: column; gap: 2px; }
 .doc:hover { background: var(--panel); }
 .doc.on { background: var(--panel); border-color: var(--line); }
-.doc .t { font-weight: 500; }
-.doc .s { color: var(--muted); font-size: 12px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.doc .t { font-weight: 500; overflow-wrap: anywhere; }
+.doc .s { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#r-loc { overflow-wrap: anywhere; min-width: 0; }
 .doc .m { color: var(--muted); font-size: 11px; }
 
 main { flex: 1; min-width: 0; display: flex; }

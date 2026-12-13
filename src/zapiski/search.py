@@ -7,12 +7,14 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
 from .config import ZapiskiConfig, resolve_context_for_file
 from .daemon import DaemonError, LlamaDaemonManager
 from .filters import SearchFilters
+from .metadata import DISPLAY_COLUMNS, display_label, meta_dict
 from .lexical import KIND_WEIGHTS, bm25_candidates, fuzzy_candidates
 from .query_parser import (
     StructuredQuery,
@@ -60,6 +62,8 @@ class SearchHit:
     context: str
     scores: dict[str, float] = field(default_factory=dict)
     abs_path: str = ""
+    label: str = ""  # clean paper name (metadata.display_label); not part of the CLI JSON payload
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def to_json_dict(self) -> dict[str, object]:
         """Upstream-QMD compatible JSON payload with rich structured fields."""
@@ -82,6 +86,10 @@ class SearchHit:
             "snippet": self.snippet,
             "scores": {k: round(v, 4) for k, v in self.scores.items()},
         }
+
+
+def _chunk_doc_fields(row: dict) -> dict:
+    return {"title": row["doc_title"], "authors": row["authors"], "year": row["year"]}
 
 
 def _warn(msg: str) -> None:
@@ -224,6 +232,7 @@ def _assemble_hits(
         return []
 
     chunk_map = store.chunks_by_ids([cid for cid, _, _ in ranked_items])
+    doc_rows = store.documents_by_keys([r["doc_key"] for r in chunk_map.values()], DISPLAY_COLUMNS)  # one read for all hits
     per_doc_counts: dict[str, int] = {}
     hits: list[SearchHit] = []
 
@@ -274,6 +283,8 @@ def _assemble_hits(
                 context=resolve_context_for_file(cfg, col_name, rel_path),
                 scores=detail_scores,
                 abs_path=row["abs_path"],
+                label=display_label(doc_rows.get(doc_id) or _chunk_doc_fields(row)),
+                meta=meta_dict(doc_rows.get(doc_id) or {}),
             )
         )
         if len(hits) >= limit:
@@ -482,6 +493,8 @@ class PassageResult:
     line_end: int
     total_lines: int
     text: str
+    label: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 def _parse_target_spec(target: str) -> tuple[str, int | None, int | None]:
@@ -545,4 +558,6 @@ def get_document_passage(
         line_end=max(s_idx + 1, e_idx),
         total_lines=total_lines,
         text=sliced,
+        label=display_label(row),
+        meta=meta_dict(row),
     )

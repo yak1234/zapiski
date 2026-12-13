@@ -742,6 +742,16 @@ class Store:
         """Names of the indexes on the `chunks` table."""
         return sorted(i.name for i in self._table("chunks").list_indices())
 
+    def documents_by_keys(self, doc_keys: Sequence[str], columns: Sequence[str] | None = None) -> dict[str, dict]:
+        """Document rows by `doc_key`, in one read."""
+        keys = list(dict.fromkeys(doc_keys))
+        if not keys:
+            return {}
+        if columns is not None:
+            columns = list(dict.fromkeys([*columns, "doc_key"]))
+        rows = self._rows("documents", f"doc_key IN {_sql_in(keys)}", columns)
+        return {r["doc_key"]: r for r in rows}
+
     def document_by_key(self, doc_key: str) -> dict | None:
         rows = self._rows("documents", f"doc_key = {sql_str(doc_key)}")
         return rows[0] if rows else None

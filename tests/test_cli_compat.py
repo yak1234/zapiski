@@ -80,3 +80,42 @@ def test_query_explain_prints_score_breakdown(cli_env, capsys):
     out = capsys.readouterr().out
     assert "scores:" in out
     assert "bm25=" in out
+
+
+def _label_short(cli_env):
+    from zapiski.config import load_config
+    from zapiski.store import Store, stable_doc_key
+
+    store = Store.open(load_config().store_path)
+    try:
+        store.set_metadata(
+            stable_doc_key("lit", "short.md"), {"meta_source": "manual", "label": "Beta 1999 — Short", "meta_year": 1999}
+        )
+    finally:
+        store.close()
+
+
+def test_search_json_keys_do_not_change_but_human_output_shows_label(cli_env, capsys):
+    _label_short(cli_env)
+    assert cli_main(["search", "Al-Umma", "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)
+    assert set(items[0]) == {
+        "docid", "score", "file", "line", "line_start", "line_end", "page", "title", "citekey", "authors",
+        "year", "section", "kind", "chunk_id", "context", "snippet", "scores",
+    }
+    assert cli_main(["search", "Al-Umma"]) == 0
+    assert "Beta 1999 — Short" in capsys.readouterr().out
+
+
+def test_get_and_ls_show_label_but_get_json_keys_are_unchanged(cli_env, capsys):
+    _label_short(cli_env)
+    assert cli_main(["get", "lit/short.md"]) == 0
+    assert "Beta 1999 — Short" in capsys.readouterr().out
+    assert cli_main(["get", "lit/short.md", "--json"]) == 0
+    assert set(json.loads(capsys.readouterr().out)) == {
+        "docid", "file", "title", "citekey", "context", "line_start", "line_end", "total_lines", "text",
+    }
+    assert cli_main(["ls", "lit"]) == 0
+    assert "Beta 1999 — Short" in capsys.readouterr().out
+    assert cli_main(["ls", "lit", "--json"]) == 0
+    assert "label" not in json.loads(capsys.readouterr().out)[0]

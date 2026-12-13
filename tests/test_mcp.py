@@ -115,3 +115,17 @@ def test_zapiski_mcp_speaks_stdio(cli_env):
                 return {t.name for t in tools.tools}
 
     assert asyncio.run(run()) == {"query", "get", "multi_get", "status"}
+
+
+def test_query_text_and_structured_results_show_the_label(server, cli_env):
+    from zapiski.store import Store, stable_doc_key
+
+    store = Store.open(load_config().store_path)
+    try:
+        store.set_metadata(stable_doc_key("lit", "short.md"), {"meta_source": "manual", "label": "Beta 1999 — Short"})
+    finally:
+        store.close()
+    res = _call(server, "query", {"searches": [{"type": "lex", "query": "Al-Umma"}], "rerank": False})
+    assert "Beta 1999 — Short" in _text(res)
+    assert res.structured_content["results"][0]["label"] == "Beta 1999 — Short"
+    assert res.structured_content["results"][0]["title"]  # existing key kept

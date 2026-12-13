@@ -30,6 +30,7 @@ from . import lexical, metadata
 from .daemon import DaemonError, LlamaDaemonManager, gguf_embedding_length
 from .indexer import embed_missing, sync_all
 from .query_parser import parse_structured_query
+from .metadata import display_label
 from .search import (
     SearchFilters,
     SearchHit,
@@ -54,7 +55,7 @@ def _format_anchor(hit: SearchHit) -> str:
     parts: list[str] = []
     if hit.citekey:
         parts.append(hit.citekey)
-    parts.append(hit.title)
+    parts.append(hit.label or hit.title)
     if hit.page is not None:
         parts.append(f"p. {hit.page}")
     parts.append(f"L{hit.line_start}-{hit.line_end}")
@@ -379,7 +380,7 @@ def _cmd_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
         if args.full_path and res.abs_path:
             header_lines = [res.abs_path]
         else:
-            header_lines = [f"{res.file}  {res.docid}{ck_part}"]
+            header_lines = [f"{res.file}  {res.docid}{ck_part}", f"Label: {res.label}"]
             if res.context:
                 header_lines.append(f"Folder Context: {res.context}")
         header_lines.append("---")
@@ -437,6 +438,7 @@ def collect_documents(
             "file": res.file,
             "abs_path": res.abs_path,
             "title": res.title,
+            "label": res.label,
             "citekey": res.citekey,
             "context": res.context,
             "total_lines": res.total_lines,
@@ -485,7 +487,7 @@ def _cmd_multi_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
         if fmt == "json":
             out = []
             for d in docs:
-                d = {k: v for k, v in d.items() if k != "abs_path" and not (k == "docid" and not v)}
+                d = {k: v for k, v in d.items() if k not in ("abs_path", "label") and not (k == "docid" and not v)}
                 out.append(d)
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
@@ -520,7 +522,7 @@ def _cmd_multi_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
                     b += f"**docid:** `{d['docid']}`\n\n"
                 if d["citekey"]:
                     b += f"**citekey:** `{d['citekey']}`\n\n"
-                b += f"**Title:** {d['title']}\n\n"
+                b += f"**Title:** {d['label']}\n\n"
                 if d["context"]:
                     b += f"**Context:** {d['context']}\n\n"
                 if d["skipped"]:
@@ -539,7 +541,7 @@ def _cmd_multi_get(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
                 continue
             ident = f"  {d['docid']}" if d["docid"] else ""
             ck = f"  [{d['citekey']}]" if d["citekey"] else ""
-            head = "=" * 60 + f"\nFile: {d['file']}{ident}{ck}\n" + "=" * 60 + "\n\n"
+            head = "=" * 60 + f"\nFile: {d['file']}{ident}{ck}\nLabel: {d['label']}\n" + "=" * 60 + "\n\n"
             if d["context"]:
                 head += f"Folder Context: {d['context']}\n"
             blocks.append(head + "---\n\n" + d["text"])
@@ -576,7 +578,7 @@ def _cmd_ls(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
 
         counts = store.chunk_counts(col_name)
         docs = store.documents(
-            col_name, ["doc_key", "docid", "rel_path", "title", "citekey", "source_type", "line_count"]
+            col_name, ["doc_key", "docid", "rel_path", "title", "authors", "year", "citekey", "source_type", "line_count", "label"]
         )
         rows = [
             {
@@ -587,19 +589,20 @@ def _cmd_ls(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
                 "source_type": d["source_type"],
                 "line_count": d["line_count"],
                 "chunks": counts.get(d["doc_key"], 0),
+                "_label": display_label(d),
             }
             for d in docs
         ]
 
         filtered = [r for r in rows if not prefix or r["rel_path"].startswith(prefix)]
         if args.json_out:
-            print(json.dumps(filtered, ensure_ascii=False, indent=2))
+            print(json.dumps([{k: v for k, v in r.items() if k != "_label"} for r in filtered], ensure_ascii=False, indent=2))
             return 0
         for r in filtered:
             ck = f"[{r['citekey']}]" if r["citekey"] else ""
             print(
                 f"{r['docid_short']}  {r['source_type']:<3}  {r['line_count']:>6}L  "
-                f"{r['chunks']:>4}ch  {ck:<28}  {uri_for(col_name, r['rel_path'])}"
+                f"{r['chunks']:>4}ch  {ck:<28}  {uri_for(col_name, r['rel_path'])}\n    {r['_label']}"
             )
         return 0
     finally:

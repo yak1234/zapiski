@@ -167,6 +167,7 @@ def build_server(cfg: ZapiskiConfig) -> MCPServer:
                 "docid": h.docid,
                 "file": _display_path(h.collection, h.rel_path),
                 "title": h.title,
+                "label": h.label,
                 "score": round(h.score, 2),
                 "context": h.context,
                 "line": h.line,
@@ -184,7 +185,7 @@ def build_server(cfg: ZapiskiConfig) -> MCPServer:
             summary = [f'Found {len(results)} result{"" if len(results) == 1 else "s"} for "{primary}":\n']
             for r in results:
                 ck = f" [{r['citekey']}]" if r.get("citekey") else ""
-                summary.append(f"{r['docid']} {round(r['score'] * 100)}% {r['file']}:{r['line']} - {r['title']}{ck}")
+                summary.append(f"{r['docid']} {round(r['score'] * 100)}% {r['file']}:{r['line']} - {r['label']}{ck}")
             text = "\n".join(summary)
         else:
             text = f'No results found for "{primary}"'
