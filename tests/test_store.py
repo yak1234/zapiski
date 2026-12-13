@@ -234,3 +234,55 @@ def test_concurrent_writers_allocate_unique_chunk_ids(tmp_path):
     versions = [v["version"] for v in store.list_versions()]
     assert len(set(versions)) == len(versions)
     store.close()
+
+
+_OTHER_PROCESS = """
+import sys
+from pathlib import Path
+sys.path.insert(0, {tests_dir!r})
+from test_store import _add, _doc, _sections, _chunks
+from qmd_next.store import Store
+
+store = Store.open(Path({path!r}))
+action = sys.argv[1]
+if action == "add":
+    _add(store, "lit", "new.md", n_chunks=2)
+elif action == "replace":
+    store.replace_document(_doc("lit", "replaced.md", title="Second Title"), _sections(1), [])
+elif action == "delete":
+    store.delete_document("lit/gone")
+else:
+    raise SystemExit(f"unknown action {{action}}")
+"""
+
+
+def test_long_lived_store_sees_other_process_writes(tmp_path):
+    """The app server keeps one Store open; a separate `qmd update` process must show up without reopening."""
+    import subprocess
+    import sys
+
+    path = tmp_path / "store"
+    a = Store.open(path)
+    _add(a, "lit", "gone.md", n_chunks=1)
+    _add(a, "lit", "replaced.md", n_chunks=3, title="First Title")
+    assert a.stats()["documents"] == 2 and a.stats()["chunks"] == 4
+    assert a.document_by_key("lit/replaced")["title"] == "First Title"
+
+    code = _OTHER_PROCESS.format(tests_dir=str(Path(__file__).parent), path=str(path))
+
+    def run_other(action: str) -> None:
+        subprocess.run([sys.executable, "-c", code, action], check=True, capture_output=True, text=True)
+
+    run_other("add")
+    stats = a.stats()
+    assert stats["documents"] == 3 and stats["chunks"] == 6
+    assert a.document_by_key("lit/new") is not None
+
+    run_other("replace")
+    assert a.document_by_key("lit/replaced")["title"] == "Second Title"
+    assert a.stats()["chunks"] == 3  # replaced.md went from 3 chunks to 0
+
+    run_other("delete")
+    assert a.document_by_key("lit/gone") is None
+    assert a.stats()["documents"] == 2
+    assert a.version() == Store.open(path).version()
