@@ -967,6 +967,13 @@ def _cmd_mcp(cfg: QmdConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(cfg: QmdConfig, args: argparse.Namespace) -> int:
+    from .server import serve
+
+    serve(host="127.0.0.1", port=args.port)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qmd",
@@ -1093,6 +1100,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--http", action="store_true", help="(Not supported; stdio only)")
     p_mcp.add_argument("--port", type=int, default=None, help="(Not supported; stdio only)")
 
+    # serve (desktop app / browser UI)
+    p_srv = sub.add_parser("serve", help="Serve the QMD app and its local API on 127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=7700, help="Port (0 picks a free one and prints it)")
+
     return parser
 
 
@@ -1126,6 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cleanup": _cmd_cleanup,
         "daemon": _cmd_daemon,
         "mcp": _cmd_mcp,
+        "serve": _cmd_serve,
     }
     fn = dispatch.get(args.command)
     if fn is None:

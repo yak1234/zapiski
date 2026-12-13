@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -343,6 +344,7 @@ def embed_missing(
     force: bool = False,
     quiet: bool = False,
     batch_size: int = 48,
+    progress: Callable[[int, int], None] | None = None,
 ) -> EmbedReport:
     """Embed all chunks missing vectors for the active embedding model via warm Metal daemon."""
     t0 = time.time()
@@ -413,6 +415,8 @@ def embed_missing(
                 ],
             )
         embedded += len(batch)
+        if progress is not None:
+            progress(embedded, total)
         if show_progress:
             pct = 100.0 * embedded / total
             print(f"\r[qmd] embedding {embedded}/{total} chunks ({pct:.1f}%)...", end="", file=sys.stderr, flush=True)
