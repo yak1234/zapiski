@@ -437,3 +437,73 @@ def test_versions_restore_of_pruned_version_is_a_clear_error(cli_env, capsys, mo
     assert cli_main(["versions", "--restore", str(old)]) == 1
     err = capsys.readouterr().err
     assert f"store version {old} can no longer be restored" in err and "Traceback" not in err
+
+
+# ---------------------------------------------------------------- fix round 2
+
+
+def test_rename_holds_the_write_lock_while_saving_config(cli_env, capsys, monkeypatch):
+    import fcntl
+    import os
+
+    from qmd_next.config import save_config as real_save
+    from qmd_next.store import LOCK_FILE
+
+    seen: list[bool] = []
+
+    def checking_save(cfg):
+        fd = os.open(cfg.store_path / LOCK_FILE, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            seen.append(False)
+        except BlockingIOError:
+            seen.append(True)
+        finally:
+            os.close(fd)
+        real_save(cfg)
+
+    monkeypatch.setattr(cli_mod, "save_config", checking_save)
+    assert cli_main(["collection", "rename", "lit", "press"]) == 0
+    assert seen == [True]
+
+
+def test_rename_reports_recovery_when_restore_also_fails(cli_env, capsys, monkeypatch):
+    def fail_save(cfg):
+        raise OSError("read-only file system")
+
+    def fail_restore(self, version):
+        raise RuntimeError("manifest unreadable")
+
+    monkeypatch.setattr(cli_mod, "save_config", fail_save)
+    monkeypatch.setattr(Store, "restore", fail_restore)
+    assert cli_main(["collection", "rename", "lit", "press"]) == 1
+    err = capsys.readouterr().err
+    assert "restoring the store also failed" in err and "manifest unreadable" in err
+    assert "qmd versions --restore " in err and "pre-rename-lit-" in err
+    assert "Traceback" not in err
+
+
+def test_rename_rollback_names_tables_it_could_not_restore(cli_env):
+    from qmd_next.store import RollbackError
+
+    store = _open()
+    try:
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+
+        def no_restore(v):
+            raise OSError("cannot restore")
+
+        store._table("doc_aliases").merge_insert = boom
+        store._table("documents").restore = no_restore
+        with pytest.raises(RollbackError) as info:
+            store.rename_collection("lit", "press")
+        msg = str(info.value)
+        assert "disk full" in msg and "documents (to version" in msg and "cannot restore" in msg
+        assert "chunks" not in msg.split("could not be restored:")[1]
+        assert isinstance(info.value.__cause__, RuntimeError)
+        # the tables that could be restored were: chunks are back on `lit`
+        assert {r["collection"] for r in store._rows("chunks", None, ["collection"])} == {"lit"}
+    finally:
+        store.close()

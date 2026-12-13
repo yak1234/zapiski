@@ -38,7 +38,7 @@ from .search import (
     search_hybrid,
     search_vector,
 )
-from .store import Store
+from .store import RollbackError, Store
 
 
 @contextmanager
@@ -747,16 +747,21 @@ def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
         if args.new_name in cfg.collections:
             print(f"Collection already exists: {args.new_name}", file=sys.stderr)
             return 1
-        with _open_store(cfg) as store:
-            # Tag first, so the store can go back to this exact state if the config cannot be saved.
+        with _open_store(cfg) as store, store.writing():
+            # Tag, rename, save the config and (on failure) restore under one hold of the write lock,
+            # so no other process can write in between and have its writes undone by the restore.
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", args.old_name)
             tag = f"pre-rename-{safe}-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
             store.tag(tag)
             pre_version = store.version()
+            recovery = f"Recover with `qmd versions --restore {pre_version}` (tag {tag})."
             try:
                 store.rename_collection(args.old_name, args.new_name)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            except RollbackError as exc:
+                print(f"Error: {exc} {recovery}", file=sys.stderr)
                 return 1
             old_cols = dict(cfg.collections)
             col = cfg.collections.pop(args.old_name)
@@ -765,10 +770,20 @@ def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
                 save_config(cfg)
             except Exception as exc:
                 cfg.collections = old_cols
-                store.restore(pre_version)
+                saving = f"could not save the config ({type(exc).__name__}: {exc})"
+                try:
+                    store.restore(pre_version)
+                except Exception as restore_exc:
+                    print(
+                        f"Error: {saving}, and restoring the store also failed "
+                        f"({type(restore_exc).__name__}: {restore_exc}). The store holds collection "
+                        f"'{args.new_name}' while the config still names '{args.old_name}'. {recovery}",
+                        file=sys.stderr,
+                    )
+                    return 1
                 print(
-                    f"Error: could not save the config ({type(exc).__name__}: {exc}). The store was restored "
-                    f"to version {pre_version} (tag {tag}); collection '{args.old_name}' is unchanged.",
+                    f"Error: {saving}. The store was restored to version {pre_version} (tag {tag}); "
+                    f"collection '{args.old_name}' is unchanged.",
                     file=sys.stderr,
                 )
                 return 1

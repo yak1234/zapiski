@@ -182,6 +182,10 @@ def _arrow_rows(name: str, rows: list[dict]) -> pa.Table:
     return tbl
 
 
+class RollbackError(RuntimeError):
+    """A failed write could not be fully undone; the message names the tables left changed."""
+
+
 class Store:
     """The QMD LanceDB database. Open with `Store.open(path)`."""
 
@@ -385,13 +389,12 @@ class Store:
             new_sections = [{**r, "doc_key": rekey[r["doc_key"]][0]} for r in self._rows("sections", key_in)] if old_keys else []
             aliases = [{**r, "doc_key": rekey[r["doc_key"]][0]} for r in self._rows("doc_aliases", key_in)] if old_keys else []
             aliases += [{"old_docid": d["docid"], "doc_key": k} for d in docs for k, did in [rekey[d["doc_key"]]] if d["docid"] != did]
-            chunk_ids = self._column("chunks", "chunk_id", f"collection = {old_sql}")
-            chunk_rows = self.chunks_by_ids(chunk_ids) if chunk_ids else {}
+            chunk_rows = self._rows("chunks", f"collection = {old_sql}", ["chunk_id", "doc_key"])
             chunk_src = pa.table(
                 {
-                    "chunk_id": pa.array(list(chunk_rows), pa.int64()),
-                    "doc_key": pa.array([rekey[r["doc_key"]][0] for r in chunk_rows.values()], pa.string()),
-                    "docid": pa.array([rekey[r["doc_key"]][1] for r in chunk_rows.values()], pa.string()),
+                    "chunk_id": pa.array([r["chunk_id"] for r in chunk_rows], pa.int64()),
+                    "doc_key": pa.array([rekey[r["doc_key"]][0] for r in chunk_rows], pa.string()),
+                    "docid": pa.array([rekey[r["doc_key"]][1] for r in chunk_rows], pa.string()),
                     "collection": pa.array([new] * len(chunk_rows), pa.string()),
                 }
             )
@@ -419,10 +422,19 @@ class Store:
                     )
                 if self._table("bib_entries").count_rows(f"collection = {old_sql}"):
                     self._table("bib_entries").update(where=f"collection = {old_sql}", values={"collection": new})
-            except BaseException:
+            except BaseException as exc:
+                failed: list[str] = []
                 for t, v in before.items():
-                    if int(self._table(t).version) != v:
-                        self._table(t).restore(v)
+                    try:
+                        if int(self._table(t).version) != v:
+                            self._table(t).restore(v)
+                    except Exception as restore_exc:
+                        failed.append(f"{t} (to version {v}: {type(restore_exc).__name__}: {restore_exc})")
+                if failed:
+                    raise RollbackError(
+                        f"rename of collection {old!r} failed ({type(exc).__name__}: {exc}) and these tables "
+                        f"could not be restored: {'; '.join(failed)}. The other tables were restored."
+                    ) from exc
                 self._log("rename_collection_rolled_back")
                 raise
             self._log("rename_collection")
