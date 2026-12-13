@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import multiprocessing
+from pathlib import Path
+
+import pytest
 
 from qmd_next.filters import SearchFilters
 from qmd_next.store import Store, docid_for, stable_doc_key
@@ -175,4 +179,58 @@ def test_versions_tag_and_restore(tmp_path):
     assert store.stats()["documents"] == 1
     store.optimize()
     assert store.stats()["chunks"] == 3
+    store.close()
+
+
+def test_failed_replace_leaves_previous_document_intact(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    doc = _add(store, "lit", "x.md", n_chunks=3)
+    old_ids = sorted(c["chunk_id"] for c in store._chunks_for(doc["doc_key"]))
+    bad = _chunks(3)
+    del bad[1]["text"]
+    with pytest.raises(ValueError, match="text"):
+        store.replace_document(dict(doc, sha256="NEW"), _sections(2), bad)
+    assert store.document_by_key(doc["doc_key"])["sha256"] == doc["sha256"]
+    assert sorted(c["chunk_id"] for c in store._chunks_for(doc["doc_key"])) == old_ids
+    assert store.db.open_table("sections").count_rows() == 2
+    with pytest.raises(ValueError, match="chunk_id"):
+        store.replace_document(doc, _sections(1), [dict(_chunks(1)[0], chunk_id=999)])
+    assert store.stats()["chunks"] == 3
+    store.close()
+
+
+def test_integrity_reports_documents_without_chunks(tmp_path):
+    store = Store.open(tmp_path / "qmd.lancedb")
+    doc = _add(store, "lit", "x.md", n_chunks=2)
+    store.db.open_table("chunks").delete(f"doc_key = '{doc['doc_key']}'")
+    report = store.integrity()
+    assert report["docs_without_chunks"] == 1
+    assert report["docs_without_chunks_keys"] == [doc["doc_key"]]
+    store.close()
+
+
+def _replace_many(path: str, collection: str, n_docs: int) -> None:
+    store = Store.open(Path(path))
+    for i in range(n_docs):
+        doc = _doc(collection, f"doc{i}.md")
+        store.replace_document(doc, _sections(1), _chunks(3))
+    store.close()
+
+
+def test_concurrent_writers_allocate_unique_chunk_ids(tmp_path):
+    path = tmp_path / "qmd.lancedb"
+    Store.open(path).close()
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_replace_many, args=(str(path), col, 15)) for col in ("a", "b")]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=300)
+        assert p.exitcode == 0
+    store = Store.open(path)
+    ids = store._column("chunks", "chunk_id")
+    assert len(ids) == 2 * 15 * 3
+    assert len(set(ids)) == len(ids)
+    versions = [v["version"] for v in store.list_versions()]
+    assert len(set(versions)) == len(versions)
     store.close()

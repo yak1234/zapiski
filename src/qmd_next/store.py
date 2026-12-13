@@ -9,16 +9,24 @@ table at that moment. `version()` is the latest store version, `restore(n)` rest
 table to the version recorded in store version `n` (and logs the result as a new store
 version), and `tag(name)` puts a LanceDB tag with that same name on every data table at its
 current version, so `optimize()` never prunes a tagged state.
+
+Writes. Every write operation runs inside `Store.writing()`: an exclusive `fcntl.flock` on
+`<store>/.qmd-write.lock`, held for the whole operation, so two processes never interleave
+writes or allocate the same chunk id / store version. Readers take no lock.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import os
+import threading
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import lancedb
 import pyarrow as pa
@@ -27,6 +35,7 @@ from .filters import SearchFilters
 
 EMBED_DIM = 768
 RETENTION = timedelta(days=30)
+LOCK_FILE = ".qmd-write.lock"
 
 DOCUMENTS_SCHEMA = pa.schema(
     [
@@ -153,6 +162,16 @@ def _sql_in(values: Sequence[str]) -> str:
     return "(" + ", ".join(sql_str(v) for v in values) + ")"
 
 
+def _arrow_rows(name: str, rows: list[dict]) -> pa.Table:
+    """Build and validate a table's rows (types and non-null columns) before anything is written."""
+    schema = TABLE_SCHEMAS[name]
+    tbl = pa.Table.from_pylist(rows, schema=schema)
+    for field in schema:
+        if not field.nullable and tbl.column(field.name).null_count:
+            raise ValueError(f"{name}: column {field.name!r} is required but missing or null in {tbl.column(field.name).null_count} row(s)")
+    return tbl
+
+
 class Store:
     """The QMD LanceDB database. Open with `Store.open(path)`."""
 
@@ -160,6 +179,10 @@ class Store:
         self.path = path
         self.db = db
         self._tables: dict[str, Any] = {}
+        self._lock_path = path / LOCK_FILE
+        self._lock_mutex = threading.RLock()
+        self._lock_depth = 0
+        self._lock_fd: int | None = None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -169,20 +192,42 @@ class Store:
         path.mkdir(parents=True, exist_ok=True)
         db = lancedb.connect(str(path), read_consistency_interval=timedelta(0))
         store = cls(path, db)
-        existing = set(db.list_tables())
-        created = False
-        for name, schema in TABLE_SCHEMAS.items():
-            if name not in existing:
-                db.create_table(name, schema=schema)
-                created = True
-        if LOG_TABLE not in existing:
-            db.create_table(LOG_TABLE, schema=LOG_SCHEMA)
-            created = True
-        if created or store._log_table().count_rows() == 0:
-            store._log("create")
+        wanted = {**TABLE_SCHEMAS, LOG_TABLE: LOG_SCHEMA}
+        if set(wanted) - set(db.list_tables()):
+            with store.writing():
+                existing = set(db.list_tables())
+                for name, schema in wanted.items():
+                    if name not in existing:
+                        db.create_table(name, schema=schema)
+                if store._log_table().count_rows() == 0:
+                    store._log("create")
         return store
 
+    @contextmanager
+    def writing(self) -> Iterator[Store]:
+        """Hold the store's exclusive inter-process write lock (re-entrant within this Store)."""
+        with self._lock_mutex:
+            if self._lock_depth == 0:
+                fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._lock_fd = fd
+            self._lock_depth += 1
+            try:
+                yield self
+            finally:
+                self._lock_depth -= 1
+                if self._lock_depth == 0 and self._lock_fd is not None:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                    os.close(self._lock_fd)
+                    self._lock_fd = None
+
     def close(self) -> None:
+        if self._lock_depth:
+            raise RuntimeError("Store.close() called while a write is in progress")
         self._tables.clear()
         self.db = None
 
@@ -216,7 +261,7 @@ class Store:
 
     def _add(self, name: str, rows: list[dict]) -> None:
         if rows:
-            self._table(name).add(pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS[name]))
+            self._table(name).add(_arrow_rows(name, rows))
 
     def _chunks_for(self, doc_key: str) -> list[dict]:
         rows = self._rows("chunks", f"doc_key = {sql_str(doc_key)}")
@@ -225,6 +270,7 @@ class Store:
     # ------------------------------------------------------------------ writes
 
     def next_chunk_ids(self, n: int) -> list[int]:
+        """Next `n` chunk ids (max+1...). Only unique while the caller holds `writing()`."""
         ids = self._column("chunks", "chunk_id")
         start = (max(ids) + 1) if ids else 1
         return list(range(start, start + n))
@@ -242,54 +288,70 @@ class Store:
         if missing:
             raise ValueError(f"document row is missing fields: {missing}")
 
-        section_rows = [{**s, "doc_key": key} for s in sections]
-        ids = self.next_chunk_ids(len(chunks))
-        chunk_rows: list[dict] = []
-        for new_id, c in zip(ids, chunks):
-            row = {"vector": None, "embed_model": None, **c}
-            row.setdefault("chunk_id", new_id)
-            for f in _DOC_FIELDS_ON_CHUNK:
-                row[f] = doc[f]
-            row["doc_title"] = doc["title"]
-            chunk_rows.append(row)
+        if any("chunk_id" in c for c in chunks):
+            raise ValueError("chunk_id is allocated by the Store; do not pass it in chunk rows")
+        doc_tbl = _arrow_rows("documents", [{f: doc[f] for f in DOCUMENTS_SCHEMA.names}])
+        section_tbl = _arrow_rows("sections", [{**s, "doc_key": key} for s in sections])
 
-        where = f"doc_key = {sql_str(key)}"
-        self._table("chunks").delete(where)
-        self._table("sections").delete(where)
-        self._table("documents").delete(where)
-        self._add("documents", [{f: doc[f] for f in DOCUMENTS_SCHEMA.names}])
-        self._add("sections", section_rows)
-        self._add("chunks", chunk_rows)
-        self._log("replace_document")
+        with self.writing():
+            ids = self.next_chunk_ids(len(chunks))
+            chunk_rows: list[dict] = []
+            for new_id, c in zip(ids, chunks):
+                row = {"vector": None, "embed_model": None, **c, "chunk_id": new_id}
+                for f in _DOC_FIELDS_ON_CHUNK:
+                    row[f] = doc[f]
+                row["doc_title"] = doc["title"]
+                chunk_rows.append(row)
+            chunk_tbl = _arrow_rows("chunks", chunk_rows)
+
+            # Every row is built and validated above; nothing has changed yet. The documents row
+            # is deleted first and written last, so an interrupted replace leaves no document row
+            # (the next update re-indexes it) instead of a new sha256 without chunks.
+            where = f"doc_key = {sql_str(key)}"
+            self._table("documents").delete(where)
+            self._table("chunks").delete(where)
+            self._table("sections").delete(where)
+            if section_tbl.num_rows:
+                self._table("sections").add(section_tbl)
+            if chunk_tbl.num_rows:
+                self._table("chunks").add(chunk_tbl)
+            self._table("documents").add(doc_tbl)
+            self._log("replace_document")
 
     def delete_document(self, doc_key: str) -> None:
         where = f"doc_key = {sql_str(doc_key)}"
-        self._table("chunks").delete(where)
-        self._table("sections").delete(where)
-        self._table("documents").delete(where)
-        self._log("delete_document")
+        with self.writing():
+            self._table("documents").delete(where)
+            self._table("chunks").delete(where)
+            self._table("sections").delete(where)
+            self._log("delete_document")
 
     def delete_collection(self, collection: str) -> int:
         """Delete every row of a collection in all tables; returns the number of documents removed."""
         col = f"collection = {sql_str(collection)}"
-        keys = self._column("documents", "doc_key", col)
-        self._table("chunks").delete(col)
-        if keys:
-            key_in = f"doc_key IN {_sql_in(keys)}"
-            self._table("sections").delete(key_in)
-            self._table("doc_aliases").delete(key_in)
-        self._table("bib_entries").delete(col)
-        self._table("documents").delete(col)
-        self._log("delete_collection")
+        with self.writing():
+            keys = self._column("documents", "doc_key", col)
+            self._table("documents").delete(col)
+            self._table("chunks").delete(col)
+            if keys:
+                key_in = f"doc_key IN {_sql_in(keys)}"
+                self._table("sections").delete(key_in)
+                self._table("doc_aliases").delete(key_in)
+            self._table("bib_entries").delete(col)
+            self._log("delete_collection")
         return len(keys)
 
     def add_alias(self, old_docid: str, doc_key: str) -> None:
-        self._add("doc_aliases", [{"old_docid": old_docid, "doc_key": doc_key}])
-        self._log("add_alias")
+        with self.writing():
+            self._add("doc_aliases", [{"old_docid": old_docid, "doc_key": doc_key}])
+            self._log("add_alias")
 
     def add_bib_entries(self, entries: list[dict]) -> None:
-        self._add("bib_entries", entries)
-        self._log("add_bib_entries")
+        tbl = _arrow_rows("bib_entries", entries)
+        with self.writing():
+            if tbl.num_rows:
+                self._table("bib_entries").add(tbl)
+            self._log("add_bib_entries")
 
     # ------------------------------------------------------------------ reads
 
@@ -453,13 +515,18 @@ class Store:
 
     def integrity(self) -> dict[str, object]:
         doc_keys = set(self._column("documents", "doc_key"))
-        orphan_chunks = sum(1 for k in self._column("chunks", "doc_key") if k not in doc_keys)
+        chunk_keys = self._column("chunks", "doc_key")
+        orphan_chunks = sum(1 for k in chunk_keys if k not in doc_keys)
         orphan_sections = sum(1 for k in self._column("sections", "doc_key") if k not in doc_keys)
+        empty_docs = sorted(doc_keys - set(chunk_keys))
         return {
             "ok": orphan_chunks == 0 and orphan_sections == 0,
             "orphan_chunks": orphan_chunks,
             "orphan_embeddings": 0,  # vectors live in chunk rows
             "orphan_sections": orphan_sections,
+            # Reported, not counted against `ok`: an empty source file legitimately has no chunks.
+            "docs_without_chunks": len(empty_docs),
+            "docs_without_chunks_keys": empty_docs,
         }
 
     # ------------------------------------------------------------------ versions
@@ -468,6 +535,8 @@ class Store:
         return {name: int(self._table(name).version) for name in DATA_TABLES}
 
     def _log(self, op: str) -> int:
+        if self._lock_depth == 0:
+            raise RuntimeError("store_log writes must run inside Store.writing()")
         log = self._log_table()
         versions = self._column(LOG_TABLE, "store_version")
         store_version = (max(versions) + 1) if versions else 1
@@ -488,13 +557,14 @@ class Store:
 
     def tag(self, name: str) -> None:
         """Tag every data table with `name` at its current version (tagged versions are never pruned)."""
-        current = self._table_versions()
-        logged = self._log_rows()[-1]
-        if any(logged[f"{t}_version"] != v for t, v in current.items()):
-            # A write outside the Store API; record it so the tag maps to a store version.
-            self._log("sync")
-        for t, v in current.items():
-            self._table(t).tags.create(name, v)
+        with self.writing():
+            current = self._table_versions()
+            logged = self._log_rows()[-1]
+            if any(logged[f"{t}_version"] != v for t, v in current.items()):
+                # A write outside the Store API; record it so the tag maps to a store version.
+                self._log("sync")
+            for t, v in current.items():
+                self._table(t).tags.create(name, v)
 
     def _tags_by_table(self) -> dict[str, dict[str, int]]:
         return {t: {n: int(info["version"]) for n, info in self._table(t).tags.list().items()} for t in DATA_TABLES}
@@ -520,16 +590,18 @@ class Store:
 
     def restore(self, version: int) -> None:
         """Restore every data table to its version recorded at store version `version`."""
-        rows = [r for r in self._log_rows() if r["store_version"] == version]
-        if not rows:
-            raise ValueError(f"no store version {version}")
-        target = rows[0]
-        for t in DATA_TABLES:
-            self._table(t).restore(int(target[f"{t}_version"]))
-        self._log(f"restore:{version}")
+        with self.writing():
+            rows = [r for r in self._log_rows() if r["store_version"] == version]
+            if not rows:
+                raise ValueError(f"no store version {version}")
+            target = rows[0]
+            for t in DATA_TABLES:
+                self._table(t).restore(int(target[f"{t}_version"]))
+            self._log(f"restore:{version}")
 
     def optimize(self) -> None:
         """Compact all tables and prune untagged versions older than 30 days."""
-        for t in (*DATA_TABLES, LOG_TABLE):
-            self._table(t).optimize(cleanup_older_than=RETENTION)
-        self._log("optimize")
+        with self.writing():
+            for t in (*DATA_TABLES, LOG_TABLE):
+                self._table(t).optimize(cleanup_older_than=RETENTION)
+            self._log("optimize")
