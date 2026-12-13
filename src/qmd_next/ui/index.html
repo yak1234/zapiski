@@ -1,2 +1,136 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>QMD</title></head><body></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QMD</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 5.5C4 4.7 4.7 4 5.5 4H11v16H5.5C4.7 20 4 19.3 4 18.5z"/><path d="M13 4h5.5c.8 0 1.5.7 1.5 1.5v13c0 .8-.7 1.5-1.5 1.5H13z"/></svg>
+    QMD
+  </div>
+  <nav class="views" aria-label="Views">
+    <button data-view="reader" class="on">Reader</button>
+    <button data-view="search">Search</button>
+    <button data-view="collections">Collections</button>
+  </nav>
+  <span class="grow"></span>
+  <span id="health" class="health" title="Index health"></span>
+</header>
+
+<div class="body">
+  <aside class="side" aria-label="Library">
+    <div class="label">COLLECTIONS</div>
+    <div id="col-list"></div>
+    <button class="linkish" id="side-add">+ Add folder</button>
+    <div class="label">DOCUMENTS</div>
+    <input id="doc-filter" class="field small" placeholder="Filter documents" aria-label="Filter documents">
+    <div id="doc-list" class="doc-list"></div>
+  </aside>
+
+  <main>
+    <!-- Reader -->
+    <section id="view-reader" class="view on">
+      <div class="toolbar">
+        <span id="r-loc" class="strong">No document open</span>
+        <span id="r-docid" class="mono muted"></span>
+        <span class="grow"></span>
+        <span id="r-cite" class="muted"></span>
+        <button id="r-copy" class="btn small" disabled>Copy reference</button>
+      </div>
+      <div class="paper-wrap" id="r-wrap">
+        <article id="r-paper" class="paper">
+          <p class="muted">Pick a document on the left, or search and open a result.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Search -->
+    <section id="view-search" class="view">
+      <div class="search-grid">
+        <form id="s-form" class="qform" autocomplete="off">
+          <div class="seg" role="tablist" aria-label="Search mode">
+            <button type="button" role="tab" data-mode="keyword">Keyword</button>
+            <button type="button" role="tab" data-mode="meaning">Meaning</button>
+            <button type="button" role="tab" data-mode="hybrid" class="on">Hybrid + rerank</button>
+          </div>
+          <label>Intent <span class="muted">what you want, and what to avoid</span>
+            <textarea id="s-intent" rows="2" class="field"></textarea></label>
+          <label>Keywords <span class="mono muted">lex</span>
+            <input id="s-lex" class="field" placeholder="Exact names, terms, &quot;phrases&quot;, -exclude"></label>
+          <label>Meaning <span class="mono muted">vec</span>
+            <textarea id="s-vec" rows="2" class="field" placeholder="The idea in plain words"></textarea></label>
+          <label>Imagined passage <span class="mono muted">hyde</span>
+            <textarea id="s-hyde" rows="2" class="field" placeholder="What the answer would look like in the source"></textarea></label>
+          <fieldset class="kinds">
+            <legend>Chunk kinds <span class="muted">and their search weights</span></legend>
+            <label><input type="checkbox" value="body" checked> Body <span class="w">1.00</span></label>
+            <label><input type="checkbox" value="footnote" checked> Footnote <span class="w">0.72</span></label>
+            <label><input type="checkbox" value="frontmatter" checked> Front matter <span class="w">0.55</span></label>
+            <label><input type="checkbox" value="bibliography"> Bibliography <span class="w">0.45</span></label>
+            <label><input type="checkbox" value="index"> Book index <span class="w">0.35</span></label>
+          </fieldset>
+          <div class="two">
+            <label>Collection <select id="s-col" class="field"></select></label>
+            <label>Results <input id="s-limit" class="field" type="number" min="1" max="100" value="10"></label>
+            <label>Max per document <input id="s-perdoc" class="field" type="number" min="1" placeholder="No limit"></label>
+            <label>Min score <input id="s-min" class="field" type="number" step="0.05" min="0" max="1" placeholder="0"></label>
+          </div>
+          <button class="btn dark" type="submit">Search</button>
+          <div class="cli">
+            <div class="strong">Same search in the terminal</div>
+            <code id="s-cli" class="mono"></code>
+            <button type="button" class="linkish" id="s-copy-cli">Copy</button>
+          </div>
+        </form>
+        <div class="results">
+          <div id="s-meta" class="muted"></div>
+          <div id="s-results"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collections -->
+    <section id="view-collections" class="view">
+      <div class="col-grid">
+        <div class="col-main">
+          <div id="c-cards"></div>
+          <section class="card">
+            <h2>Indexing</h2>
+            <div id="c-job" class="muted">No job running.</div>
+          </section>
+          <section class="card">
+            <h2>Models on this Mac</h2>
+            <div id="c-models"></div>
+            <p class="muted">Nothing leaves this computer while indexing or searching.</p>
+          </section>
+        </div>
+        <section class="card add" id="c-add">
+          <h2>Add a folder</h2>
+          <form id="a-form" autocomplete="off">
+            <label>Folder
+              <span class="row"><input id="a-path" class="field mono" placeholder="Choose or paste a folder path" required><button type="button" class="btn" id="a-pick">Choose…</button></span>
+            </label>
+            <p class="muted small">Or drop a folder anywhere on this window.</p>
+            <div class="two">
+              <label>Collection name <input id="a-name" class="field" placeholder="Folder name"></label>
+              <label>Include <input id="a-pattern" class="field mono" value="**/*.md"></label>
+            </div>
+            <label>Context <textarea id="a-ctx" rows="3" class="field" placeholder="What these documents are, so results stay on topic"></textarea></label>
+            <label>BibTeX file <span class="muted">(optional)</span> <input id="a-bib" class="field" placeholder="refs.bib"></label>
+            <label class="check"><input type="checkbox" id="a-embed" checked> Embed right after parsing</label>
+            <button class="btn dark" type="submit">Add and index</button>
+            <div id="a-msg" class="msg" role="status"></div>
+          </form>
+        </section>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="drop" class="drop" hidden>Drop the folder to add it as a collection</div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

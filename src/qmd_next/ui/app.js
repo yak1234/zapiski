@@ -1,0 +1,402 @@
+"use strict";
+// QMD app: Reader, Search, Collections over the local qmd API (/api/*).
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n) => Number(n ?? 0).toLocaleString("en-US");
+const desktop = window.qmdDesktop || null;
+
+async function api(path, opts = {}) {
+  const init = { headers: { "Content-Type": "application/json" }, ...opts };
+  if (init.body && typeof init.body !== "string") init.body = JSON.stringify(init.body);
+  const r = await fetch(path, init);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `${r.status} ${r.statusText}`);
+  return data;
+}
+
+const state = { status: null, collections: [], activeCol: null, docs: [], doc: null, mode: "hybrid", jobId: null };
+
+/* ---------- views ---------- */
+function show(view) {
+  $$(".views button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
+  $$(".view").forEach((v) => v.classList.toggle("on", v.id === `view-${view}`));
+  if (view === "collections") renderCollections();
+}
+$$(".views button").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+$("#side-add").addEventListener("click", () => { show("collections"); $("#a-path").focus(); });
+
+/* ---------- status ---------- */
+async function refreshStatus() {
+  try {
+    state.status = await api("/api/status");
+  } catch (e) {
+    $("#health").innerHTML = `<span class="dot bad"></span>Can't reach qmd`;
+    return;
+  }
+  const st = state.status;
+  if (st.job) {
+    state.jobId = st.job.id;
+    $("#health").innerHTML = `<span class="dot busy"></span>${esc(st.job.message || "Indexing")}`;
+  } else if (!st.integrity_ok) {
+    $("#health").innerHTML = `<span class="dot bad"></span>Index needs repair`;
+  } else if (st.pending > 0) {
+    $("#health").innerHTML = `<span class="dot busy"></span>${fmt(st.pending)} chunks not embedded`;
+  } else {
+    $("#health").innerHTML = `<span class="dot ok"></span>${fmt(st.documents)} documents · index OK`;
+  }
+  renderModels();
+}
+
+/* ---------- collections + documents (sidebar) ---------- */
+async function loadCollections() {
+  state.collections = await api("/api/collections");
+  if (!state.activeCol || !state.collections.some((c) => c.name === state.activeCol)) {
+    state.activeCol = state.collections[0]?.name ?? null;
+  }
+  $("#col-list").innerHTML = state.collections
+    .map((c) => `<button class="col-item ${c.name === state.activeCol ? "on" : ""}" data-col="${esc(c.name)}"><span>${esc(c.name)}</span><span class="muted">${fmt(c.docs)}</span></button>`)
+    .join("") || `<div class="muted small" style="padding:6px 8px">No collections yet.</div>`;
+  $$("#col-list .col-item").forEach((b) => b.addEventListener("click", () => { state.activeCol = b.dataset.col; loadCollections(); }));
+  $("#s-col").innerHTML = `<option value="">All collections</option>` +
+    state.collections.map((c) => `<option ${c.name === state.activeCol ? "selected" : ""}>${esc(c.name)}</option>`).join("");
+  await loadDocs();
+  if ($("#view-collections").classList.contains("on")) renderCollections();
+}
+
+async function loadDocs() {
+  state.docs = state.activeCol ? await api(`/api/collections/${encodeURIComponent(state.activeCol)}/documents`) : [];
+  renderDocs();
+}
+
+function docLabel(d) {
+  const ck = (d.citekey || "").match(/^([a-z]+)(?:-etal)?-?(\d{4})/i);
+  if (ck) return `${ck[1][0].toUpperCase()}${ck[1].slice(1)} ${ck[2]}`;
+  const who = (d.authors || "").split(/,| and /)[0].trim().split(" ").slice(-1)[0];
+  return who ? `${who}${d.year ? " " + d.year : ""}` : d.title;
+}
+
+function renderDocs() {
+  const q = $("#doc-filter").value.trim().toLowerCase();
+  const docs = state.docs.filter((d) => !q || `${d.title} ${d.authors || ""} ${d.citekey || ""} ${d.rel_path}`.toLowerCase().includes(q));
+  $("#doc-list").innerHTML = docs
+    .map((d) => `<button class="doc ${state.doc?.docid === d.docid ? "on" : ""}" data-docid="${esc(d.docid)}">
+      <span class="t">${esc(docLabel(d))}</span>
+      ${docLabel(d) !== d.title ? `<span class="s">${esc(d.title)}</span>` : ""}
+      <span class="m">${fmt(d.chunks)} chunks${d.citekey ? " · " + esc(d.citekey) : ""}</span></button>`)
+    .join("");
+  $$("#doc-list .doc").forEach((b) => b.addEventListener("click", () => openDoc(b.dataset.docid)));
+}
+$("#doc-filter").addEventListener("input", renderDocs);
+
+/* ---------- reader ---------- */
+async function openDoc(docid, line = null, lineEnd = null) {
+  show("reader");
+  $("#r-paper").innerHTML = `<p class="muted">Opening…</p>`;
+  let doc;
+  try {
+    doc = await api(`/api/document?ref=${encodeURIComponent(docid)}`);
+  } catch (e) {
+    $("#r-paper").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    return;
+  }
+  state.doc = doc;
+  renderDocs();
+  const lines = doc.text.split("\n");
+  const lo = line ?? -1, hi = lineEnd ?? line ?? -1;
+  $("#r-paper").innerHTML = lines
+    .map((t, i) => {
+      const n = doc.line_start + i;
+      const blank = !t.trim();
+      const cls = ["ln", /^#{1,6}\s/.test(t) ? "h" : "", blank ? "blank" : "", n >= lo && n <= hi ? "target" : ""].join(" ");
+      return `<div class="${cls}" id="L${n}"><i>${n}</i><span>${inline(t.replace(/^#{1,6}\s+/, ""))}</span></div>`;
+    })
+    .join("");
+  $("#r-docid").textContent = doc.docid;
+  $("#r-cite").textContent = doc.citekey ? `@${doc.citekey}` : "No citekey";
+  $("#r-copy").disabled = false;
+  setLoc(line ?? 1);
+  if (line) document.getElementById(`L${line}`)?.scrollIntoView({ block: "center" });
+  else $("#r-wrap").scrollTop = 0;
+}
+
+// Light Markdown: *italic* and **bold** only; everything else stays as written.
+function inline(t) {
+  return esc(t).replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\n]+?)\*(?!\w)/g, "$1<i>$2</i>");
+}
+
+function setLoc(line) {
+  if (!state.doc) return;
+  $("#r-loc").textContent = `${state.doc.title} · L${fmt(line)} of ${fmt(state.doc.total_lines)}`;
+  state.docLine = line;
+}
+
+$("#r-wrap").addEventListener("scroll", () => {
+  if (!state.doc) return;
+  const wrap = $("#r-wrap").getBoundingClientRect();
+  const el = document.elementFromPoint(wrap.left + wrap.width / 2, wrap.top + 40)?.closest(".ln");
+  if (el) setLoc(Number(el.id.slice(1)));
+});
+
+$("#r-copy").addEventListener("click", async () => {
+  if (!state.doc) return;
+  const ref = `${state.doc.docid}:${state.docLine || 1}`;
+  await navigator.clipboard.writeText(state.doc.citekey ? `${ref} (${state.doc.citekey})` : ref);
+  $("#r-copy").textContent = "Copied";
+  setTimeout(() => ($("#r-copy").textContent = "Copy reference"), 1200);
+});
+
+/* ---------- search ---------- */
+$$(".seg button").forEach((b) => b.addEventListener("click", () => {
+  state.mode = b.dataset.mode;
+  $$(".seg button").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-selected", x === b); });
+  updateCli();
+}));
+
+function searchBody() {
+  const kinds = $$(".kinds input:checked").map((i) => i.value);
+  return {
+    mode: state.mode,
+    intent: $("#s-intent").value,
+    lex: $("#s-lex").value,
+    vec: $("#s-vec").value,
+    hyde: $("#s-hyde").value,
+    kinds,
+    collections: $("#s-col").value ? [$("#s-col").value] : null,
+    limit: Number($("#s-limit").value) || 10,
+    per_doc: Number($("#s-perdoc").value) || null,
+    min_score: Number($("#s-min").value) || 0,
+  };
+}
+
+function shq(s) { return `'${s.replace(/'/g, "'\\''")}'`; }
+function updateCli() {
+  const b = searchBody();
+  const parts = [];
+  if (b.mode === "keyword") parts.push(`qmd search ${shq(b.lex || b.vec || "")}`);
+  else if (b.mode === "meaning") parts.push(`qmd vsearch ${shq(b.vec || b.lex || "")}`);
+  else {
+    parts.push("qmd query");
+    if (b.intent) parts.push(`--intent ${shq(b.intent)}`);
+    if (b.lex) parts.push(`--lex ${shq(b.lex)}`);
+    if (b.vec) parts.push(`--vec ${shq(b.vec)}`);
+    if (b.hyde) parts.push(`--hyde ${shq(b.hyde)}`);
+  }
+  if (b.collections) parts.push(`-c ${b.collections[0]}`);
+  parts.push(`-n ${b.limit}`);
+  if (b.per_doc) parts.push(`--per-doc ${b.per_doc}`);
+  if (b.min_score) parts.push(`--min-score ${b.min_score}`);
+  if (!b.kinds.includes("bibliography") && !b.kinds.includes("index")) parts.push("--no-bib");
+  parts.push("--explain");
+  $("#s-cli").textContent = parts.join(" ");
+}
+$("#s-form").addEventListener("input", updateCli);
+$("#s-copy-cli").addEventListener("click", () => navigator.clipboard.writeText($("#s-cli").textContent));
+
+const STOP = new Set("the and for with from that this into over under were was are not but its their his her of in on to a an by as at or".split(" "));
+
+// Mark whole-word matches of the keyword terms only.
+function highlight(html, terms) {
+  const words = terms.filter((t) => t.length >= 3 && !STOP.has(t.toLowerCase()));
+  if (!words.length) return html;
+  const re = new RegExp(`(^|[^\\p{L}\\p{N}])(${words.map((t) => esc(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?=$|[^\\p{L}\\p{N}])`, "giu");
+  return html.replace(re, "$1<mark>$2</mark>");
+}
+
+// qmd snippets come as "N: text" lines; show them with quiet line numbers and skip empty lines.
+function snippetHtml(snippet, terms) {
+  return snippet.split("\n").map((l) => {
+    const m = l.match(/^(\d+):\s?(.*)$/);
+    const n = m ? m[1] : "", t = m ? m[2] : l;
+    if (!t.trim()) return "";
+    return `<div class="sl"><i>${n}</i><span>${highlight(inline(t), terms)}</span></div>`;
+  }).join("");
+}
+
+const SCORE_LABELS = { bm25: ["Keyword", "#C2570C"], vec: ["Meaning", "#8FA9E8"], rrf: ["Fused", "#6F6E69"], rerank: ["Rerank", "#2C56C9"] };
+
+$("#s-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const body = searchBody();
+  if (!body.kinds.length) { $("#s-results").innerHTML = `<div class="err">Pick at least one chunk kind.</div>`; return; }
+  $("#s-meta").textContent = state.mode === "keyword" ? "Searching…" : "Searching… (the first search loads the models)";
+  $("#s-results").innerHTML = "";
+  let res;
+  try {
+    res = await api("/api/search", { method: "POST", body });
+  } catch (e) {
+    $("#s-meta").textContent = "";
+    $("#s-results").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    return;
+  }
+  const terms = (body.lex || (body.mode === "keyword" ? body.vec : "")).replace(/["()]/g, " ").split(/\s+/).filter((t) => t && !t.startsWith("-"));
+  $("#s-meta").textContent = `${res.results.length} results · ${res.elapsed_sec} s`;
+  $("#s-results").innerHTML = res.results.map((h, i) => {
+    const bars = Object.entries(SCORE_LABELS)
+      .filter(([k]) => k in h.scores)
+      .map(([k, [label, color]]) => `<div><span>${label} ${h.scores[k].toFixed(3)}</span><div class="bar"><b style="width:${Math.max(0, Math.min(1, h.scores[k])) * 100}%;background:${color}"></b></div></div>`)
+      .join("");
+    return `<article class="hit">
+      <div class="head"><span class="score">${h.score.toFixed(2)}</span><span class="strong">${esc(h.title)}</span>
+        <span class="mono muted">${esc(h.docid)}:${h.line}</span><span class="grow"></span><span class="kind">${esc(h.kind)}</span></div>
+      ${h.section ? `<div class="sec">${esc(h.section)}</div>` : ""}
+      <div class="snip">${snippetHtml(h.snippet, terms)}</div>
+      ${bars ? `<div class="bars">${bars}</div>` : ""}
+      <div class="acts"><button class="btn small" data-open="${i}">Open at L${h.line}</button></div>
+    </article>`;
+  }).join("") || `<div class="muted">Nothing found. Try other keywords, or switch to Meaning.</div>`;
+  $$("[data-open]").forEach((b) => b.addEventListener("click", () => {
+    const h = res.results[Number(b.dataset.open)];
+    openDoc(h.docid, h.line_start, h.line_end);
+  }));
+});
+
+/* ---------- collections view ---------- */
+const KIND_COLORS = { body: "#2C56C9", bibliography: "#C2570C", footnote: "#8FA9E8", index: "#6F6E69", frontmatter: "#D6D3CA" };
+const KIND_NAMES = { body: "Body", bibliography: "Bibliography", footnote: "Footnote", index: "Index", frontmatter: "Front matter" };
+
+function renderCollections() {
+  const st = state.status;
+  $("#c-cards").innerHTML = state.collections.map((c) => {
+    const pending = c.chunks - c.embedded;
+    const pct = c.chunks ? Math.floor((100 * c.embedded) / c.chunks) : 0;
+    return `<section class="card" style="margin-bottom:20px">
+      <div class="chead">
+        <div class="who"><h2>${esc(c.name)}</h2><span class="mono muted" style="overflow-wrap:anywhere">${esc(c.path)}</span>
+          ${c.exists ? "" : `<span class="warn">This folder no longer exists.</span>`}</div>
+        <div class="acts">
+          <button class="btn" data-job="update" data-col="${esc(c.name)}">Update</button>
+          <button class="btn" data-job="embed" data-col="${esc(c.name)}" ${pending ? "" : "disabled"}>Embed missing · ${fmt(pending)}</button>
+          <button class="btn" data-job="reembed" data-col="${esc(c.name)}">Re-embed all…</button>
+        </div>
+      </div>
+      <div class="stats">
+        <div class="stat"><b>${fmt(c.docs)}</b><span>documents</span></div>
+        <div class="stat"><b>${fmt(c.chunks)}</b><span>chunks</span></div>
+        <div class="stat"><b>${pct}%</b><span>embedded</span></div>
+        <div class="stat"><b>${fmt(c.with_citekey)} / ${fmt(c.docs)}</b><span>${c.bib ? "linked to " + esc(c.bib.split("/").pop()) : "no BibTeX file"}</span></div>
+      </div>
+      <div class="muted small">Pattern <span class="mono">${esc(c.pattern)}</span> · ${fmt(c.files.md)} matching files · ${fmt(c.files.pdf)} PDFs in the folder</div>
+      ${c.context ? `<div class="small"><span class="strong">Context</span> · <span class="muted">${esc(c.context)}</span></div>` : ""}
+    </section>`;
+  }).join("") || `<section class="card"><h2>No collections yet</h2><p class="muted">Add a folder of Markdown files to start.</p></section>`;
+
+  if (st && st.by_kind) {
+    const total = Object.values(st.by_kind).reduce((a, b) => a + b, 0) || 1;
+    const order = ["body", "bibliography", "footnote", "index", "frontmatter"].filter((k) => st.by_kind[k]);
+    $("#c-cards").insertAdjacentHTML("beforeend", `<section class="card" style="margin-bottom:20px"><h2>Chunk kinds, all collections</h2>
+      <div class="kbar" role="img" aria-label="${order.map((k) => `${KIND_NAMES[k]} ${st.by_kind[k]}`).join(", ")}">${order.map((k) => `<span style="flex:${st.by_kind[k]};background:${KIND_COLORS[k]}"></span>`).join("")}</div>
+      <div class="legend">${order.map((k) => `<span><i style="background:${KIND_COLORS[k]}"></i>${KIND_NAMES[k]} ${fmt(st.by_kind[k])}</span>`).join("")}</div>
+      <div class="muted small">Index ${esc(st.db_path)} · ${st.db_size_mb} MB · ${st.integrity_ok ? "health OK" : "needs repair"} · ${fmt(st.orphans.chunks)} orphan chunks</div></section>`);
+    void total;
+  }
+  $$("[data-job]").forEach((b) => b.addEventListener("click", () => startJob(b.dataset.job, b.dataset.col)));
+}
+
+function renderModels() {
+  const st = state.status;
+  if (!st) return;
+  const name = (m) => (m || "").split("/").pop().replace(/\.gguf$/, "");
+  const d = Object.fromEntries((st.daemons || []).map((x) => [x.role, x]));
+  const stateTxt = (x) => (x?.healthy ? `<span style="color:var(--ok)">Warm</span>` : `<span class="muted">Starts on first use</span>`);
+  $("#c-models").innerHTML = `
+    <div class="model"><span>Embed</span><span class="grow">${esc(name(st.embed_model))}</span>${stateTxt(d.embed)}</div>
+    <div class="model"><span>Rerank</span><span class="grow">${esc(name(st.rerank_model))}</span>${stateTxt(d.rerank)}</div>`;
+}
+
+async function startJob(kind, col) {
+  let body;
+  if (kind === "reembed") {
+    const c = state.collections.find((x) => x.name === col);
+    if (!confirm(`Re-embed all ${fmt(c?.chunks)} chunks in ${col}? Search keeps working on the old vectors until it finishes.`)) return;
+    body = { action: "embed", collection: col, force: true };
+  } else {
+    body = { action: kind, collection: col };
+  }
+  try {
+    const job = await api("/api/jobs", { method: "POST", body });
+    state.jobId = job.id;
+    pollJob();
+  } catch (e) {
+    $("#c-job").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+}
+
+async function pollJob() {
+  if (!state.jobId) return;
+  let job;
+  try { job = await api(`/api/jobs/${state.jobId}`); } catch { return; }
+  const pct = job.total ? Math.floor((100 * job.done) / job.total) : null;
+  const steps = job.action === "update" ? "Scan and parse" : job.action === "embed" ? "Embed" : "Scan, parse and embed";
+  let html = `<div><span class="strong">${esc(job.collection || "All collections")}</span> · ${steps}</div>`;
+  if (job.state === "running") {
+    html += `<div class="muted">${esc(job.message)}${pct !== null ? ` · ${fmt(job.done)} of ${fmt(job.total)} chunks (${pct}%)` : ""}</div>
+      <div class="progress"><b style="width:${pct ?? 15}%"></b></div>`;
+  } else if (job.state === "done") {
+    const s = job.result.sync?.[0];
+    const e = job.result.embed;
+    html += `<div class="msg ok">Done${s ? ` · ${s.added} added, ${s.updated} updated, ${s.removed} removed` : ""}${e ? ` · ${fmt(e.embedded)} chunks embedded in ${e.elapsed_sec} s` : ""}</div>`;
+    if (s?.errors?.length) html += `<div class="warn">${s.errors.length} files could not be read: ${esc(s.errors.slice(0, 3).join("; "))}</div>`;
+  } else {
+    html += `<div class="err">${esc(job.message)}</div>`;
+  }
+  $("#c-job").innerHTML = html;
+  if (job.state === "running") setTimeout(pollJob, 700);
+  else { state.jobId = null; await refreshStatus(); await loadCollections(); }
+}
+
+/* ---------- add folder ---------- */
+function setFolder(p) {
+  $("#a-path").value = p;
+  if (!$("#a-name").value) $("#a-name").value = p.replace(/\/+$/, "").split("/").pop().replace(/[^A-Za-z0-9_-]+/g, "_");
+}
+
+$("#a-pick").addEventListener("click", async () => {
+  if (!desktop) { $("#a-msg").textContent = "Paste the folder path; the folder picker works in the desktop app."; return; }
+  const p = await desktop.pickFolder();
+  if (p) setFolder(p);
+});
+if (!desktop) $("#a-pick").title = "Available in the desktop app";
+
+$("#a-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("#a-msg");
+  msg.className = "msg"; msg.textContent = "Adding…";
+  try {
+    const added = await api("/api/collections", { method: "POST", body: {
+      path: $("#a-path").value, name: $("#a-name").value, pattern: $("#a-pattern").value,
+      context: $("#a-ctx").value, bib: $("#a-bib").value,
+    } });
+    msg.className = "msg ok"; msg.textContent = `Added ${added.name}. Indexing…`;
+    state.activeCol = added.name;
+    await loadCollections();
+    await startJob($("#a-embed").checked ? "add" : "update", added.name);
+    $("#a-form").reset(); $("#a-pattern").value = "**/*.md";
+  } catch (e) {
+    msg.className = "msg bad"; msg.textContent = e.message;
+  }
+});
+
+// Drag a folder onto the window (desktop app gives us its path).
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; $("#drop").hidden = false; });
+window.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#drop").hidden = true; } });
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault(); dragDepth = 0; $("#drop").hidden = true;
+  const f = e.dataTransfer.files[0];
+  const p = f && desktop ? desktop.pathForFile(f) : "";
+  show("collections");
+  if (p) setFolder(p);
+  else $("#a-msg").textContent = "Paste the folder path here; dropping folders works in the desktop app.";
+});
+
+/* ---------- boot ---------- */
+(async function boot() {
+  await refreshStatus();
+  await loadCollections();
+  updateCli();
+  if (state.jobId) pollJob();
+  setInterval(() => { if (!state.jobId) refreshStatus(); }, 8000);
+})();

@@ -54,3 +54,16 @@ uv tool install --editable . --force  # refresh the installed `qmd` tool env
 - Index: `~/.cache/qmd/index-v2.sqlite`; config: `~/.config/qmd/index.yml` (or a project-local `.qmd/`).
 - Changing the chunker means re-parsing: `qmd update -f`. Changing the embedder or the text it sees means `qmd embed -f`. Back up the index first (`sqlite3 index-v2.sqlite ".backup …"`).
 - Write the failing test first; one commit per change.
+
+## Desktop app
+
+`desktop/` is an Electron app over the same index. It starts `qmd serve --port 0` (a local API and UI bound to
+127.0.0.1) and opens it in a window: Reader, Search (keyword, meaning, hybrid with score breakdown) and
+Collections (add a folder by picker or drag and drop, update, embed, with live progress).
+
+```bash
+cd desktop && npm install   # once
+npm start
+```
+
+`qmd serve` alone serves the same UI at http://127.0.0.1:7700 in a browser (no folder picker there).

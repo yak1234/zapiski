@@ -1,0 +1,14 @@
+{
+  "name": "qmd-desktop",
+  "productName": "QMD",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop app for qmd: read, search and index your Markdown collections",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
+  }
+}
