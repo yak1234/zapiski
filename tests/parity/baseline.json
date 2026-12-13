@@ -1,0 +1,197 @@
+{
+  "queries": [
+    {
+      "name": "echo-alger",
+      "argv": [
+        "search",
+        "L'Écho d'Alger",
+        "-n",
+        "3",
+        "--format",
+        "json"
+      ],
+      "top": [
+        {
+          "docid": "#55cb55",
+          "line": 7847,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 9228,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 7623,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        }
+      ]
+    },
+    {
+      "name": "al-umma",
+      "argv": [
+        "search",
+        "Al-Umma",
+        "-n",
+        "3",
+        "--format",
+        "json"
+      ],
+      "top": [
+        {
+          "docid": "#55cb55",
+          "line": 3083,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 5409,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 10400,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        }
+      ]
+    },
+    {
+      "name": "ben-badis-shihab",
+      "argv": [
+        "search",
+        "Ben Badis Shihab",
+        "-n",
+        "3",
+        "--format",
+        "json"
+      ],
+      "top": [
+        {
+          "docid": "#55cb55",
+          "line": 9501,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 9467,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#6fac70",
+          "line": 382,
+          "rel_path": "qmd://algerian_literature/burning-the-veil-the-algerian-war-and-the-emancipation-of-muslim-women-1954-62.md"
+        }
+      ]
+    },
+    {
+      "name": "ocr-typo",
+      "argv": [
+        "search",
+        "UEcho d'Alger",
+        "-n",
+        "3",
+        "--format",
+        "json"
+      ],
+      "top": [
+        {
+          "docid": "#3e2930",
+          "line": 4134,
+          "rel_path": "qmd://algerian_literature/the-politics-of-frenchness-in-colonial-algeria-1930-1954.md"
+        },
+        {
+          "docid": "#3e2930",
+          "line": 4105,
+          "rel_path": "qmd://algerian_literature/the-politics-of-frenchness-in-colonial-algeria-1930-1954.md"
+        },
+        {
+          "docid": "#3e2930",
+          "line": 5231,
+          "rel_path": "qmd://algerian_literature/the-politics-of-frenchness-in-colonial-algeria-1930-1954.md"
+        }
+      ]
+    },
+    {
+      "name": "radio-query",
+      "argv": [
+        "query",
+        "--intent",
+        "How Algerian listeners received the 1939 radio propaganda war",
+        "--lex",
+        "Radio-Bari Radio-Algiers war of the waves",
+        "--vec",
+        "Algerians were not persuaded by competing French and Italian radio propaganda",
+        "-n",
+        "3",
+        "--format",
+        "json"
+      ],
+      "top": [
+        {
+          "docid": "#55cb55",
+          "line": 8283,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 8234,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        },
+        {
+          "docid": "#55cb55",
+          "line": 7848,
+          "rel_path": "qmd://algerian_literature/electric-news-in-colonial-algeria.md"
+        }
+      ]
+    }
+  ],
+  "get": {
+    "argv": [
+      "get",
+      "#55cb55:8274:22",
+      "--no-line-numbers"
+    ],
+    "text": "qmd://algerian_literature/electric-news-in-colonial-algeria.md  #55cb55  [asseraf2019electric]\nFolder Context: Academic literature for the Corpus Presse Algeria paper (1920-1954): colonial Algerian and Moroccan press history (Le Figaro, L Echo d Alger, L Humanite, Al-Umma, Al-Saada, Al-Alam, ENA/PPA, Ulama, Istiqlal), historical NLP, stance detection, BERTopic, and System One decision models.\n---\n Both of these broadcasts must have been greeted with much scepticism by Algerian listeners. In April 1939, Radio-Alger claimed that Italian rule in Libya had severely repressed Muslims and pushed them out of Italian cities, while in Algeria, 'Muslim society has melted into French society' and Muslims were free. This was probably not very convincing to any Algerian who had had to deal with French authorities.89 Instead of persuading Algerians to join one side or the other, the war of the waves seems instead to have shown the fundamental similarity of different European imperialisms to Algerians.\n \n\n\n\n While we know little about the reactions of ordinary listeners, an article in the newspaper\n *al Basa'ir* \n just after the Albanian invasion in 1939 tells us something of the experience of listening to this radio war. Published by the Association of the Algerian Muslim Ulama, founded in 1931 by Abd-al-Hamid ibn Badis [Ben Badis],\n *al Basa'ir* \n criticized European imperial powers for their attempts to attract Arabs by competing propaganda. Its front page on 12 May 1939 proclaimed 'in the war of the waves we are in between Radio-Bari and Radio-Algiers' (\n *fi al-harb al-athiriyya, nahnu bayna radio bari wa radio al-jaza'ir* \n ). The article by Ahmad Sahnun was scathing of both French and Italian propaganda:\n \n\n\n\n They throw in each other's faces the arbitrary acts of oppression that they both perpetrate against nations and peoples under their yoke. [. . .] What is\n \n\n\n\n86 \n"
+  },
+  "shapes": {
+    "search": [
+      "authors",
+      "chunk_id",
+      "citekey",
+      "context",
+      "docid",
+      "file",
+      "kind",
+      "line",
+      "line_end",
+      "line_start",
+      "page",
+      "score",
+      "scores",
+      "section",
+      "snippet",
+      "title",
+      "year"
+    ],
+    "query": [
+      "authors",
+      "chunk_id",
+      "citekey",
+      "context",
+      "docid",
+      "file",
+      "kind",
+      "line",
+      "line_end",
+      "line_start",
+      "page",
+      "score",
+      "scores",
+      "section",
+      "snippet",
+      "title",
+      "year"
+    ]
+  }
+}
