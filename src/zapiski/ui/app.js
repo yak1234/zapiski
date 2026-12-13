@@ -5,7 +5,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (n) => Number(n ?? 0).toLocaleString("en-US");
-const desktop = window.qmdDesktop || null;
+const desktop = window.zapiskiDesktop || null;
 
 async function api(path, opts = {}) {
   const init = { headers: { "Content-Type": "application/json" }, ...opts };
@@ -204,7 +204,7 @@ function highlight(html, terms) {
   return html.replace(re, "$1<mark>$2</mark>");
 }
 
-// qmd snippets come as "N: text" lines; show them with quiet line numbers and skip empty lines.
+// search snippets come as "N: text" lines; show them with quiet line numbers and skip empty lines.
 function snippetHtml(snippet, terms) {
   return snippet.split("\n").map((l) => {
     const m = l.match(/^(\d+):\s?(.*)$/);

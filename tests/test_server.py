@@ -172,3 +172,20 @@ def test_status_shape_is_unchanged(client):
         "by_kind", "integrity_ok", "orphans", "embed_model", "rerank_model", "daemons", "job",
     }
     assert st["db_path"] == str(load_config().store_path)
+
+
+def test_index_page_is_titled_zapiski(client):
+    assert "<title>Zapiski</title>" in client.get("/").text
+
+
+def test_desktop_files_use_zapiski_names_only():
+    import json
+    root = Path(__file__).resolve().parent.parent / "desktop"
+    main = (root / "main.js").read_text()
+    assert "zapiski serve" in main or '"serve", "--port", "0"' in main
+    assert "ZAPISKI_SERVE_READY" in main
+    pkg = json.loads((root / "package.json").read_text())
+    assert pkg["name"] == "zapiski-desktop" and pkg["productName"] == "Zapiski"
+    for name in ("main.js", "preload.js", "package.json"):
+        assert "qmd" not in (root / name).read_text().lower().replace("~/documents/qmd", ""), name
+    assert "qmd" not in (root.parent / "src/zapiski/ui/app.js").read_text().lower().replace("qmd://", "")

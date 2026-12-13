@@ -1,12 +1,13 @@
 {
-  "name": "qmd-desktop",
-  "productName": "QMD",
+  "name": "zapiski-desktop",
+  "productName": "Zapiski",
   "version": "0.1.0",
   "private": true,
-  "description": "Desktop app for qmd: read, search and index your Markdown collections",
+  "description": "Desktop app for Zapiski: read, search and index your Markdown collections",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "package": "electron-packager . Zapiski --platform=darwin --arch=arm64 --out=out --overwrite --ignore=^/out"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.1",

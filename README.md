@@ -58,7 +58,7 @@ uv tool install --editable . --force  # refresh the installed `zapiski` tool env
 ## Storage
 
 - The index is one LanceDB store: `~/.cache/zapiski/zapiski.lancedb` (or `.zapiski/zapiski.lancedb` for a project-local index). The CLI, MCP server and desktop app all read and write it.
-- **Versions.** Every write is recorded as a numbered store version. `zapiski versions` lists them (version, time, operation, tags); `zapiski versions --restore <N>` puts every table back to version `N` and records that as a new version. Forced rebuilds (`update -f`, `embed -f`, `migrate --force`) and collection renames tag the state before they write (`rebuild-…`, `pre-rename-…`), and tagged versions are never pruned. `qmd cleanup` compacts the store and prunes untagged versions older than 30 days. Because of this, no manual backups are needed.
+- **Versions.** Every write is recorded as a numbered store version. `zapiski versions` lists them (version, time, operation, tags); `zapiski versions --restore <N>` puts every table back to version `N` and records that as a new version. Forced rebuilds (`update -f`, `embed -f`, `migrate --force`) and collection renames tag the state before they write (`rebuild-…`, `pre-rename-…`), and tagged versions are never pruned. `zapiski cleanup` compacts the store and prunes untagged versions older than 30 days. Because of this, no manual backups are needed.
 - **Migrating from the SQLite index.** `zapiski migrate` copies the old `~/.cache/qmd/index-v2.sqlite` (or `--from <path>`) into the store without re-parsing or re-embedding: documents, sections, chunks, vectors and BibTeX entries as stored, and each document's old `#docid` kept as an alias, so old links still resolve. It refuses a store that already has documents unless `--force` (which tags the store first and says how many documents it removed). If a write fails, the error names the exact recovery command (`zapiski versions --restore <N>` or `zapiski migrate --force`).
 - The SQLite file is only read (opened with `mode=ro`), never written or deleted. For a database in WAL mode, SQLite may create `-shm` / `-wal` sidecar files next to it even on a read-only open; the main database file is never written. Delete the SQLite file yourself once you no longer need it.
 
@@ -71,6 +71,7 @@ Collections (add a folder by picker or drag and drop, update, embed, with live p
 ```bash
 cd desktop && npm install   # once
 npm start
+npm run package   # builds desktop/out/Zapiski-darwin-arm64/Zapiski.app (git-ignored)
 ```
 
 `zapiski serve` alone serves the same UI at http://127.0.0.1:7700 in a browser (no folder picker there).
