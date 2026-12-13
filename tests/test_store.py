@@ -248,11 +248,13 @@ action = sys.argv[1]
 if action == "add":
     _add(store, "lit", "new.md", n_chunks=2)
 elif action == "replace":
-    store.replace_document(_doc("lit", "replaced.md", title="Second Title"), _sections(1), [])
+    new_chunks = [{{**c, "text": f"fresh text {{c['seq']}}"}} for c in _chunks(2)]
+    store.replace_document(_doc("lit", "replaced.md", title="Second Title"), _sections(1), new_chunks)
 elif action == "delete":
     store.delete_document("lit/gone")
 else:
     raise SystemExit(f"unknown action {{action}}")
+store.close()
 """
 
 
@@ -267,6 +269,9 @@ def test_long_lived_store_sees_other_process_writes(tmp_path):
     _add(a, "lit", "replaced.md", n_chunks=3, title="First Title")
     assert a.stats()["documents"] == 2 and a.stats()["chunks"] == 4
     assert a.document_by_key("lit/replaced")["title"] == "First Title"
+    old_ids = [c["chunk_id"] for c in a._chunks_for("lit/replaced")]
+    assert len(old_ids) == 3
+    assert set(a.chunks_by_ids(old_ids)) == set(old_ids)
 
     code = _OTHER_PROCESS.format(tests_dir=str(Path(__file__).parent), path=str(path))
 
@@ -280,9 +285,21 @@ def test_long_lived_store_sees_other_process_writes(tmp_path):
 
     run_other("replace")
     assert a.document_by_key("lit/replaced")["title"] == "Second Title"
-    assert a.stats()["chunks"] == 3  # replaced.md went from 3 chunks to 0
+    assert a.chunks_by_ids(old_ids) == {}  # old chunk rows are gone
+    new_rows = a._chunks_for("lit/replaced")
+    assert [r["text"] for r in new_rows] == ["fresh text 0", "fresh text 1"]
+    new_ids = [r["chunk_id"] for r in new_rows]
+    assert not set(new_ids) & set(old_ids)
+    assert {i: r["text"] for i, r in a.chunks_by_ids(new_ids).items()} == dict(zip(new_ids, ["fresh text 0", "fresh text 1"]))
+    assert a.chunks_by_ids(new_ids)[new_ids[0]]["doc_title"] == "Second Title"
+    assert a.stats()["chunks"] == 5  # 1 gone + 2 new + 2 new.md
 
     run_other("delete")
     assert a.document_by_key("lit/gone") is None
-    assert a.stats()["documents"] == 2
-    assert a.version() == Store.open(path).version()
+    assert a._chunks_for("lit/gone") == []
+    stats = a.stats()
+    assert stats["documents"] == 2 and stats["chunks"] == 4
+    b = Store.open(path)
+    assert a.version() == b.version()
+    b.close()
+    a.close()
