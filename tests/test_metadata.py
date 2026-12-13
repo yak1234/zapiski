@@ -210,6 +210,23 @@ def test_resolve_doi_from_text_via_crossref():
     assert meta.meta_container == "International Journal of Middle East Studies"
 
 
+def test_crossref_container_and_creator_names_are_unescaped():
+    text = "---\ntitle: x\n---\nModern France\nDOI: 10.1000/modern.france.1\n"
+    crossref = {
+        "message": {
+            "title": ["Modern France"],
+            "author": [{"family": "D&#039;Amico", "given": "Ana"}],
+            "issued": {"date-parts": [[2020]]},
+            "container-title": ["Modern &amp; Contemporary France"],
+        }
+    }
+    http = StubHttp({"api.crossref.org/works/10.1000/modern.france.1": crossref})
+    meta = resolve(_doc(title="Modern France", raw_text=text), None, http)
+    assert meta.meta_source == "crossref"
+    assert meta.meta_container == "Modern & Contemporary France"
+    assert meta.meta_creators == ["D'Amico"]
+
+
 def test_doi_in_markdown_link_is_read_cleanly():
     text = "Networking for Independence\nDOI: [10.1080/13629387.2012.680281](https://www.tandfonline.com/doi/10.1080/13629387.2012.680281)\n"
     ids = metadata.find_identifiers(_doc(title="Networking for Independence", raw_text=text))

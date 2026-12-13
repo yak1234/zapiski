@@ -462,7 +462,7 @@ def _lookup_crossref(doi: str, http: Http) -> Meta | None:
     for a in msg.get("author") or []:
         name = a.get("family") or a.get("name")
         if name:
-            creators.append(name.strip() if a.get("family") else family_name(name))
+            creators.append(strip_markup(a["family"]) if a.get("family") else family_name(strip_markup(name)))
     year = None
     for key in ("issued", "published", "published-print", "published-online"):
         parts = ((msg.get(key) or {}).get("date-parts") or [[None]])[0]
@@ -470,6 +470,7 @@ def _lookup_crossref(doi: str, http: Http) -> Meta | None:
             year = int(parts[0])
             break
     container = (msg.get("container-title") or [None])[0] or msg.get("publisher")
+    container = strip_markup(container) if container else None
     return Meta(clean_title(strip_markup(titles[0])), creators, year, meta_container=container, meta_doi=doi, meta_source="crossref")
 
 
@@ -486,13 +487,13 @@ def _lookup_arxiv(aid: str, http: Http) -> Meta | None:
     title = re.sub(r"\s+", " ", entry.findtext(f"{_ATOM}title") or "").strip()
     if "/api/errors" in entry_id or not title or title == "Error":
         return None
-    creators = [family_name(n.text or "") for n in entry.findall(f"{_ATOM}author/{_ATOM}name") if (n.text or "").strip()]
+    creators = [family_name(strip_markup(n.text or "")) for n in entry.findall(f"{_ATOM}author/{_ATOM}name") if (n.text or "").strip()]
     doi = entry.findtext(f"{_ARXIV_NS}doi")
     return Meta(
         clean_title(strip_markup(title)),
         creators,
         _year(entry.findtext(f"{_ATOM}published")),
-        meta_container=(entry.findtext(f"{_ARXIV_NS}journal_ref") or None),
+        meta_container=(strip_markup(journal_ref) if (journal_ref := entry.findtext(f"{_ARXIV_NS}journal_ref")) else None),
         meta_doi=_clean_doi(doi) if doi else None,
         meta_arxiv=aid,
         meta_source="arxiv",
@@ -543,9 +544,9 @@ def _from_openalex(result: dict) -> Meta:
     doi = result.get("doi")
     return Meta(
         clean_title(strip_markup(result.get("display_name") or result.get("title") or "")),
-        [family_name(n) for n in rnames if n.strip()],
+        [family_name(strip_markup(n)) for n in rnames if n.strip()],
         int(result["publication_year"]) if result.get("publication_year") else None,
-        meta_container=source,
+        meta_container=strip_markup(source) if source else None,
         meta_doi=_clean_doi(doi) if doi else None,
         meta_source="openalex",
     )
