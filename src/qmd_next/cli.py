@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import fnmatch
 import io
 import json
+import re
 import shutil
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -745,16 +747,31 @@ def _cmd_collection(cfg: QmdConfig, args: argparse.Namespace) -> int:
         if args.new_name in cfg.collections:
             print(f"Collection already exists: {args.new_name}", file=sys.stderr)
             return 1
-        try:
-            with _open_store(cfg) as store:
+        with _open_store(cfg) as store:
+            # Tag first, so the store can go back to this exact state if the config cannot be saved.
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", args.old_name)
+            tag = f"pre-rename-{safe}-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            store.tag(tag)
+            pre_version = store.version()
+            try:
                 store.rename_collection(args.old_name, args.new_name)
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        col = cfg.collections.pop(args.old_name)
-        col.name = args.new_name
-        cfg.collections[args.new_name] = col
-        save_config(cfg)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            old_cols = dict(cfg.collections)
+            col = cfg.collections.pop(args.old_name)
+            cfg.collections[args.new_name] = dataclasses.replace(col, name=args.new_name)
+            try:
+                save_config(cfg)
+            except Exception as exc:
+                cfg.collections = old_cols
+                store.restore(pre_version)
+                print(
+                    f"Error: could not save the config ({type(exc).__name__}: {exc}). The store was restored "
+                    f"to version {pre_version} (tag {tag}); collection '{args.old_name}' is unchanged.",
+                    file=sys.stderr,
+                )
+                return 1
         print(f"Renamed collection '{args.old_name}' -> '{args.new_name}'.")
         return 0
 
@@ -906,8 +923,8 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
     except Exception as exc:  # reported, not swallowed: doctor prints it and exits non-zero
         check["error"] = f"{type(exc).__name__}: {exc}"
         return check
+    check["opens"] = True
     try:
-        check["opens"] = True
         missing = sorted(set(lexical.INDEX_NAMES) - set(store.index_names()))
         if missing and fix:
             lexical.ensure_indexes(store)
@@ -916,6 +933,9 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
         check["fts_missing"] = missing
         check["vector_dim"] = store.vector_dim()
         check["integrity"] = store.integrity()
+    except Exception as exc:  # reported, not swallowed: doctor prints it and exits non-zero
+        check["error"] = f"store opened but a check failed: {type(exc).__name__}: {exc}"
+        return check
     finally:
         store.close()
     emb_gguf = resolve_gguf_path(cfg.embed_model, cfg.models_dir)
@@ -932,8 +952,16 @@ def _store_check(cfg: QmdConfig, fix: bool) -> dict[str, object]:
 
 def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
     sc = _store_check(cfg, args.fix)
-    integ = sc["integrity"] or {}
-    store_ok = bool(sc["opens"] and not sc["fts_missing"] and sc["dim_ok"] and integ.get("ok"))
+    integ = dict(sc["integrity"] or {})
+    if integ:
+        # The SQLite report's keys, with their LanceDB meanings: rows whose parent document is
+        # missing (there are no foreign keys), and whether every full-text index exists.
+        integ["fk_errors"] = [
+            {"table": t, "orphans": integ[f"orphan_{t}"]} for t in ("chunks", "sections") if integ[f"orphan_{t}"]
+        ]
+        integ["fts_ok"] = not sc["fts_missing"]
+        integ["fts_error"] = f"missing full-text indexes: {', '.join(sc['fts_missing'])}" if sc["fts_missing"] else None
+    store_ok = bool(sc["opens"] and sc["error"] is None and not sc["fts_missing"] and sc["dim_ok"] and integ.get("ok"))
     llama_bin = shutil.which("llama-server")
     emb_gguf = resolve_gguf_path(cfg.embed_model, cfg.models_dir)
     rer_gguf = resolve_gguf_path(cfg.rerank_model, cfg.models_dir)
@@ -957,7 +985,7 @@ def _cmd_doctor(cfg: QmdConfig, args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ok"] else 1
 
-    if not sc["opens"]:
+    if sc["error"] is not None:
         print(f"Store              : FAILED ({sc['error']})")
     else:
         print(f"Store              : OK ({cfg.store_path})")

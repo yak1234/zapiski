@@ -324,3 +324,116 @@ def test_doctor_fails_when_store_is_missing(tmp_path: Path, monkeypatch, healthy
     assert cli_main(["doctor"]) == 1
     assert "does not exist" in capsys.readouterr().out
     assert not load_config().store_path.exists()  # doctor does not create a store
+
+
+# ---------------------------------------------------------------- fix round 1
+
+
+def _data_versions(store: Store) -> dict[str, int]:
+    from qmd_next.store import DATA_TABLES
+
+    return {t: int(store._table(t).version) for t in DATA_TABLES}
+
+
+def test_rename_writes_each_table_at_most_once(cli_env, tmp_path: Path):
+    for i in range(20):
+        (cli_env / f"d{i}.md").write_text(f"# Doc {i}\n\nText about press number {i}.\n", encoding="utf-8")
+    cfg = load_config()
+    store = _open()
+    try:
+        from qmd_next.indexer import sync_all
+
+        sync_all(store, cfg, quiet=True)
+        before, log_before = _data_versions(store), len(store.list_versions())
+        assert store.rename_collection("lit", "press") == 22
+        after = _data_versions(store)
+        assert all(after[t] - before[t] <= 1 for t in before), (before, after)
+        assert len(store.list_versions()) == log_before + 1
+        assert store.list_versions()[-1]["op"] == "rename_collection"
+        assert {d["collection"] for d in store.documents()} == {"press"}
+        assert store.integrity()["ok"] is True
+    finally:
+        store.close()
+
+
+def test_rename_failure_midway_rolls_every_table_back(cli_env):
+    store = _open()
+    try:
+        before_docs = store.documents()
+        before_chunks = store.chunk_count()
+        aliases = store._table("doc_aliases")
+
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+
+        aliases.merge_insert = boom
+        with pytest.raises(RuntimeError, match="disk full"):
+            store.rename_collection("lit", "press")
+        assert store.documents() == before_docs
+        assert store.chunk_count() == before_chunks
+        assert {r["collection"] for r in store._rows("chunks", None, ["collection"])} == {"lit"}
+        assert store.list_versions()[-1]["op"] == "rename_collection_rolled_back"
+        assert store.integrity()["ok"] is True
+    finally:
+        store.close()
+
+
+def test_rename_restores_store_when_config_cannot_be_saved(cli_env, capsys, monkeypatch):
+    def fail(cfg):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(cli_mod, "save_config", fail)
+    assert cli_main(["collection", "rename", "lit", "press"]) == 1
+    err = capsys.readouterr().err
+    assert "could not save the config" in err and "read-only file system" in err and "pre-rename-lit-" in err
+    assert list(load_config().collections) == ["lit"]
+    store = _open()
+    try:
+        assert {d["collection"] for d in store.documents()} == {"lit"}
+        tags = {t for v in store.list_versions() for t in v["tags"]}
+        assert any(t.startswith("pre-rename-lit-") for t in tags)
+    finally:
+        store.close()
+    assert cli_main(["get", "qmd://lit/short.md"]) == 0
+
+
+def test_gguf_huge_string_length_is_a_value_error(tmp_path: Path):
+    p = tmp_path / "huge.gguf"
+    p.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 2**64 - 1))
+    with pytest.raises(ValueError, match="past the end"):
+        gguf_embedding_length(p)
+
+
+def test_doctor_reports_a_failing_check_after_open(cli_env, healthy_models, capsys, monkeypatch):
+    def broken(self):
+        raise OSError("corrupt manifest")
+
+    monkeypatch.setattr(Store, "vector_dim", broken)
+    assert cli_main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out and "corrupt manifest" in out
+
+
+def test_doctor_json_integrity_keeps_old_keys(cli_env, healthy_models, capsys):
+    assert cli_main(["doctor", "--json"]) == 0
+    integ = json.loads(capsys.readouterr().out)["integrity"]
+    assert {"ok", "fk_errors", "orphan_chunks", "orphan_embeddings", "orphan_sections", "fts_ok", "fts_error"} <= set(integ)
+    assert integ["fk_errors"] == [] and integ["fts_ok"] is True and integ["fts_error"] is None
+
+
+def test_versions_restore_of_pruned_version_is_a_clear_error(cli_env, capsys, monkeypatch):
+    from datetime import timedelta
+
+    store = _open()
+    try:
+        old = store.list_versions()[0]["version"]
+    finally:
+        store.close()
+    (cli_env / "new.md").write_text("# New\n\nMore.\n", encoding="utf-8")
+    assert cli_main(["update"]) == 0
+    monkeypatch.setattr("qmd_next.store.RETENTION", timedelta(0))
+    assert cli_main(["cleanup"]) == 0
+    capsys.readouterr()
+    assert cli_main(["versions", "--restore", str(old)]) == 1
+    err = capsys.readouterr().err
+    assert f"store version {old} can no longer be restored" in err and "Traceback" not in err

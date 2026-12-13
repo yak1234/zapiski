@@ -37,6 +37,11 @@ def gguf_embedding_length(path: Path) -> int:
     Raises ValueError when the file is not GGUF (v2/v3) or does not state the value.
     """
     with open(path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
+
+        def need(n: int) -> None:
+            if n > file_size - f.tell():
+                raise ValueError(f"{path}: GGUF header states {n} bytes past the end of the file")
 
         def read(fmt: str):
             size = struct.calcsize(fmt)
@@ -47,6 +52,7 @@ def gguf_embedding_length(path: Path) -> int:
 
         def read_str() -> str:
             n = read("<Q")
+            need(n)
             data = f.read(n)
             if len(data) != n:
                 raise ValueError(f"{path}: GGUF header ends early")
@@ -60,8 +66,12 @@ def gguf_embedding_length(path: Path) -> int:
             if vtype == _GGUF_ARRAY:
                 etype, count = read("<I"), read("<Q")
                 if etype in _GGUF_SCALARS:  # skip fixed-size arrays without decoding them
-                    f.seek(struct.calcsize(_GGUF_SCALARS[etype]) * count, os.SEEK_CUR)
+                    nbytes = struct.calcsize(_GGUF_SCALARS[etype]) * count
+                    need(nbytes)
+                    f.seek(nbytes, os.SEEK_CUR)
                     return None
+                if etype == _GGUF_STRING:
+                    need(8 * count)  # each string has at least its 8-byte length
                 for _ in range(count):
                     read_value(etype)
                 return None

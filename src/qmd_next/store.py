@@ -362,6 +362,10 @@ class Store:
         `doc_key` and `docid` derive from (collection, rel_path), so each document gets its new
         key and docid; its chunk rows keep their chunk ids and vectors, and its old docid is kept
         as an alias, so `#<old docid>` still resolves.
+
+        One write per table (a merge_insert that adds the re-keyed rows and deletes the old ones
+        in the same commit) and one store_log row. If any write fails, every table already written
+        is restored to its version from before the rename and the error is raised.
         """
         if old == new:
             raise ValueError("the new collection name is the same as the old one")
@@ -370,20 +374,57 @@ class Store:
             for t in ("documents", "chunks", "bib_entries"):
                 if self._table(t).count_rows(f"collection = {new_sql}"):
                     raise ValueError(f"the store already holds rows of collection {new!r}")
-            docs = self._rows("documents", f"collection = {old_sql}", ["doc_key", "docid", "rel_path"])
-            aliases: list[dict] = []
-            for d in docs:
-                key = stable_doc_key(new, d["rel_path"])
-                did = docid_for(new, d["rel_path"])
-                where = f"doc_key = {sql_str(d['doc_key'])}"
-                self._table("chunks").update(where=where, values={"doc_key": key, "docid": did, "collection": new})
-                self._table("sections").update(where=where, values={"doc_key": key})
-                self._table("doc_aliases").update(where=where, values={"doc_key": key})
-                self._table("documents").update(where=where, values={"doc_key": key, "docid": did, "collection": new})
-                if d["docid"] != did:
-                    aliases.append({"old_docid": d["docid"], "doc_key": key})
-            self._add("doc_aliases", aliases)
-            self._table("bib_entries").update(where=f"collection = {old_sql}", values={"collection": new})
+            docs = self._rows("documents", f"collection = {old_sql}")
+            if not docs and not self._table("bib_entries").count_rows(f"collection = {old_sql}"):
+                return 0
+            rekey = {d["doc_key"]: (stable_doc_key(new, d["rel_path"]), docid_for(new, d["rel_path"])) for d in docs}
+            old_keys = list(rekey)
+            key_in = f"doc_key IN {_sql_in(old_keys)}" if old_keys else "false"
+
+            new_docs = [{**d, "collection": new, "doc_key": rekey[d["doc_key"]][0], "docid": rekey[d["doc_key"]][1]} for d in docs]
+            new_sections = [{**r, "doc_key": rekey[r["doc_key"]][0]} for r in self._rows("sections", key_in)] if old_keys else []
+            aliases = [{**r, "doc_key": rekey[r["doc_key"]][0]} for r in self._rows("doc_aliases", key_in)] if old_keys else []
+            aliases += [{"old_docid": d["docid"], "doc_key": k} for d in docs for k, did in [rekey[d["doc_key"]]] if d["docid"] != did]
+            chunk_ids = self._column("chunks", "chunk_id", f"collection = {old_sql}")
+            chunk_rows = self.chunks_by_ids(chunk_ids) if chunk_ids else {}
+            chunk_src = pa.table(
+                {
+                    "chunk_id": pa.array(list(chunk_rows), pa.int64()),
+                    "doc_key": pa.array([rekey[r["doc_key"]][0] for r in chunk_rows.values()], pa.string()),
+                    "docid": pa.array([rekey[r["doc_key"]][1] for r in chunk_rows.values()], pa.string()),
+                    "collection": pa.array([new] * len(chunk_rows), pa.string()),
+                }
+            )
+            before = self._table_versions()
+            try:
+                if docs:
+                    (
+                        self._table("documents").merge_insert("doc_key").when_not_matched_insert_all()
+                        .when_not_matched_by_source_delete(f"collection = {old_sql}")
+                        .execute(_arrow_rows("documents", new_docs))
+                    )
+                if chunk_src.num_rows:
+                    self._table("chunks").merge_insert("chunk_id").when_matched_update_all().execute(chunk_src)
+                if new_sections:
+                    (
+                        self._table("sections").merge_insert(["doc_key", "section_seq"]).when_not_matched_insert_all()
+                        .when_not_matched_by_source_delete(key_in)
+                        .execute(_arrow_rows("sections", new_sections))
+                    )
+                if aliases:
+                    (
+                        self._table("doc_aliases").merge_insert(["old_docid", "doc_key"]).when_not_matched_insert_all()
+                        .when_not_matched_by_source_delete(key_in)
+                        .execute(_arrow_rows("doc_aliases", aliases))
+                    )
+                if self._table("bib_entries").count_rows(f"collection = {old_sql}"):
+                    self._table("bib_entries").update(where=f"collection = {old_sql}", values={"collection": new})
+            except BaseException:
+                for t, v in before.items():
+                    if int(self._table(t).version) != v:
+                        self._table(t).restore(v)
+                self._log("rename_collection_rolled_back")
+                raise
             self._log("rename_collection")
         return len(docs)
 
@@ -783,6 +824,15 @@ class Store:
             if not rows:
                 raise ValueError(f"no store version {version}")
             target = rows[0]
+            # Check every table still has its version before restoring any of them.
+            for t in DATA_TABLES:
+                wanted = int(target[f"{t}_version"])
+                kept = {int(v["version"]) for v in self._table(t).list_versions()}
+                if wanted not in kept:
+                    raise ValueError(
+                        f"store version {version} can no longer be restored: table {t!r} version {wanted} "
+                        "was removed by cleanup (only tagged versions are kept past 30 days)"
+                    )
             for t in DATA_TABLES:
                 self._table(t).restore(int(target[f"{t}_version"]))
             self._log(f"restore:{version}")
