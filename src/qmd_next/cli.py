@@ -1110,6 +1110,8 @@ def _cmd_migrate(cfg: QmdConfig, args: argparse.Namespace) -> int:
     except MigrationError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    if args.force:
+        print(f"--force: removed {rep.removed_documents} document(s) from the store before writing.")
     print(
         f"Migrated {src} -> {cfg.store_path}: {rep.documents} documents, {rep.chunks} chunks, "
         f"{rep.vectors} vectors, {rep.aliases} aliases, {rep.sections} sections, {rep.bib_entries} bib entries "

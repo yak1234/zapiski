@@ -216,12 +216,49 @@ def test_migrate_refuses_non_empty_store_unless_forced(env):
     tags_before = {v["version"]: v["tags"] for v in store.list_versions()}
     report = migrate_sqlite(cfg.db_path, store, cfg, force=True)
     assert (report.documents, report.chunks, report.vectors, report.aliases) == (2, 4, 4, 2)
+    assert report.removed_documents == 2
     # The forced run tagged the previous (migrated) state before replacing it.
     tagged = [v for v in store.list_versions() if report.tag in v["tags"]]
     assert tagged and tagged[0]["version"] in tags_before
     assert store.chunk_count() == 4
     assert len(store._rows("doc_aliases")) == 2
     assert len(store._rows("bib_entries")) == 1
+
+
+def test_migrate_failure_names_written_count_and_recovery_command(env, monkeypatch):
+    cfg, store = env
+    _build_legacy(cfg.db_path, cfg.embed_model)
+    real = store.replace_document
+    calls = {"n": 0}
+
+    def fail_second(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "replace_document", fail_second)
+    with pytest.raises(MigrationError) as info:
+        migrate_sqlite(cfg.db_path, store, cfg)
+    msg = str(info.value)
+    pre = [v for v in store.list_versions() if any(t.startswith("rebuild-") for t in v["tags"])]
+    assert len(pre) == 1
+    assert "after writing 1 of 2 documents (OSError: disk full)" in msg
+    assert f"`qmd versions --restore {pre[0]['version']}`" in msg
+    assert "`qmd migrate --force`" in msg
+
+
+def test_migrate_failure_on_alias_counts_document_without_alias(env, monkeypatch):
+    cfg, store = env
+    _build_legacy(cfg.db_path, cfg.embed_model)
+
+    def fail_alias(*a, **k):
+        raise OSError("alias write failed")
+
+    monkeypatch.setattr(store, "add_alias", fail_alias)
+    with pytest.raises(MigrationError) as info:
+        migrate_sqlite(cfg.db_path, store, cfg)
+    assert "after writing 0 of 2 documents (document 1 has its rows but no alias)" in str(info.value)
 
 
 def test_migrate_missing_file_is_an_error(env):
@@ -252,7 +289,7 @@ def test_cli_migrate_and_get_by_old_docid(tmp_path: Path, monkeypatch, capsys):
     assert cli_main(["migrate", "--from", str(src)]) == 2
     assert "already has" in capsys.readouterr().err
     assert cli_main(["migrate", "--from", str(src), "--force"]) == 0
-    capsys.readouterr()
+    assert "--force: removed 2 document(s) from the store" in capsys.readouterr().out
 
     assert cli_main(["migrate", "--from", str(tmp_path / "nope.sqlite")]) == 2
     assert "does not exist" in capsys.readouterr().err

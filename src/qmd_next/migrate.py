@@ -4,14 +4,20 @@ Nothing is re-parsed, re-chunked or re-embedded: every document, section, chunk 
 is copied as stored, and each chunk's float16 embedding is widened to float32 with its model id.
 
 - The SQLite file is opened read-only (`mode=ro` URI, `PRAGMA query_only`); it is never written
-  or checkpointed. If it cannot be opened read-only, the reason is raised.
+  or checkpointed. If it cannot be opened read-only, the reason is raised. For a database in WAL
+  mode, SQLite itself may create the `-shm` / `-wal` sidecar files next to it even on a read-only
+  open; the main database file is never written.
 - Each document gets its new `doc_key` / `docid` from collection + rel_path; its old content-hash
   docid (`docid_short`) is kept as a doc alias, so `#<old docid>` still resolves.
 - A chunk without an embedding, or whose embedding is not 768-dimensional, is migrated with a
   NULL vector and counted in the report (never dropped).
 - The store is tagged `rebuild-<UTC time>` before anything is written. A store that already has
   documents is refused unless `force`; with `force`, the collections present in the SQLite file
-  are deleted from the store (after the tag) and written again.
+  are deleted from the store (after the tag) and written again, and the number of store documents
+  removed is reported.
+- If a write fails, the error names how many documents were fully written and the exact recovery
+  command: `qmd versions --restore <N>` (the store version from before the migration), or
+  `qmd migrate --force` to write everything again.
 """
 
 from __future__ import annotations
@@ -179,6 +185,7 @@ class MigrateReport:
     chunks: int = 0
     vectors: int = 0
     aliases: int = 0
+    removed_documents: int = 0  # store documents deleted by --force before writing
     sections: int = 0
     bib_entries: int = 0
     missing_vectors: int = 0  # chunks with no row in chunk_embeddings
@@ -316,25 +323,31 @@ def migrate_sqlite(sqlite_path: Path, store: Store, cfg: QmdConfig, *, force: bo
                 f"the store at {store.path} already has {existing} document(s); use --force to replace them"
             )
         report.tag = _rebuild_tag(store)
+        pre_version = store.version()
+        written = 0  # documents whose rows and alias are both in the store
         try:
             if force:
                 for col in collections:
-                    store.delete_collection(col)
+                    report.removed_documents += store.delete_collection(col)
             for doc_row, section_rows, chunk_rows, legacy in planned:
                 store.replace_document(doc_row, section_rows, chunk_rows)
-                store.add_alias(legacy["docid_short"], stable_doc_key(legacy["collection"], legacy["rel_path"]))
                 report.documents += 1
                 report.chunks += len(chunk_rows)
                 report.sections += len(section_rows)
+                store.add_alias(legacy["docid_short"], stable_doc_key(legacy["collection"], legacy["rel_path"]))
                 report.aliases += 1
+                written += 1
             for col in sorted(bib_by_col):
                 store.replace_bib_entries(col, bib_by_col[col])
                 report.bib_entries += len(bib_by_col[col])
             lexical.ensure_indexes(store)
         except Exception as exc:
+            partial = report.documents - written  # rows written, alias not
+            detail = f" (document {report.documents} has its rows but no alias)" if partial else ""
             raise MigrationError(
-                f"migration failed after {report.documents} of {len(planned)} documents "
-                f"({type(exc).__name__}: {exc}); the store's state before migration is tagged {report.tag!r} "
-                "(see `qmd versions`)"
+                f"migration failed after writing {written} of {len(planned)} documents{detail} "
+                f"({type(exc).__name__}: {exc}). Recover with `qmd versions --restore {pre_version}` "
+                f"(the state before migration, tag {report.tag}), or write everything again with "
+                "`qmd migrate --force`."
             ) from exc
     return report

@@ -28,6 +28,12 @@ def _run(argv: list[str]) -> str:
     return buf.getvalue()
 
 
+def test_runs_against_lancedb():
+    status = json.loads(_run(["status", "--json"]))
+    assert status["store_path"].endswith("qmd.lancedb"), status["store_path"]
+    assert status.get("store_version") is not None
+
+
 @pytest.mark.parametrize("q", BASELINE["queries"], ids=lambda q: q["name"])
 def test_query_parity(q):
     results = json.loads(_run(q["argv"]))
