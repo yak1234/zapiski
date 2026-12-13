@@ -68,15 +68,43 @@ textarea.field { resize: vertical; }
 /* Reader */
 .toolbar { min-height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .paper-wrap { flex: 1; overflow: auto; background: var(--sunk); padding: 28px 24px; display: flex; justify-content: center; }
-.paper { width: 100%; max-width: 760px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 40px 56px 40px 24px; font: 16px/1.7 var(--serif); align-self: flex-start; }
-.ln { display: grid; grid-template-columns: 56px 1fr; gap: 12px; min-height: 1.2em; }
-.ln > i { font: normal 11px/27px var(--mono); color: var(--faint); text-align: right; user-select: none; }
-.ln > span { white-space: pre-wrap; overflow-wrap: anywhere; }
-.ln.h > span { font-weight: 600; font-family: var(--sans); font-size: 17px; }
-.ln.blank { display: none; }
-.ln + .ln.blank + .ln:not(.blank), .ln.blank + .ln:not(.blank) { margin-top: .6em; }
-.ln > span i { font-style: italic; font-family: inherit; font-size: inherit; color: inherit; line-height: inherit; text-align: left; }
-.ln.target > span { background: var(--hl); border-radius: 2px; }
+.paper { width: 100%; max-width: 800px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 40px 56px 48px 92px; font: 16px/1.7 var(--serif); align-self: flex-start; }
+
+/* Rendered Markdown. Every block has data-ls/data-le (its source lines); [data-g] blocks show data-ls in the gutter. */
+.md { position: relative; --glh: 27.2px; overflow-wrap: anywhere; }
+.md [data-g]::before { content: attr(data-ls); position: absolute; left: -76px; width: 56px; text-align: right; font: normal 400 11px/var(--glh) var(--mono); color: var(--faint); user-select: none; pointer-events: none; letter-spacing: 0; text-transform: none; }
+.md > :first-child { margin-top: 0; }
+.md [data-ls]:empty { min-height: var(--glh); } /* an empty heading keeps its line, so gutter numbers never overlap */
+.md p { margin: 0 0 .9em; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { font-family: var(--sans); color: var(--ink); margin: 1.5em 0 .6em; }
+.md h1 { font-size: 26px; line-height: 34px; --glh: 34px; font-weight: 650; }
+.md h2 { font-size: 21px; line-height: 29px; --glh: 29px; font-weight: 650; }
+.md h3 { font-size: 18px; line-height: 26px; --glh: 26px; font-weight: 600; }
+.md h4, .md h5, .md h6 { font-size: 16px; line-height: 24px; --glh: 24px; font-weight: 600; }
+.md ul, .md ol { margin: 0 0 .9em; padding-inline-start: 1.6em; }
+.md li { margin: .2em 0; }
+.md li > p { margin: 0 0 .4em; }
+.md blockquote { margin: 0 0 .9em; padding: .1em 0 .1em 1em; border-inline-start: 3px solid var(--line2); color: var(--ink2); }
+.md blockquote > :last-child { margin-bottom: 0; }
+.md code { font: 13.5px/1 var(--mono); background: var(--sunk); border-radius: 4px; padding: .1em .3em; }
+.md pre { --glh: 20px; font: 13px/20px var(--mono); background: var(--sunk); border-radius: 6px; padding: 0 12px; margin: 0 0 .9em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.md pre code { background: none; padding: 0; font: inherit; }
+.md pre.frontmatter { color: var(--muted); background: none; border: 1px dashed var(--line2); }
+.md table { --glh: 22px; border-collapse: collapse; margin: 0 0 1em; font: 14px/22px var(--sans); display: block; overflow-x: auto; max-width: 100%; }
+.md th, .md td { border: 1px solid var(--line2); padding: 4px 8px; text-align: start; vertical-align: top; }
+.md th { background: var(--sunk); font-weight: 600; }
+.md hr { border: none; border-top: 1px solid var(--line2); margin: 1.4em 0; }
+.md img { max-width: 100%; height: auto; }
+.md a { overflow-wrap: anywhere; }
+.md sup.footnote-ref { font-size: .72em; line-height: 0; }
+.md sup.footnote-ref a { text-decoration: none; padding: 0 1px; }
+.md hr.footnotes-sep { margin-top: 2em; }
+.md section.footnotes { font-size: 14px; --glh: 23.8px; color: var(--ink2); }
+.md .footnotes-list { padding-inline-start: 1.8em; }
+.md .footnote-backref { text-decoration: none; font-family: var(--sans); }
+.md [dir="rtl"], .md [dir="auto"]:dir(rtl) { font-family: "Geeza Pro", "Noto Naskh Arabic", "Arial", var(--serif); }
+.md .target { background: var(--hl); box-shadow: 0 0 0 4px var(--hl); border-radius: 2px; }
+.md tr.target > td, .md tr.target > th { background: var(--hl); }
 
 /* Search */
 .search-grid { flex: 1; display: flex; min-height: 0; }

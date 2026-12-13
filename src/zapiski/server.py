@@ -316,9 +316,13 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
             return _err(400, "ref is required")
         frm = request.query_params.get("from")
         cnt = request.query_params.get("count")
-        res = get_document_passage(
-            stores.get(cfg), cfg, ref, from_line=int(frm) if frm else None, max_lines=int(cnt) if cnt else None
-        )
+        if request.query_params.get("full", "").lower() in ("1", "true", "yes"):
+            # The reader renders the whole document: every line from line 1, whatever line the ref points at.
+            res = get_document_passage(stores.get(cfg), cfg, ref, from_line=1, full=True)
+        else:
+            res = get_document_passage(
+                stores.get(cfg), cfg, ref, from_line=int(frm) if frm else None, max_lines=int(cnt) if cnt else None
+            )
         if res is None:
             return _err(404, f"No document matches {ref}")
         return JSONResponse(asdict(res))

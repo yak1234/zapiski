@@ -225,3 +225,55 @@ def test_search_hits_and_document_carry_label(client, cli_env):
     assert doc["label"] == "Beta 1999 — Short"
     assert doc["meta"]["meta_year"] == 1999
     assert "title" in doc and "text" in doc
+
+
+def test_vendored_markdown_files_are_served_as_javascript(client):
+    for name in ("markdown-it.min.js", "markdown-it-footnote.min.js"):
+        r = client.get(f"/ui/vendor/{name}")
+        assert r.status_code == 200, name
+        assert "javascript" in r.headers["content-type"], r.headers["content-type"]
+        assert "@license MIT" in r.text[:200]
+    r = client.get("/ui/reader.js")
+    assert r.status_code == 200 and "javascript" in r.headers["content-type"]
+    page = client.get("/").text
+    assert page.index("/ui/vendor/markdown-it.min.js") < page.index("/ui/reader.js") < page.index("/ui/app.js")
+
+
+def test_wheel_includes_the_vendored_ui_files():
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    cfg = tomllib.loads((root / "pyproject.toml").read_text())
+    assert cfg["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/zapiski"]
+    for name in ("markdown-it.min.js", "markdown-it-footnote.min.js", "LICENSES.md"):
+        assert (root / "src/zapiski/ui/vendor" / name).is_file(), name
+
+
+def test_document_full_returns_every_line(client, cli_env):
+    # A book-sized document (~1.4 MB, 20,000 lines), opened at a line: full=1 still returns all of it.
+    lines = [f"Ligne {i} — " + "texte du livre " * 4 for i in range(1, 20001)]
+    text = "\n".join(lines)
+    assert len(text.encode()) > 1_400_000
+    (cli_env / "book.md").write_text(text, encoding="utf-8")
+    assert cli_main(["update"]) == 0
+    docs = client.get("/api/collections/lit/documents").json()
+    book = next(d["docid"] for d in docs if d["rel_path"] == "book.md")
+    for ref in (book, f"{book}:8274", f"{book}:8274:5"):
+        doc = client.get("/api/document", params={"ref": ref, "full": 1}).json()
+        assert (doc["line_start"], doc["line_end"], doc["total_lines"]) == (1, 20000, 20000), ref
+        assert doc["text"] == text
+    # existing params behave as before
+    part = client.get("/api/document", params={"ref": f"{book}:8274:5"}).json()
+    assert (part["line_start"], part["line_end"]) == (8274, 8278)
+
+
+def test_desktop_opens_only_web_links_outside():
+    main = (Path(__file__).resolve().parent.parent / "desktop" / "main.js").read_text()
+    assert "setWindowOpenHandler" in main
+    assert "https?:" in main  # only http/https go to shell.openExternal
+    assert "shell.openExternal(url); return" not in main
+
+
+def test_reader_asks_for_the_whole_document():
+    app = (Path(__file__).resolve().parent.parent / "src/zapiski/ui/app.js").read_text()
+    assert "&full=1" in app

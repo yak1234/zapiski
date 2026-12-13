@@ -90,39 +90,84 @@ function renderDocs() {
 $("#doc-filter").addEventListener("input", renderDocs);
 
 /* ---------- reader ---------- */
+// The whole document is rendered as Markdown (reader.js). Each block keeps its source lines (data-ls/data-le),
+// the gutter shows the line a block starts on, and a line number jumps to the block that holds it.
+// Long documents are rendered in chunks of blocks between frames so the window stays responsive.
+const R = window.ZapiskiReader;
+const md = R.createMarkdown(window.markdownit, window.markdownitFootnote);
+const CHUNK = 500;
+let renderSeq = 0;
+
 async function openDoc(docid, line = null, lineEnd = null) {
   show("reader");
+  const seq = ++renderSeq;
   $("#r-paper").innerHTML = `<p class="muted">Opening…</p>`;
   let doc;
   try {
-    doc = await api(`/api/document?ref=${encodeURIComponent(docid)}`);
+    doc = await api(`/api/document?ref=${encodeURIComponent(docid)}&full=1`);
   } catch (e) {
     $("#r-paper").innerHTML = `<div class="err">${esc(e.message)}</div>`;
     return;
   }
+  if (seq !== renderSeq) return;
   state.doc = doc;
   renderDocs();
-  const lines = doc.text.split("\n");
-  const lo = line ?? -1, hi = lineEnd ?? line ?? -1;
-  $("#r-paper").innerHTML = lines
-    .map((t, i) => {
-      const n = doc.line_start + i;
-      const blank = !t.trim();
-      const cls = ["ln", /^#{1,6}\s/.test(t) ? "h" : "", blank ? "blank" : "", n >= lo && n <= hi ? "target" : ""].join(" ");
-      return `<div class="${cls}" id="L${n}"><i>${n}</i><span>${inline(t.replace(/^#{1,6}\s+/, ""))}</span></div>`;
-    })
-    .join("");
+  const t0 = performance.now();
+  const parsed = R.parseBlocks(md, doc.text, doc.line_start);
+  const r = { seq, parsed, next: 0, t0, parseMs: performance.now() - t0, firstMs: null, totalMs: null, done: false };
+  state.render = r;
+  window.zapiskiRender = r; // timings, read by the desktop screenshot check
+  $("#r-paper").innerHTML = `<div class="md" id="r-md"></div>`;
   $("#r-docid").textContent = doc.docid;
   $("#r-cite").textContent = doc.citekey ? `@${doc.citekey}` : "No citekey";
   $("#r-copy").disabled = false;
-  setLoc(line ?? 1);
-  if (line) document.getElementById(`L${line}`)?.scrollIntoView({ block: "center" });
-  else $("#r-wrap").scrollTop = 0;
+  if (line) jumpTo(line, lineEnd ?? line);
+  else { renderUpTo(Math.min(CHUNK, parsed.blocks.length) - 1); $("#r-wrap").scrollTop = 0; setLoc(1); }
+  r.firstMs = performance.now() - t0;
+  scheduleRest(r);
 }
 
-// Light Markdown: *italic* and **bold** only; everything else stays as written.
-function inline(t) {
-  return esc(t).replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\n]+?)\*(?!\w)/g, "$1<i>$2</i>");
+function renderChunk(r) {
+  const to = Math.min(r.next + CHUNK, r.parsed.blocks.length);
+  if (r.next < to) $("#r-md").insertAdjacentHTML("beforeend", R.renderBlocks(md, r.parsed, r.next, to));
+  r.next = to;
+  if (r.next >= r.parsed.blocks.length && !r.done) { r.done = true; r.totalMs = performance.now() - r.t0; }
+}
+
+// Render (synchronously) every block up to and including block i.
+function renderUpTo(i) {
+  const r = state.render;
+  while (r && r.next <= i && r.next < r.parsed.blocks.length) renderChunk(r);
+}
+
+function scheduleRest(r) {
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 0));
+  const step = () => {
+    if (r.seq !== renderSeq || r.done) return;
+    renderChunk(r);
+    if (!r.done) idle(step, { timeout: 100 });
+  };
+  if (!r.done) idle(step, { timeout: 100 });
+}
+
+// Scroll to the block holding line `lo` and highlight the blocks covering lo..hi.
+function jumpTo(lo, hi = lo) {
+  const r = state.render;
+  if (!r || !r.parsed.blocks.length) return;
+  const first = R.blockForLine(r.parsed.blocks, lo);
+  const last = Math.max(first, R.blockForLine(r.parsed.blocks, hi));
+  renderUpTo(last);
+  $$("#r-md .target").forEach((el) => el.classList.remove("target"));
+  const roots = [];
+  for (let i = first; i <= last; i++) {
+    const el = $(`#r-md [data-b="${i}"]`);
+    if (el) roots.push(el);
+  }
+  let targets = R.targetsIn(roots, lo, hi);
+  if (!targets.length) targets = roots.slice(0, 1); // the line is blank: the next block
+  targets.forEach((el) => el.classList.add("target"));
+  targets[0]?.scrollIntoView({ block: "center" });
+  setLoc(lo);
 }
 
 function setLoc(line) {
@@ -134,9 +179,40 @@ function setLoc(line) {
 $("#r-wrap").addEventListener("scroll", () => {
   if (!state.doc) return;
   const wrap = $("#r-wrap").getBoundingClientRect();
-  const el = document.elementFromPoint(wrap.left + wrap.width / 2, wrap.top + 40)?.closest(".ln");
-  if (el) setLoc(Number(el.id.slice(1)));
+  const el = document.elementFromPoint(wrap.left + wrap.width / 2, wrap.top + 40)?.closest("[data-ls]");
+  if (el) setLoc(Number(el.dataset.ls));
 });
+
+// In-page links (footnotes and their back links): render everything, then scroll there.
+$("#r-paper").addEventListener("click", (ev) => {
+  const a = ev.target.closest("a[href^='#']");
+  if (!a || !state.render) return;
+  ev.preventDefault();
+  renderUpTo(state.render.parsed.blocks.length - 1);
+  const el = document.getElementById(decodeURIComponent(a.getAttribute("href").slice(1)));
+  if (!el) return;
+  $$("#r-md .target").forEach((x) => x.classList.remove("target"));
+  const block = el.closest("[data-ls]") || el;
+  block.classList.add("target");
+  block.scrollIntoView({ block: "center" });
+  if (block.dataset.ls) setLoc(Number(block.dataset.ls));
+});
+
+// Light Markdown for search snippets: *italic* and **bold** only; everything else stays as written.
+function inline(t) {
+  return esc(t).replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\n]+?)\*(?!\w)/g, "$1<i>$2</i>");
+}
+
+// #docid:line (or #docid:from-to) in the address opens that document at that line.
+function openFromHash() {
+  const m = location.hash.match(/^#(#?[0-9a-f]{6,}):(\d+)(?:-(\d+))?$/i);
+  if (!m) return false;
+  const docid = m[1].startsWith("#") ? m[1] : `#${m[1]}`;
+  if (state.doc?.docid === docid && state.render) jumpTo(Number(m[2]), Number(m[3] || m[2]));
+  else openDoc(docid, Number(m[2]), Number(m[3] || m[2]));
+  return true;
+}
+window.addEventListener("hashchange", openFromHash);
 
 $("#r-copy").addEventListener("click", async () => {
   if (!state.doc) return;
@@ -396,5 +472,6 @@ window.addEventListener("drop", (e) => {
   await loadCollections();
   updateCli();
   if (state.jobId) pollJob();
+  openFromHash();
   setInterval(() => { if (!state.jobId) refreshStatus(); }, 8000);
 })();

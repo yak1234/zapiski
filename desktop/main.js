@@ -60,11 +60,12 @@ function createWindow() {
     },
   });
   win.loadURL(serverUrl);
-  // Stay on the local app; open anything else in the default browser.
+  // Stay on the local app; web links (http/https only) open in the default browser, nothing else is opened.
+  const openOutside = (url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); };
   win.webContents.on("will-navigate", (e, url) => {
-    if (!url.startsWith(serverUrl)) { e.preventDefault(); shell.openExternal(url); }
+    if (!url.startsWith(serverUrl)) { e.preventDefault(); openOutside(url); }
   });
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: "deny" }; });
+  win.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
 }
 
 ipcMain.handle("pick-folder", async () => {
