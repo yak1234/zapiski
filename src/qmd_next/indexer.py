@@ -1,21 +1,26 @@
-"""Incremental content-hashed document sync, BibTeX citekey linking, and batch embedding."""
+"""Incremental content-hashed document sync, BibTeX citekey linking, and batch embedding into the
+LanceDB Store.
+
+Every write goes through a `Store` method and runs under `store.writing()`. A sync holds the write
+lock for the whole run, so two syncs never interleave. After any write the store is maintained once:
+the FTS indexes are built if any is missing, otherwise `store.optimize()` runs (compaction, index
+update, 30-day version cleanup). A forced sync or embed first tags the store `rebuild-<UTC time>`.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import re
-import sqlite3
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-import numpy as np
-
+from . import lexical
 from .config import CollectionConfig, QmdConfig
 from .daemon import DaemonError, LlamaDaemonManager
-from .db import delete_document
 from .parser import (
     BibEntry,
     match_bib_entry,
@@ -23,6 +28,7 @@ from .parser import (
     parse_markdown_text,
     parse_pdf_file,
 )
+from .store import EMBED_DIM, Store, docid_for, stable_doc_key
 
 
 @dataclass
@@ -84,44 +90,57 @@ def _discover_files(col: CollectionConfig) -> list[tuple[str, Path, str]]:
     return out
 
 
-def _sync_bib_entries(con: sqlite3.Connection, col: CollectionConfig) -> list[BibEntry]:
+def _rebuild_tag(store: Store) -> str:
+    """Tag the store's current state `rebuild-<UTC time>` before a forced rebuild."""
+    name = "rebuild-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    store.tag(name)
+    return name
+
+
+def _maintain(store: Store) -> None:
+    """After writes: build the FTS indexes if any is missing, else compact and clean up."""
+    if set(lexical.INDEX_NAMES) - set(store.index_names()):
+        lexical.ensure_indexes(store)
+    else:
+        store.optimize()
+
+
+def _chunk_key(title: str, heading_path: str, text: str) -> str:
+    return hashlib.sha256(f"{title}\0{heading_path}\0{text}".encode("utf-8")).hexdigest()
+
+
+def _sync_bib_entries(store: Store, col: CollectionConfig) -> list[BibEntry]:
     entries = parse_bib_file(col.bib_path) if col.bib_path else []
-    with con:
-        con.execute("DELETE FROM bib_entries WHERE collection = ?", (col.name,))
-        for e in entries:
-            con.execute(
-                """
-                INSERT INTO bib_entries(collection, citekey, title, authors, year, entry_type)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (col.name, e.citekey, e.title, e.authors, e.year, e.entry_type),
-            )
+    store.replace_bib_entries(
+        col.name,
+        [
+            {
+                "collection": col.name,
+                "citekey": e.citekey,
+                "title": e.title,
+                "authors": e.authors,
+                "year": e.year,
+                "entry_type": e.entry_type,
+            }
+            for e in entries
+        ],
+    )
     return entries
 
 
-def sync_collection(
-    con: sqlite3.Connection,
-    col: CollectionConfig,
-    *,
-    force: bool = False,
-    quiet: bool = False,
-) -> SyncReport:
-    """Incrementally sync one collection into the chunk-first SQLite database."""
+_PREV_COLUMNS = ("doc_key", "rel_path", "sha256", "mtime_ns", "size_bytes", "title", "authors", "year", "citekey")
+
+
+def _sync_collection(store: Store, col: CollectionConfig, *, force: bool, quiet: bool) -> SyncReport:
+    """Sync one collection (caller holds `store.writing()` and runs maintenance)."""
     report = SyncReport(collection=col.name)
-    bib_entries = _sync_bib_entries(con, col)
+    bib_entries = _sync_bib_entries(store, col)
 
     discovered = _discover_files(col)
     report.scanned = len(discovered)
     seen_paths: set[str] = set()
 
-    existing_rows = {
-        r["rel_path"]: r
-        for r in con.execute(
-            "SELECT doc_id, rel_path, sha256, mtime_ns, size_bytes, title, authors, year, citekey "
-            "FROM documents WHERE collection = ?",
-            (col.name,),
-        ).fetchall()
-    }
+    existing_rows = {r["rel_path"]: r for r in store.documents(col.name, columns=_PREV_COLUMNS)}
 
     for rel_path, abs_path, source_type in discovered:
         seen_paths.add(rel_path)
@@ -138,11 +157,9 @@ def sync_collection(
                 new_auth = prev["authors"] or (matched.authors if matched else None)
                 new_year = prev["year"] or (matched.year if matched else None)
                 if new_ck != prev["citekey"] or new_auth != prev["authors"] or new_year != prev["year"]:
-                    with con:
-                        con.execute(
-                            "UPDATE documents SET citekey = ?, authors = ?, year = ? WHERE doc_id = ?",
-                            (new_ck, new_auth, new_year, prev["doc_id"]),
-                        )
+                    store.update_document_fields(
+                        prev["doc_key"], {"citekey": new_ck, "authors": new_auth, "year": new_year}
+                    )
                 if new_ck:
                     report.bib_linked += 1
                 report.unchanged += 1
@@ -152,11 +169,7 @@ def sync_collection(
             sha256 = hashlib.sha256(file_bytes).hexdigest()
 
             if prev is not None and not force and prev["sha256"] == sha256:
-                with con:
-                    con.execute(
-                        "UPDATE documents SET mtime_ns = ?, size_bytes = ? WHERE doc_id = ?",
-                        (mtime_ns, size_bytes, prev["doc_id"]),
-                    )
+                store.update_document_fields(prev["doc_key"], {"mtime_ns": mtime_ns, "size_bytes": size_bytes})
                 if prev["citekey"]:
                     report.bib_linked += 1
                 report.unchanged += 1
@@ -175,120 +188,72 @@ def sync_collection(
             if citekey:
                 report.bib_linked += 1
 
-            docid_short = "#" + sha256[:6]
-            now = time.time()
+            doc_key = stable_doc_key(col.name, rel_path)
 
-            with con:
-                # Preserve embeddings for chunks whose text+heading didn't change across an edit
-                preserved_embs: dict[str, tuple[str, int, bytes]] = {}
-                if prev is not None:
-                    old_embs = con.execute(
-                        """
-                        SELECT c.title, c.heading_path, c.text, e.model_id, e.dim, e.vec
-                        FROM chunks c
-                        JOIN chunk_embeddings e ON e.chunk_id = c.chunk_id
-                        WHERE c.doc_id = ?
-                        """,
-                        (prev["doc_id"],),
-                    ).fetchall()
-                    for oe in old_embs:
-                        ckey = hashlib.sha256(
-                            f"{oe['title']}\0{oe['heading_path']}\0{oe['text']}".encode("utf-8")
-                        ).hexdigest()
-                        preserved_embs[ckey] = (oe["model_id"], int(oe["dim"]), oe["vec"])
-                    delete_document(con, prev["doc_id"])
-
-                cur = con.execute(
-                    """
-                    INSERT INTO documents(
-                        collection, rel_path, abs_path, docid_short, source_type,
-                        sha256, mtime_ns, size_bytes, title, citekey, authors, year,
-                        page_count, line_count, raw_text, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        col.name,
-                        rel_path,
-                        str(abs_path),
-                        docid_short,
-                        parsed.source_type,
-                        sha256,
-                        mtime_ns,
-                        size_bytes,
-                        parsed.title,
-                        citekey,
-                        authors,
-                        year,
-                        parsed.page_count,
-                        parsed.line_count,
-                        parsed.raw_text,
-                        now,
-                    ),
-                )
-                doc_id = cur.lastrowid
-                assert doc_id is not None
-
-                # Insert sections (preserving parent_id links)
-                sec_idx_to_db_id: dict[int, int] = {}
-                for sec in parsed.sections:
-                    parent_db_id = sec_idx_to_db_id.get(sec.parent_idx) if sec.parent_idx is not None else None
-                    scur = con.execute(
-                        """
-                        INSERT INTO sections(
-                            doc_id, parent_id, level, heading, heading_path,
-                            line_start, line_end, page_start, page_end
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            doc_id,
-                            parent_db_id,
-                            sec.level,
-                            sec.heading,
-                            sec.heading_path,
-                            sec.line_start,
-                            sec.line_end,
-                            sec.page_start,
-                            sec.page_end,
-                        ),
+            # Preserve embeddings for chunks whose title+heading+text didn't change across an edit.
+            # Looked up by the new doc_key: also covers a document whose old row has another
+            # rel_path with the same key (x.pdf replaced by x.md).
+            preserved: dict[str, tuple[list[float], str]] = {}
+            for oc in store.document_chunks(doc_key):
+                if oc["vector"] is not None and oc["embed_model"] is not None:
+                    preserved[_chunk_key(oc["title"], oc["heading_path"], oc["text"])] = (
+                        oc["vector"],
+                        oc["embed_model"],
                     )
-                    assert scur.lastrowid is not None
-                    sec_idx_to_db_id[sec.idx] = scur.lastrowid
 
-                # Insert chunks (triggers automatically populate chunks_fts and chunks_trigram)
-                for ch in parsed.chunks:
-                    sec_db_id = sec_idx_to_db_id.get(ch.section_idx) if ch.section_idx is not None else None
-                    ccur = con.execute(
-                        """
-                        INSERT INTO chunks(
-                            doc_id, section_id, seq, kind, title, heading_path, text,
-                            line_start, line_end, page_num, char_start, char_end
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            doc_id,
-                            sec_db_id,
-                            ch.seq,
-                            ch.kind,
-                            ch.title,
-                            ch.heading_path,
-                            ch.text,
-                            ch.line_start,
-                            ch.line_end,
-                            ch.page_num,
-                            ch.char_start,
-                            ch.char_end,
-                        ),
-                    )
-                    if preserved_embs and ccur.lastrowid is not None:
-                        ckey = hashlib.sha256(
-                            f"{ch.title}\0{ch.heading_path}\0{ch.text}".encode("utf-8")
-                        ).hexdigest()
-                        reused = preserved_embs.get(ckey)
-                        if reused is not None:
-                            con.execute(
-                                "INSERT INTO chunk_embeddings(chunk_id, model_id, dim, vec) VALUES (?, ?, ?, ?)",
-                                (ccur.lastrowid, reused[0], reused[1], reused[2]),
-                            )
+            doc = {
+                "doc_key": doc_key,
+                "docid": docid_for(col.name, rel_path),
+                "collection": col.name,
+                "rel_path": rel_path,
+                "abs_path": str(abs_path),
+                "source_type": parsed.source_type,
+                "sha256": sha256,
+                "mtime_ns": mtime_ns,
+                "size_bytes": size_bytes,
+                "title": parsed.title,
+                "citekey": citekey,
+                "authors": authors,
+                "year": year,
+                "page_count": parsed.page_count,
+                "line_count": parsed.line_count,
+                "raw_text": parsed.raw_text,
+                "updated_at": time.time(),
+            }
+            sections = [
+                {
+                    "section_seq": sec.idx,
+                    "parent_seq": sec.parent_idx,
+                    "level": sec.level,
+                    "heading": sec.heading,
+                    "heading_path": sec.heading_path,
+                    "line_start": sec.line_start,
+                    "line_end": sec.line_end,
+                    "page_start": sec.page_start,
+                    "page_end": sec.page_end,
+                }
+                for sec in parsed.sections
+            ]
+            chunks = []
+            for ch in parsed.chunks:
+                row = {
+                    "seq": ch.seq,
+                    "kind": ch.kind,
+                    "title": ch.title,
+                    "heading_path": ch.heading_path,
+                    "text": ch.text,
+                    "line_start": ch.line_start,
+                    "line_end": ch.line_end,
+                    "page_num": ch.page_num,
+                    "char_start": ch.char_start,
+                    "char_end": ch.char_end,
+                }
+                reused = preserved.get(_chunk_key(ch.title, ch.heading_path, ch.text))
+                if reused is not None:
+                    row["vector"], row["embed_model"] = reused
+                chunks.append(row)
+
+            store.replace_document(doc, sections, chunks)
 
             if prev is None:
                 report.added += 1
@@ -300,18 +265,42 @@ def sync_collection(
             if not quiet:
                 print(f"[qmd] warning: failed to index {rel_path}: {exc}", file=sys.stderr)
 
-    # Remove deleted files cleanly (cascades chunks, sections, embeddings, FTS)
+    # Remove deleted files cleanly (documents, sections, chunks and their vectors). A row whose
+    # doc_key was just rewritten under another rel_path (x.pdf -> x.md) is already gone.
     for rel_path, prev in existing_rows.items():
         if rel_path not in seen_paths:
-            with con:
-                delete_document(con, prev["doc_id"])
+            current = store.document_by_key(prev["doc_key"])
+            if current is not None and current["rel_path"] == rel_path:
+                store.delete_document(prev["doc_key"])
             report.removed += 1
 
     return report
 
 
+def _wrote(store: Store, before: int) -> bool:
+    return store.version() != before
+
+
+def sync_collection(
+    store: Store,
+    col: CollectionConfig,
+    *,
+    force: bool = False,
+    quiet: bool = False,
+) -> SyncReport:
+    """Incrementally sync one collection into the LanceDB store."""
+    with store.writing():
+        if force:
+            _rebuild_tag(store)
+        before = store.version()
+        report = _sync_collection(store, col, force=force, quiet=quiet)
+        if _wrote(store, before):
+            _maintain(store)
+    return report
+
+
 def sync_all(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     *,
     collections: list[str] | None = None,
@@ -320,11 +309,17 @@ def sync_all(
 ) -> list[SyncReport]:
     targets = collections or list(cfg.collections.keys())
     reports: list[SyncReport] = []
-    for name in targets:
-        col = cfg.collections.get(name)
-        if col is None:
-            continue
-        reports.append(sync_collection(con, col, force=force, quiet=quiet))
+    with store.writing():
+        if force:
+            _rebuild_tag(store)
+        before = store.version()
+        for name in targets:
+            col = cfg.collections.get(name)
+            if col is None:
+                continue
+            reports.append(_sync_collection(store, col, force=force, quiet=quiet))
+        if _wrote(store, before):
+            _maintain(store)
     return reports
 
 
@@ -337,7 +332,7 @@ class EmbedReport:
 
 
 def embed_missing(
-    con: sqlite3.Connection,
+    store: Store,
     cfg: QmdConfig,
     *,
     collections: list[str] | None = None,
@@ -346,83 +341,80 @@ def embed_missing(
     batch_size: int = 48,
     progress: Callable[[int, int], None] | None = None,
 ) -> EmbedReport:
-    """Embed all chunks missing vectors for the active embedding model via warm Metal daemon."""
+    """Embed all chunks missing vectors for the active embedding model via warm Metal daemon.
+
+    Vectors are written batch by batch (each under the store write lock). A chunk whose content
+    changed while its batch was being embedded is not written and is left for the next run.
+    """
     t0 = time.time()
     model_id = cfg.embed_model
 
-    where_parts = []
-    params: list[object] = []
-    if collections:
-        placeholders = ",".join("?" for _ in collections)
-        where_parts.append(f"d.collection IN ({placeholders})")
-        params.extend(collections)
+    if force:
+        _rebuild_tag(store)
+    rows = store.chunks_to_embed(model_id, collections, force=force)
 
-    if not force:
-        where_parts.append("(e.chunk_id IS NULL OR e.model_id != ?)")
-        params.append(model_id)
-
-    where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
-    rows = con.execute(
-        f"""
-        SELECT c.chunk_id, c.title, c.heading_path, c.text
-        FROM chunks c
-        JOIN documents d ON d.doc_id = c.doc_id
-        LEFT JOIN chunk_embeddings e ON e.chunk_id = c.chunk_id
-        {where_sql}
-        ORDER BY c.chunk_id
-        """,
-        params,
-    ).fetchall()
-
-    total_chunks = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    total_chunks = store.chunk_count()
     if not rows:
         return EmbedReport(embedded=0, skipped=total_chunks, model=model_id, elapsed_sec=time.time() - t0)
 
     daemon = LlamaDaemonManager(cfg)
     total = len(rows)
     embedded = 0
+    stale = 0
     show_progress = (not quiet) and sys.stderr.isatty()
 
-    for start in range(0, total, batch_size):
-        batch = rows[start : start + batch_size]
-        formatted = []
-        for r in batch:
-            hdr = r["title"]
-            if r["heading_path"]:
-                hdr = f"{hdr} — {r['heading_path']}"
-            formatted.append(daemon.format_document(r["text"], hdr))
+    try:
+        for start in range(0, total, batch_size):
+            batch = rows[start : start + batch_size]
+            formatted = []
+            for r in batch:
+                hdr = r["title"]
+                if r["heading_path"]:
+                    hdr = f"{hdr} — {r['heading_path']}"
+                formatted.append(daemon.format_document(r["text"], hdr))
 
-        try:
-            vecs = daemon.embed_texts(formatted, batch_size=24)
-        except DaemonError as exc:
-            m = re.search(r"input (\d+)", str(exc))
-            if m and int(m.group(1)) < len(batch):
-                cid = int(batch[int(m.group(1))]["chunk_id"])
-                raise DaemonError(f"chunk {cid}: {exc}. Nothing was shortened; this chunk is not embedded.") from exc
-            raise
-        dim = int(vecs.shape[1])
-        vecs_f16 = vecs.astype(np.float16)
+            try:
+                vecs = daemon.embed_texts(formatted, batch_size=24)
+            except DaemonError as exc:
+                m = re.search(r"input (\d+)", str(exc))
+                if m and int(m.group(1)) < len(batch):
+                    cid = int(batch[int(m.group(1))]["chunk_id"])
+                    raise DaemonError(f"chunk {cid}: {exc}. Nothing was shortened; this chunk is not embedded.") from exc
+                raise
+            dim = int(vecs.shape[1])
+            if dim != EMBED_DIM:
+                raise ValueError(
+                    f"embedding model {model_id} returned {dim}-dimension vectors; the store holds "
+                    f"{EMBED_DIM}-dimension vectors. Nothing was written."
+                )
 
-        with con:
-            con.executemany(
-                """
-                INSERT OR REPLACE INTO chunk_embeddings(chunk_id, model_id, dim, vec)
-                VALUES (?, ?, ?, ?)
-                """,
-                [
-                    (int(batch[i]["chunk_id"]), model_id, dim, vecs_f16[i].tobytes())
-                    for i in range(len(batch))
-                ],
+            written = store.set_vectors(
+                [int(r["chunk_id"]) for r in batch],
+                vecs.astype("float32").tolist(),
+                model_id,
+                expected=[(r["title"], r["heading_path"], r["text"]) for r in batch],
             )
-        embedded += len(batch)
-        if progress is not None:
-            progress(embedded, total)
-        if show_progress:
-            pct = 100.0 * embedded / total
-            print(f"\r[qmd] embedding {embedded}/{total} chunks ({pct:.1f}%)...", end="", file=sys.stderr, flush=True)
+            stale += len(batch) - written
+            embedded += written
+            done = start + len(batch)
+            if progress is not None:
+                progress(done, total)
+            if show_progress:
+                pct = 100.0 * done / total
+                print(f"\r[qmd] embedding {done}/{total} chunks ({pct:.1f}%)...", end="", file=sys.stderr, flush=True)
+    finally:
+        if embedded:
+            with store.writing():
+                _maintain(store)
 
     if show_progress:
         print(f"\r[qmd] embedded {embedded}/{total} chunks in {time.time() - t0:.1f}s.          ", file=sys.stderr)
+    if stale and not quiet:
+        print(
+            f"[qmd] warning: {stale} chunk(s) changed or were removed while being embedded; "
+            "not written. Run `qmd embed` again to embed their new text.",
+            file=sys.stderr,
+        )
 
     return EmbedReport(
         embedded=embedded,

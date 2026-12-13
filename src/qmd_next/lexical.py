@@ -50,6 +50,9 @@ _WORD_INDEX = dict(
 )
 _NGRAM_INDEX = dict(base_tokenizer="ngram", ngram_min_length=3, ngram_max_length=3, ascii_folding=True)
 
+# The FTS indexes `ensure_indexes` creates on `chunks`.
+INDEX_NAMES = ("text_idx", "title_idx", "heading_path_idx", "text_ng_idx")
+
 STRICT_DISCOUNT = 1.0
 RELAXED_DISCOUNT = 0.72
 

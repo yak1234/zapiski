@@ -28,8 +28,9 @@ def _cfg(tmp_path: Path) -> QmdConfig:
 class FakeServer:
     """Records every request body; fails any input longer than `max_chars`."""
 
-    def __init__(self, max_chars: int = 10**9):
+    def __init__(self, max_chars: int = 10**9, dim: int = 3):
         self.max_chars = max_chars
+        self.dim = dim
         self.requests: list[dict] = []
 
     def __call__(self, sock, method, path, payload=None, timeout=60.0):
@@ -37,7 +38,8 @@ class FakeServer:
         if path == "/v1/embeddings":
             if any(len(t) > self.max_chars for t in payload["input"]):
                 return 400, '{"error": "input is larger than the max context size"}'
-            data = [{"index": i, "embedding": [1.0, 0.0, 0.0]} for i in range(len(payload["input"]))]
+            vec = [1.0] + [0.0] * (self.dim - 1)
+            data = [{"index": i, "embedding": vec} for i in range(len(payload["input"]))]
             return 200, json.dumps({"data": data})
         if path == "/v1/rerank":
             if any(len(d) > self.max_chars for d in payload["documents"]) or len(payload["query"]) > self.max_chars:
@@ -110,50 +112,79 @@ class _NoModels:
         raise DaemonError("rerank server down")
 
 
-def test_hybrid_warns_on_stderr_when_models_unavailable(tmp_path, capsys):
+def _synced_store(tmp_path: Path, files: dict[str, str]):
     from qmd_next.config import CollectionConfig
-    from qmd_next.db import connect
     from qmd_next.indexer import sync_collection
-    from qmd_next.query_parser import parse_structured_query
-    from qmd_next.search import SearchFilters, search_hybrid
+    from qmd_next.store import Store
 
     col = tmp_path / "docs"
     col.mkdir()
-    (col / "a.md").write_text("# A\n\nAl-Umma was founded in 1930.\n", encoding="utf-8")
+    for name, text in files.items():
+        (col / name).write_text(text, encoding="utf-8")
     cfg = _cfg(tmp_path)
     cfg.collections = {"lit": CollectionConfig(name="lit", path=col)}
-    con = connect(cfg.db_path)
-    sync_collection(con, cfg.collections["lit"], quiet=True)
-    cid = con.execute("SELECT chunk_id FROM chunks").fetchone()[0]
-    with con:
-        con.execute(
-            "INSERT INTO chunk_embeddings(chunk_id, model_id, dim, vec) VALUES (?, ?, ?, ?)",
-            (cid, cfg.embed_model, 3, np.ones(3, dtype=np.float16).tobytes()),
-        )
+    store = Store.open(cfg.store_path)
+    sync_collection(store, cfg.collections["lit"], quiet=True)
+    return cfg, store
 
-    hits = search_hybrid(con, cfg, parse_structured_query("Al-Umma"), SearchFilters(), limit=5, daemon=_NoModels())
+
+def test_hybrid_warns_on_stderr_when_models_unavailable(tmp_path, capsys):
+    from qmd_next.query_parser import parse_structured_query
+    from qmd_next.search import SearchFilters, search_hybrid
+    from qmd_next.store import EMBED_DIM
+
+    cfg, store = _synced_store(tmp_path, {"a.md": "# A\n\nAl-Umma was founded in 1930.\n"})
+    cids = store._column("chunks", "chunk_id")
+    store.set_vectors(cids, [[1.0] * EMBED_DIM] * len(cids), cfg.embed_model)
+
+    hits = search_hybrid(store, cfg, parse_structured_query("Al-Umma"), SearchFilters(), limit=5, daemon=_NoModels())
     assert hits  # still answers from BM25
     err = capsys.readouterr().err
     assert "vector search skipped" in err
     assert "rerank skipped" in err
 
 
-def test_embed_missing_failure_names_the_chunk(tmp_path, monkeypatch):
-    from qmd_next.config import CollectionConfig
-    from qmd_next.db import connect
-    from qmd_next.indexer import embed_missing, sync_collection
+def test_embed_missing_fills_vectors_and_reports_chunk_on_failure(tmp_path, monkeypatch):
+    from qmd_next.indexer import embed_missing
+    from qmd_next.store import EMBED_DIM
 
-    col = tmp_path / "docs"
-    col.mkdir()
-    (col / "a.md").write_text("# A\n\nshort\n\n# B\n\n" + ("long " * 400) + "\n", encoding="utf-8")
-    cfg = _cfg(tmp_path)
-    cfg.collections = {"lit": CollectionConfig(name="lit", path=col)}
-    con = connect(cfg.db_path)
-    sync_collection(con, cfg.collections["lit"], quiet=True)
-    long_cid = con.execute("SELECT chunk_id FROM chunks WHERE text LIKE '%long long%'").fetchone()[0]
-
+    cfg, store = _synced_store(tmp_path, {"a.md": "# A\n\nshort\n\n# B\n\n" + ("long " * 400) + "\n"})
+    rows = store._rows("chunks", columns=["chunk_id", "text"])
+    assert len(rows) >= 2
+    long_cid = next(r["chunk_id"] for r in rows if "long long" in r["text"])
+    long_text = next(r["text"] for r in rows if "long long" in r["text"])
     monkeypatch.setattr(LlamaDaemonManager, "ensure_running", lambda self, role: tmp_path / "embed.sock")
-    monkeypatch.setattr(daemon_mod, "_unix_request", FakeServer(max_chars=500))
+
+    # 1. Every chunk gets a full-dimension vector for the active model; full text is sent.
+    srv = FakeServer(dim=EMBED_DIM)
+    monkeypatch.setattr(daemon_mod, "_unix_request", srv)
+    seen = []
+    rep = embed_missing(store, cfg, quiet=True, progress=lambda done, total: seen.append((done, total)))
+    assert rep.embedded == len(rows) and rep.skipped == 0 and rep.model == cfg.embed_model
+    assert seen[-1] == (len(rows), len(rows))
+    assert any(long_text in t for r in srv.requests for t in r["input"])
+    after = store._rows("chunks", columns=["chunk_id", "vector", "embed_model"])
+    assert all(r["embed_model"] == cfg.embed_model and len(r["vector"]) == EMBED_DIM for r in after)
+    assert store.stats()["unembedded_chunks"] == 0
+
+    # 2. Nothing missing: nothing embedded, every chunk skipped.
+    rep2 = embed_missing(store, cfg, quiet=True)
+    assert rep2.embedded == 0 and rep2.skipped == len(rows)
+
+    # 3. A chunk the model rejects is named by its chunk id, and nothing is shortened.
+    monkeypatch.setattr(daemon_mod, "_unix_request", FakeServer(max_chars=500, dim=EMBED_DIM))
     with pytest.raises(DaemonError) as exc:
-        embed_missing(con, cfg, quiet=True)
+        embed_missing(store, cfg, force=True, quiet=True)
     assert f"chunk {long_cid}" in str(exc.value)
+    assert "Nothing was shortened" in str(exc.value)
+
+
+def test_embed_missing_rejects_vectors_of_the_wrong_dimension(tmp_path, monkeypatch):
+    from qmd_next.indexer import embed_missing
+
+    cfg, store = _synced_store(tmp_path, {"a.md": "# A\n\nAl-Umma.\n"})
+    monkeypatch.setattr(LlamaDaemonManager, "ensure_running", lambda self, role: tmp_path / "embed.sock")
+    monkeypatch.setattr(daemon_mod, "_unix_request", FakeServer(dim=3))
+    with pytest.raises(ValueError, match="768"):
+        embed_missing(store, cfg, quiet=True)
+    assert store.stats()["embedded_chunks"] == 0

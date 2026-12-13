@@ -303,3 +303,22 @@ def test_long_lived_store_sees_other_process_writes(tmp_path):
     assert a.version() == b.version()
     b.close()
     a.close()
+
+
+def test_set_vectors_writes_only_unchanged_existing_chunks(tmp_path: Path):
+    from qmd_next.store import EMBED_DIM
+
+    store = Store.open(tmp_path / "s.lancedb")
+    _add(store, "lit", "a.md", 3)
+    rows = sorted(store._rows("chunks"), key=lambda r: r["chunk_id"])
+    ids = [r["chunk_id"] for r in rows]
+    expected = [(r["title"], r["heading_path"], r["text"]) for r in rows]
+    expected[1] = (expected[1][0], expected[1][1], "text that changed meanwhile")
+    written = store.set_vectors([*ids, 999], [[0.5] * EMBED_DIM] * 4, "m", expected=[*expected, ("", "", "")])
+    assert written == 2
+    after = store.chunks_by_ids(ids)
+    assert [after[i]["embed_model"] for i in ids] == ["m", None, "m"]
+    assert after[ids[0]]["vector"] == [0.5] * EMBED_DIM
+
+    with pytest.raises(ValueError, match="dimensions"):
+        store.set_vectors([ids[0]], [[0.5] * 3], "m")

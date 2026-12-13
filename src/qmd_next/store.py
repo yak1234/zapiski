@@ -368,11 +368,130 @@ class Store:
                 self._table("bib_entries").add(tbl)
             self._log("add_bib_entries")
 
+    def replace_bib_entries(self, collection: str, entries: list[dict]) -> None:
+        """Replace a collection's BibTeX entries (every entry must belong to `collection`).
+
+        Writes nothing (no new version) when the stored entries are already the same.
+        """
+        if any(e.get("collection") != collection for e in entries):
+            raise ValueError(f"bib entries must all have collection {collection!r}")
+        tbl = _arrow_rows("bib_entries", entries)
+        with self.writing():
+            names = BIB_ENTRIES_SCHEMA.names
+
+            def _key(r: dict) -> tuple:
+                return tuple(r[n] for n in names)
+
+            current = sorted(map(_key, self._rows("bib_entries", f"collection = {sql_str(collection)}", names)))
+            if current == sorted(map(_key, tbl.to_pylist())):
+                return
+            self._table("bib_entries").delete(f"collection = {sql_str(collection)}")
+            if tbl.num_rows:
+                self._table("bib_entries").add(tbl)
+            self._log("replace_bib_entries")
+
+    def update_document_fields(self, doc_key: str, values: dict[str, Any]) -> None:
+        """Change fields of one document row; citekey/authors/year are also changed on its chunk rows."""
+        allowed = set(DOCUMENTS_SCHEMA.names) - {"doc_key", "docid", "collection", "rel_path"}
+        bad = sorted(set(values) - allowed)
+        if bad:
+            raise ValueError(f"update_document_fields cannot change {bad}")
+        if not values:
+            return
+        # Type-check the new values against the schema before writing.
+        for name, value in values.items():
+            field = DOCUMENTS_SCHEMA.field(name)
+            if value is None and not field.nullable:
+                raise ValueError(f"documents: column {name!r} is required")
+            pa.array([value], type=field.type)
+        where = f"doc_key = {sql_str(doc_key)}"
+        chunk_values = {k: v for k, v in values.items() if k in _DOC_FIELDS_ON_CHUNK}
+        with self.writing():
+            if self._table("documents").count_rows(where) != 1:
+                raise ValueError(f"no document {doc_key!r}")
+            if chunk_values:
+                self._table("chunks").update(where=where, values=chunk_values)
+            self._table("documents").update(where=where, values=values)
+            self._log("update_document")
+
+    def set_vectors(
+        self,
+        chunk_ids: Sequence[int],
+        vectors: Sequence[Sequence[float]],
+        embed_model: str,
+        *,
+        expected: Sequence[tuple[str, str, str]] | None = None,
+    ) -> int:
+        """Write `vector` and `embed_model` on existing chunk rows (merge_insert on chunk_id).
+
+        `expected` gives each chunk's (title, heading_path, text) at the time it was embedded; a
+        chunk whose content has changed since (or that no longer exists) is not written. Returns the
+        number of chunk rows written.
+        """
+        ids = [int(i) for i in chunk_ids]
+        if len(ids) != len(vectors) or (expected is not None and len(expected) != len(ids)):
+            raise ValueError("set_vectors: chunk_ids, vectors and expected must have the same length")
+        if len(set(ids)) != len(ids):
+            raise ValueError("set_vectors: duplicate chunk ids")
+        for cid, vec in zip(ids, vectors):
+            if len(vec) != EMBED_DIM:
+                raise ValueError(f"chunk {cid}: vector has {len(vec)} dimensions, the store holds {EMBED_DIM}")
+        if not ids:
+            return 0
+        with self.writing():
+            current = self.chunks_by_ids(ids)
+            keep = []
+            for i, cid in enumerate(ids):
+                row = current.get(cid)
+                if row is None:
+                    continue
+                if expected is not None and (row["title"], row["heading_path"], row["text"]) != tuple(expected[i]):
+                    continue
+                keep.append(i)
+            if not keep:
+                return 0
+            src = pa.table(
+                {
+                    "chunk_id": pa.array([ids[i] for i in keep], pa.int64()),
+                    "vector": pa.array([list(vectors[i]) for i in keep], CHUNKS_SCHEMA.field("vector").type),
+                    "embed_model": pa.array([embed_model] * len(keep), pa.string()),
+                }
+            )
+            self._table("chunks").merge_insert("chunk_id").when_matched_update_all().execute(src)
+            self._log("set_vectors")
+        return len(keep)
+
     # ------------------------------------------------------------------ reads
 
-    def documents(self, collection: str | None = None) -> list[dict]:
+    def documents(self, collection: str | None = None, columns: Sequence[str] | None = None) -> list[dict]:
         where = f"collection = {sql_str(collection)}" if collection is not None else None
-        return sorted(self._rows("documents", where), key=lambda r: (r["collection"], r["rel_path"]))
+        if columns is not None:
+            columns = list(dict.fromkeys([*columns, "collection", "rel_path"]))
+        return sorted(self._rows("documents", where, columns), key=lambda r: (r["collection"], r["rel_path"]))
+
+    def document_chunks(self, doc_key: str) -> list[dict]:
+        """A document's chunk rows (with vectors), in `seq` order."""
+        return self._chunks_for(doc_key)
+
+    def chunk_count(self) -> int:
+        return self._table("chunks").count_rows()
+
+    def chunks_to_embed(self, embed_model: str, collections: list[str] | None = None, force: bool = False) -> list[dict]:
+        """`chunk_id, title, heading_path, text` of chunks with no vector for `embed_model`
+        (every chunk when `force`), in chunk_id order."""
+        clauses = []
+        if collections:
+            clauses.append(f"collection IN {_sql_in(collections)}")
+        if not force:
+            m = sql_str(embed_model)
+            clauses.append(f"(vector IS NULL OR embed_model IS NULL OR embed_model != {m})")
+        where = " AND ".join(clauses) or None
+        rows = self._rows("chunks", where, ["chunk_id", "title", "heading_path", "text"])
+        return sorted(rows, key=lambda r: r["chunk_id"])
+
+    def index_names(self) -> list[str]:
+        """Names of the indexes on the `chunks` table."""
+        return sorted(i.name for i in self._table("chunks").list_indices())
 
     def document_by_key(self, doc_key: str) -> dict | None:
         rows = self._rows("documents", f"doc_key = {sql_str(doc_key)}")
