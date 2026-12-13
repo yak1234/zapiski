@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -40,5 +41,14 @@ def test_query_parity(q):
     assert sorted(results[0].keys()) == BASELINE["shapes"][kind]
 
 
+def _strip_docid(header: str) -> str:
+    """Drop the `#xxxxxx` docid token from the header line (docids change after migration)."""
+    return re.sub(r"\s+#[0-9a-f]+(?=\s|$)", "", header, count=1)
+
+
 def test_get_parity():
-    assert _run(BASELINE["get"]["argv"]) == BASELINE["get"]["text"]
+    got = _run(BASELINE["get"]["argv"]).split("\n")
+    want = BASELINE["get"]["text"].split("\n")
+    assert len(got) == len(want)
+    assert _strip_docid(got[0]) == _strip_docid(want[0])
+    assert got[1:] == want[1:]
