@@ -593,6 +593,8 @@ function setupGit() {
     afterGit: async () => { await loadTree(); for (const q of [...tabs.paths(), ...docxTabs.keys()]) scheduleRecheck(q); },
   });
   window.addEventListener('focus', () => gitBar.focus());
+  // Pull/Push wait while an agent turn holds the folder.
+  api.onAgentEvent(() => gitBar.checkAgent());
   gitBar.refresh();
 }
 

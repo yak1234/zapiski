@@ -326,14 +326,15 @@ export async function createAgentHost({
     return { output: [{ type: 'text', text: out }], details };
   }
 
-  // The author's own save of a file during a turn (a .docx tab with unsaved changes, saved before an agent edit):
-  // checkpointed now, so that file's agent edits diff and undo from here, not from the turn's start.
+  // The author's own save of a file during a turn (any save from the window, or a .docx tab with unsaved changes
+  // saved before an agent edit): checkpointed now, so that file's agent edits diff and undo from here, not from the
+  // turn's start, and Undo turn never reverts the author's save.
   async function authorSave(chat, p) {
     const turn = chat.turn;
     if (!turn) return;
-    const { rel, inside } = resolvePath(p);
+    const { rel, inside } = realPath(p);
     if (!inside) return;
-    const snap = await checkpoints.snapshot(`author's save of ${rel} before an agent edit (turn ${turn.turnId})`);
+    const snap = await checkpoints.snapshot(`author's save of ${rel} (turn ${turn.turnId})`, { force: [rel] });
     turn.prevSnap[rel] = snap;
     turn.bases = { ...(turn.bases ?? {}), [rel]: snap };
   }
@@ -536,7 +537,10 @@ export async function createAgentHost({
   async function finishTurn(chat) {
     const t = chat.turn;
     const afterId = await checkpoints.snapshot(`after turn ${t.turnId}`);
-    const diffs = await checkpoints.diff(t.before, afterId);
+    // A file the author saved during the turn counts from that save (t.bases), as Undo turn restores it.
+    const bases = t.bases ?? {};
+    const diffs = (await checkpoints.diff(t.before, afterId)).filter((d) => !(d.path in bases));
+    for (const [rel, base] of Object.entries(bases)) diffs.push(...(await checkpoints.diff(base, afterId)).filter((d) => d.path === rel));
     const files = [];
     let added = 0;
     let removed = 0;
@@ -657,6 +661,17 @@ export async function createAgentHost({
     model,
     contextChars,
     toolNames: prototype.map((t) => t.name),
+
+    /** True while a turn holds this folder (starting, running or finishing). */
+    turnActive() {
+      return active !== null && active !== PUMPING;
+    },
+
+    /** The author wrote p from the window: during a turn it is checkpointed as the author's save (see authorSave). */
+    async noteAuthorWrite(p) {
+      const chat = active !== null && active !== PUMPING ? active : null;
+      if (chat?.turn) await authorSave(chat, p);
+    },
 
     async send(chatId, { text, context } = {}) {
       return submitTurn(await getChat(chatId), text, context);

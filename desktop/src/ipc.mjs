@@ -179,6 +179,20 @@ export function createEditorSession({
     return result;
   }
 
+  // An agent edit of a .docx: the window runs it and saves the file before it answers; that save is the agent's
+  // write (checkpointed as its edit), not the author's.
+  const agentDocxWrites = new Map(); // rel → open agent docx requests
+  async function agentDocx(p, payload) {
+    const rel = resolveInside(root, p).rel;
+    agentDocxWrites.set(rel, (agentDocxWrites.get(rel) ?? 0) + 1);
+    try {
+      return await request('docx', { ...payload, path: rel }, docxTimeoutMs);
+    } finally {
+      const n = agentDocxWrites.get(rel) - 1;
+      if (n) agentDocxWrites.set(rel, n); else agentDocxWrites.delete(rel);
+    }
+  }
+
   const ui = {
     async openFile({ path: p, line } = {}) {
       const rel = resolveInside(root, p).rel;
@@ -203,9 +217,9 @@ export function createEditorSession({
     docx: {
       readParagraphs: (p) => request('docx', { op: 'readParagraphs', path: resolveInside(root, p).rel }, docxTimeoutMs),
       saveAuthorChanges: (p) => request('docx', { op: 'saveAuthorChanges', path: resolveInside(root, p).rel }, docxTimeoutMs),
-      replaceParagraph: (p, index, text, expected) => request('docx', { op: 'replaceParagraph', path: resolveInside(root, p).rel, index, text, expected }, docxTimeoutMs),
-      insertAfter: (p, index, text) => request('docx', { op: 'insertAfter', path: resolveInside(root, p).rel, index, text }, docxTimeoutMs),
-      addComment: (p, index, text) => request('docx', { op: 'addComment', path: resolveInside(root, p).rel, index, text }, docxTimeoutMs),
+      replaceParagraph: (p, index, text, expected) => agentDocx(p, { op: 'replaceParagraph', index, text, expected }),
+      insertAfter: (p, index, text) => agentDocx(p, { op: 'insertAfter', index, text }),
+      addComment: (p, index, text) => agentDocx(p, { op: 'addComment', index, text }),
     },
   };
 
@@ -228,6 +242,24 @@ export function createEditorSession({
     return agentReady;
   }
 
+  // A save from the window during an agent turn is the author's own write: the host checkpoints it so the turn's
+  // Undo keeps it. The file is already written; a failed checkpoint is shown, never hidden.
+  async function authorWrote(p) {
+    if (!host) return; // no host yet: no turn can be running
+    const rel = resolveInside(root, p).rel;
+    if (agentDocxWrites.has(rel)) return; // the window saving an agent docx edit
+    try {
+      await host.noteAuthorWrite(rel);
+    } catch (e) {
+      push('editor:agent-event', { type: 'error', chatId: null, message: `${rel} was saved, but the agent's checkpoint of your save failed, so Undo turn may revert it: ${e?.message ?? e}` });
+    }
+  }
+
+  // Pull and Push wait for the agent: a pull during a turn would be reverted by Undo turn.
+  function gitAllowed(kind) {
+    if (host && host.turnActive()) throw new Error(`${kind} is not available while the agent is working on a turn in this folder (Undo turn would revert what git changes). Wait for the turn to end, or stop it.`);
+  }
+
   return {
     folder: root,
     agentReady,
@@ -236,9 +268,9 @@ export function createEditorSession({
 
     listTree: () => listTree(root),
     readFile: (p) => readFile(root, p),
-    writeFile: (p, text) => writeFile(root, p, text),
+    writeFile: async (p, text) => { await writeFile(root, p, text); await authorWrote(p); },
     readFileBytes: (p) => readFileBytes(root, p),
-    writeFileBytes: (p, bytes) => writeFileBytes(root, p, bytes),
+    writeFileBytes: async (p, bytes) => { await writeFileBytes(root, p, bytes); await authorWrote(p); },
     mainFiles: () => mainFiles(root),
     bibKeys: () => bibKeys(root),
 
@@ -267,9 +299,10 @@ export function createEditorSession({
 
     gitStatus: () => gitsync.status(root),
     gitFetch: () => gitsync.fetch(root),
-    commitAndPull: async (opts) => gitsync.commitAndPull(root, checkInclude(root, opts)),
+    commitAndPull: async (opts) => { gitAllowed('Pull'); return gitsync.commitAndPull(root, checkInclude(root, opts)); },
     abortPull: () => gitsync.abortPull(root),
-    commitAndPush: async (opts) => gitsync.commitAndPush(root, checkInclude(root, opts)),
+    commitAndPush: async (opts) => { gitAllowed('Push'); return gitsync.commitAndPush(root, checkInclude(root, opts)); },
+    agentBusy: async () => (host ? host.turnActive() : false),
     defaultCommitMessage: () => gitsync.DEFAULT_COMMIT_MESSAGE,
 
     agentSend: async (chatId, msg) => (await agent()).send(chatId, msg),
@@ -328,6 +361,6 @@ export function createEditorSession({
 export const BRIDGE_METHODS = [
   'listTree', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'watch',
   'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
-  'defaultCommitMessage', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn',
+  'defaultCommitMessage', 'agentBusy', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn',
   'chats', 'loadChat', 'convert', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
 ];

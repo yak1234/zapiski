@@ -47,18 +47,26 @@ export function barText(s) {
 }
 
 const MID_OPERATION = /(rebase|merge) is in progress|Unmerged paths/i;
+const AGENT_BUSY = 'The agent is working on a turn in this folder: Pull and Push wait until it ends (Undo turn would revert what git changes).';
+const AGENT_RECHECK_MS = 1000;
 
 // deps: {container, api (window.zapiskiEditor), dirtyPaths(), saveAll(), openFile(p), notice(), showError(), status(), afterGit()}
+// api.agentBusy() tells whether an agent turn holds the folder; checkAgent() asks again (on every agent event, and
+// every second while busy, since a turn ends with the chat save after its last event).
 export function createGitBar(deps) {
   const { container, api } = deps;
   const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
   let st = null;
   let fetchError = null;
   let busy = false;
+  let agentBusy = false;
+  let agentTimer = null;
 
   const label = el('span', { className: 'git-branch mono' });
-  const pull = el('button', { type: 'button', className: 'btn small git-pull', textContent: 'Pull', title: 'Commit tracked changes, then pull --rebase' });
-  const push = el('button', { type: 'button', className: 'btn small git-push', textContent: 'Push', title: 'Commit tracked changes, then push' });
+  const PULL_TITLE = 'Commit tracked changes, then pull --rebase';
+  const PUSH_TITLE = 'Commit tracked changes, then push';
+  const pull = el('button', { type: 'button', className: 'btn small git-pull', textContent: 'Pull', title: PULL_TITLE });
+  const push = el('button', { type: 'button', className: 'btn small git-push', textContent: 'Push', title: PUSH_TITLE });
   const warn = el('button', { type: 'button', className: 'git-warn', textContent: 'fetch failed', hidden: true, title: 'Show the git output' });
   container.replaceChildren(label, pull, push, warn);
   container.hidden = true;
@@ -72,7 +80,18 @@ export function createGitBar(deps) {
     if (!show) return;
     label.textContent = barText(st);
     warn.hidden = !fetchError;
-    pull.disabled = push.disabled = busy;
+    pull.disabled = push.disabled = busy || agentBusy;
+    pull.title = agentBusy ? AGENT_BUSY : PULL_TITLE;
+    push.title = agentBusy ? AGENT_BUSY : PUSH_TITLE;
+  }
+
+  async function checkAgent() {
+    clearTimeout(agentTimer);
+    agentTimer = null;
+    try { agentBusy = !!(await api.agentBusy()); } catch (e) { deps.showError('Could not ask whether the agent is working', e); return agentBusy; }
+    render();
+    if (agentBusy) agentTimer = setTimeout(checkAgent, AGENT_RECHECK_MS);
+    return agentBusy;
   }
 
   async function refresh() {
@@ -112,6 +131,7 @@ export function createGitBar(deps) {
     if (busy) return;
     busy = true; render();
     try {
+      if (await checkAgent()) { deps.notice({ title: `Not ${kind === 'pull' ? 'pulled' : 'pushed'}`, body: AGENT_BUSY, kind: 'warn' }); return; }
       const dirty = deps.dirtyPaths();
       if (dirty.length) {
         if (!(await confirmSave(dirty))) return;
@@ -148,7 +168,7 @@ export function createGitBar(deps) {
       const cancel = el('button', { type: 'button', className: 'btn small', textContent: 'Cancel' });
       const body = [
         el('label', { className: 'git-field', textContent: 'Commit message' }, input),
-        el('div', { className: 'git-sub', textContent: 'Tracked changes (committed):' }), trackedList,
+        el('div', { className: 'git-sub', textContent: 'Changes (changes to tracked files are committed; a file staged as new and not changed since stays staged, uncommitted):' }), trackedList,
       ];
       if (d.untracked.length) body.push(el('div', { className: 'git-sub', textContent: 'New files (not included unless ticked):' }), untracked);
       body.push(el('div', { className: 'git-sub', textContent: st.branch ? `Branch ${st.branch}` : 'Detached HEAD' }));
@@ -194,5 +214,5 @@ export function createGitBar(deps) {
     });
   }
 
-  return { refresh, focus: () => throttle.focus(), render, get state() { return st; } };
+  return { refresh, focus: () => throttle.focus(), render, checkAgent, get state() { return st; }, get agentBusy() { return agentBusy; } };
 }

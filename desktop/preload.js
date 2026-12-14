@@ -59,6 +59,7 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     abortPull: () => call("abortPull"),
     commitAndPush: (opts) => call("commitAndPush", opts),
     defaultCommitMessage: () => call("defaultCommitMessage"),
+    agentBusy: () => call("agentBusy"),
 
     agentSend: (chatId, msg) => call("agentSend", chatId, msg),
     agentSteer: (chatId, text) => call("agentSteer", chatId, text),

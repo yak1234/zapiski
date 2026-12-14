@@ -151,7 +151,7 @@ test('settings are stored per folder and validated', () => {
 
 // ---- editor session -------------------------------------------------------------------------------------------
 
-function fakeHost(log) {
+function fakeHost(log, { busy = () => false } = {}) {
   return async (opts) => {
     log.push(['create', opts.folder, opts.mode, opts.baseUrl, opts.model]);
     return {
@@ -163,6 +163,8 @@ function fakeHost(log) {
       async stop(chatId) { log.push(['stop', chatId]); },
       async undoEdit(c, e) { log.push(['undoEdit', c, e]); return { ok: true }; },
       async undoTurn(c, t) { log.push(['undoTurn', c, t]); return { ok: true }; },
+      turnActive: () => busy(),
+      async noteAuthorWrite(p) { log.push(['authorWrite', p]); },
       async dispose() { log.push(['dispose']); },
     };
   };
@@ -410,5 +412,38 @@ test('docx bridge: requests go to the window as kind docx; an unanswered one tim
   s.reply(req2.id, { ok: true, value: { saved: true } });
   assert.deepEqual(await q, { saved: true });
   assert.throws(() => s.docxBridge.readParagraphs('../outside.docx'));
+  await s.dispose();
+});
+
+test("the window's writes are reported to the agent host as the author's (after the write); Pull/Push refuse while a turn runs", async () => {
+  let busy = false;
+  const log = [];
+  const { s, folder } = makeSession({ createHost: fakeHost(log, { busy: () => busy }) });
+  await s.agentReady;
+  await s.writeFile('sec/a.tex', 'saved by the author\n');
+  await s.writeFileBytes('paper.docx', new Uint8Array([1, 2, 3]));
+  assert.deepEqual(log.filter((x) => x[0] === 'authorWrite'), [['authorWrite', 'sec/a.tex'], ['authorWrite', 'paper.docx']]);
+  assert.equal(fs.readFileSync(path.join(folder, 'sec/a.tex'), 'utf8'), 'saved by the author\n');
+  busy = true;
+  await assert.rejects(s.commitAndPull({}), /agent.*turn/i);
+  await assert.rejects(s.commitAndPush({}), /agent.*turn/i);
+  assert.equal(await s.agentBusy(), true);
+  busy = false;
+  assert.equal(await s.agentBusy(), false);
+  await s.dispose();
+});
+
+test("the window's save of an agent docx edit (during the docx request) is the agent's write, not the author's", async () => {
+  const log = [];
+  const { s, sent } = makeSession({ createHost: fakeHost(log) });
+  await s.agentReady;
+  const p = s.docxBridge.replaceParagraph('paper.docx', 1, 'new', 'old');
+  const req = sent.filter(([ch]) => ch === 'editor:request').at(-1)[1];
+  await s.writeFileBytes('paper.docx', new Uint8Array([9])); // the window saves the agent's change
+  s.reply(req.id, { ok: true, value: { ok: true } });
+  await p;
+  assert.deepEqual(log.filter((x) => x[0] === 'authorWrite'), []);
+  await s.writeFileBytes('paper.docx', new Uint8Array([10])); // a later save by the author
+  assert.deepEqual(log.filter((x) => x[0] === 'authorWrite'), [['authorWrite', 'paper.docx']]);
   await s.dispose();
 });

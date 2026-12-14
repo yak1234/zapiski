@@ -677,3 +677,52 @@ test('an edit naming the file in another letter case (case-insensitive disk) is 
   assert.equal(fs.readFileSync(path.join(folder, 'main.tex'), 'utf8'), original);
   await h.dispose();
 });
+
+// Review finding: the author's own saves during a turn were reverted by Undo turn.
+test("the author's save of a file during a turn survives Undo turn and is not counted as the turn's change", async () => {
+  const folder = makeFolder();
+  const original = fs.readFileSync(path.join(folder, 'main.tex'), 'utf8');
+  fs.writeFileSync(path.join(folder, 'other.tex'), 'other before\n');
+  const f = fauxModels();
+  const events = [];
+  let h = null;
+  h = await createAgentHost({
+    folder, mode: 'editor', model: 'scripted', baseUrl,
+    // open_file is where the test lets the author save a file while the turn runs.
+    ui: { openFile: async () => { fs.writeFileSync(path.join(folder, 'other.tex'), 'other saved by the author\n'); await h.noteAuthorWrite('other.tex'); } },
+    onEvent: (e) => events.push(e), models: f.models, provider: f.faux.provider.id,
+    judge: async () => '{"allow": true, "reason": "fine"}',
+  });
+  assert.equal(h.turnActive(), false);
+  f.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'main.tex', oldText: 'Hello\n', newText: 'Hello agent\n' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('open_file', { path: 'other.tex' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done'),
+  ]);
+  const turn = await h.send('chat-author', { text: 'edit main', context: ctx() });
+  assert.deepEqual(events.find((e) => e.type === 'turn_end').summary.files, ['main.tex']);
+  const r = await h.undoTurn('chat-author', turn.turnId);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(fs.readFileSync(path.join(folder, 'main.tex'), 'utf8'), original);
+  assert.equal(fs.readFileSync(path.join(folder, 'other.tex'), 'utf8'), 'other saved by the author\n');
+  await h.dispose();
+});
+
+test('turnActive is true while a turn runs; noteAuthorWrite outside a turn does nothing', async () => {
+  const folder = makeFolder();
+  const f = fauxModels();
+  let seen = null;
+  let h = null;
+  h = await createAgentHost({
+    folder, mode: 'editor', model: 'scripted', baseUrl,
+    ui: { openFile: async () => { seen = h.turnActive(); } },
+    onEvent: () => {}, models: f.models, provider: f.faux.provider.id,
+    judge: async () => '{"allow": true, "reason": "fine"}',
+  });
+  await h.noteAuthorWrite('main.tex');
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall('open_file', { path: 'main.tex' })], { stopReason: 'toolUse' }), fauxAssistantMessage('ok')]);
+  await h.send('chat-active', { text: 'look', context: ctx() });
+  assert.equal(seen, true);
+  assert.equal(h.turnActive(), false);
+  await h.dispose();
+});

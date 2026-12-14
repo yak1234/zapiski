@@ -25,7 +25,7 @@ async function bundle() {
 
 const GIT = (over = {}) => ({ isRepo: true, hasRemote: true, branch: 'main', ahead: 1, behind: 2, changed: ['main.tex'], untracked: ['new.tex', 'fig.png'], conflicted: [], ...over });
 
-async function boot(files, { git = GIT(), pull, push } = {}) {
+async function boot(files, { git = GIT(), pull, push, busy = () => false } = {}) {
   const src = await bundle();
   const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: new VirtualConsole() });
   const { window } = dom;
@@ -38,6 +38,7 @@ async function boot(files, { git = GIT(), pull, push } = {}) {
   let cur = git;
   const enc = new TextEncoder();
   const noop = () => () => {};
+  const agentHandlers = [];
   window.zapiskiEditor = {
     folder: '/fake/paper',
     listTree: async () => Object.keys(files).map((p) => ({ path: p, dir: false })),
@@ -45,7 +46,8 @@ async function boot(files, { git = GIT(), pull, push } = {}) {
     readFile: async (p) => { if (!(p in files)) throw new Error(`ENOENT: ${p}`); return files[p]; },
     writeFile: async (p, text) => { calls.writeFile.push([p, text]); files[p] = text; },
     watch: noop, mainFiles: async () => [], bibKeys: async () => [], updateBuffer: async () => {},
-    onBufferSet: noop, onOpenFile: noop, onDocxRequest: noop, onCompile: noop, onAgentEvent: noop,
+    onBufferSet: noop, onOpenFile: noop, onDocxRequest: noop, onCompile: noop, onAgentEvent: (cb) => { agentHandlers.push(cb); return () => {}; },
+    agentBusy: async () => busy(),
     recoverySave: async () => {}, recoveryList: async () => [], recoveryClear: async () => {},
     settings: { get: async () => ({}), set: async (p) => p },
     gitStatus: async () => { calls.gitStatus++; return JSON.parse(JSON.stringify(cur)); },
@@ -60,7 +62,8 @@ async function boot(files, { git = GIT(), pull, push } = {}) {
   const $ = (s) => window.document.querySelector(s);
   const $$ = (s) => [...window.document.querySelectorAll(s)];
   const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-  return { window, $, $$, click, calls };
+  const agentEvent = (ev) => { for (const h of agentHandlers) h(ev); };
+  return { window, $, $$, click, calls, agentEvent };
 }
 
 const FILES = () => ({ 'main.tex': 'hello\n', 'new.tex': 'x\n' });
@@ -152,4 +155,32 @@ test('window focus fetches at most once a minute', async () => {
   r.window.dispatchEvent(new r.window.Event('focus'));
   await wait(50);
   assert.equal(r.calls.gitFetch, 1);
+});
+
+test('Pull and Push are disabled, with the reason, while the agent works on a turn; enabled again after', async () => {
+  let busy = true;
+  const r = await boot(FILES(), { busy: () => busy });
+  r.agentEvent({ type: 'text', chatId: 'c', delta: 'working' });
+  await wait(50);
+  assert.equal(r.$('.git-pull').disabled, true);
+  assert.equal(r.$('.git-push').disabled, true);
+  assert.match(r.$('.git-pull').title, /agent is working/i);
+  r.click(r.$('.git-pull'));
+  await wait(50);
+  assert.equal(r.$('.git-overlay'), null);
+  assert.deepEqual(r.calls.commitAndPull, []);
+  busy = false;
+  r.agentEvent({ type: 'turn_end', chatId: 'c', turnId: 't', summary: { files: [], added: 0, removed: 0, removedLines: [] } });
+  await wait(50);
+  assert.equal(r.$('.git-pull').disabled, false);
+  assert.doesNotMatch(r.$('.git-pull').title, /agent/i);
+});
+
+test('the dialog lists the changes as "Changes", not as all committed (staged new files are not committed)', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('.git-push'));
+  await wait(50);
+  const subs = r.$$('.git-sub').map((n) => n.textContent);
+  assert.ok(subs.some((t) => /^Changes/.test(t)), JSON.stringify(subs));
+  assert.ok(!subs.some((t) => /\(committed\)/.test(t)), JSON.stringify(subs));
 });

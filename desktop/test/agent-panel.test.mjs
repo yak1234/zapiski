@@ -61,7 +61,8 @@ function fakeBridge(files, { settings: s0 = {}, chats = [], stored = {}, undo = 
     agentUndoEdit: async (chatId, editId) => { calls.agentUndoEdit.push([chatId, editId]); return undo.edit ?? { ok: true, conflicts: [] }; },
     agentUndoTurn: async (chatId, turnId) => { calls.agentUndoTurn.push([chatId, turnId]); return undo.turn ?? { ok: true, conflicts: [] }; },
     gitStatus: async () => ({ isRepo: false, hasRemote: false, branch: null, ahead: 0, behind: 0, changed: [], untracked: [], conflicted: [] }),
-    onAgentEvent: (cb) => { handlers.agent = cb; return () => {}; },
+    onAgentEvent: (cb) => { (handlers.agentAll ??= []).push(cb); handlers.agent = (e) => { for (const h of handlers.agentAll) h(e); }; return () => {}; },
+    agentBusy: async () => false,
     chats: async () => chats,
     loadChat: async (id) => { calls.loadChat.push(id); return stored[id]; },
     settings: {
