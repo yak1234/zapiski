@@ -119,7 +119,10 @@ export class Checkpoints {
     };
     walk('');
     if (!found.length) return [];
-    const { code, stdout } = await this._run([`--git-dir=${this.gitDir}`, `--work-tree=${this.folder}`, 'check-ignore', '-z', '--stdin'], { shadow: true, input: found.map((r) => r + '/').join('\0'), allowExit: [1] });
+    // Paths are given without a trailing slash: git stats them, and with a slash it would read the nested repo's own .gitignore.
+    // Evaluate ignores without the previous snapshot's nested-path excludes.
+    fs.writeFileSync(path.join(this.gitDir, 'info', 'exclude'), '.git\n');
+    const { code, stdout } = await this._run([`--git-dir=${this.gitDir}`, `--work-tree=${this.folder}`, 'check-ignore', '--no-index', '-z', '--stdin'], { shadow: true, input: found.join('\0'), allowExit: [1] });
     const ignored = new Set(code === 0 ? stdout.split('\0').filter(Boolean).map((r) => r.replace(/\/$/, '')) : []);
     return found.filter((r) => !ignored.has(r));
   }

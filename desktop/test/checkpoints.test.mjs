@@ -251,3 +251,36 @@ test('symlinked parent directory is never written through', async () => {
   assert.equal(r.ok, false);
   assert.deepEqual(fs.readdirSync(out), []);
 });
+
+test('three consecutive snapshots with an empty nested repo all succeed', async () => {
+  const f = makeFolder();
+  wr(f, 'top.tex', 't\n');
+  nestedRepo(f, 'emp', { commit: false });
+  const cp = new Checkpoints(f);
+  for (let i = 0; i < 3; i++) await cp.snapshot('s' + i);
+});
+
+test('nested repo whose own .gitignore is * snapshots', async () => {
+  const f = makeFolder();
+  wr(f, 'top.tex', 't\n');
+  nestedRepo(f, 'ign', { commit: false });
+  wr(f, 'ign/.gitignore', '*\n');
+  wr(f, 'ign/a.tex', 'a\n');
+  const cp = new Checkpoints(f);
+  await cp.snapshot('s1');
+  await cp.snapshot('s2');
+});
+
+test('deleting the last file of a nested repo snapshots and undo restores it', async () => {
+  const f = makeFolder();
+  nestedRepo(f, 'paper', { commit: false });
+  wr(f, 'paper/only.tex', 'o\r\n');
+  const cp = new Checkpoints(f);
+  const before = await cp.snapshot('b');
+  fs.rmSync(path.join(f, 'paper/only.tex'));
+  const after = await cp.snapshot('a');
+  await cp.snapshot('again');
+  const r = await cp.undo(before, after);
+  assert.equal(r.ok, true);
+  assert.equal(rd(f, 'paper/only.tex').toString(), 'o\r\n');
+});
