@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
-import { createAgentHost } from '../src/agent/runtime.mjs';
+import { createAgentHost, DEFAULT_MODEL, GUARD_MODEL } from '../src/agent/runtime.mjs';
+import { Checkpoints } from '../src/checkpoints.mjs';
 import { MODES } from '../src/agent/modes.mjs';
 import { systemPrompt } from '../src/agent/prompts.mjs';
 
@@ -14,6 +15,7 @@ import { systemPrompt } from '../src/agent/prompts.mjs';
 let server;
 let baseUrl;
 const puts = [];
+let putHold = null; // {match, gate, reached}: hold one chat PUT open until gate resolves
 before(async () => {
   process.env.ZAPISKI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-agent-cache-'));
   server = http.createServer((req, res) => {
@@ -22,6 +24,13 @@ before(async () => {
     req.on('end', () => {
       if (req.method === 'PUT' && req.url.startsWith('/api/editor/chats/')) {
         puts.push({ url: req.url, body: JSON.parse(body) });
+        if (putHold && req.url.includes(putHold.match)) {
+          const hold = putHold;
+          putHold = null;
+          hold.reached();
+          hold.gate.then(() => { res.setHeader('content-type', 'application/json'); res.end('{"ok":true}'); });
+          return;
+        }
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -48,7 +57,7 @@ function fauxModels() {
   return { faux, models };
 }
 
-async function host(folder, { mode = 'editor', judge, faux: given } = {}) {
+async function host(folder, { mode = 'editor', judge, faux: given, checkpoints } = {}) {
   const f = given ?? fauxModels();
   const events = [];
   const h = await createAgentHost({
@@ -56,6 +65,7 @@ async function host(folder, { mode = 'editor', judge, faux: given } = {}) {
     onEvent: (e) => events.push(e),
     models: f.models, provider: f.faux.provider.id,
     judge: judge ?? (async () => '{"allow": true, "reason": "fine"}'),
+    ...(checkpoints ? { checkpoints } : {}),
   });
   return { h, events, faux: f.faux };
 }
@@ -362,4 +372,198 @@ test('an edit citing a key missing from the .bib files carries a citeWarning', a
   assert.doesNotMatch(edit.citeWarning, /asseraf2019/);
   assert.match(events.find((e) => e.type === 'tool_end').output, /Unknown cite keys .*nobody1900/);
   await h.dispose();
+});
+
+
+const deferred = () => { let resolve; const promise = new Promise((r) => (resolve = r)); return { promise, resolve }; };
+const untilEvent = async (events, pred) => { while (!events.some(pred)) await new Promise((r) => setTimeout(r, 5)); };
+
+test('history is never compacted: a small context window still gets the whole earlier turn', async () => {
+  const folder = makeFolder();
+  // Window and sizes chosen so Pi Durable's default policy (reserve 16384, keep 20000 recent tokens) would summarise
+  // the first message by the third turn.
+  const faux = fauxProvider({ models: [{ id: 'scripted', contextWindow: 60000 }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const big = 'A long paragraph that must never be summarised. '.repeat(2500); // ~120 000 characters
+  let secondContext;
+  const answer = (t) => (context) => { secondContext = JSON.stringify(context.messages); return fauxAssistantMessage(t); };
+  faux.setResponses([answer('first answer'), answer('second answer'), answer('third answer'), answer('fourth answer'), answer('fifth')]);
+  const { h, events } = await host(folder, { faux: { faux, models } });
+  const putsBefore = puts.length;
+  await h.send('chat-k', { text: big, context: ctx() });
+  await h.send('chat-k', { text: 'and again ' + 'more words here. '.repeat(3000), context: ctx() });
+  await h.send('chat-k', { text: 'and once more ' + 'other words there. '.repeat(3000), context: ctx() });
+  assert.ok(secondContext.includes(big), 'the first user message reached the model whole');
+  const last = puts.slice(putsBefore).filter((p) => p.url === '/api/editor/chats/chat-k').at(-1);
+  assert.ok(!last.body.messages.some((m) => m.kind === 'pi.compaction'), 'no compaction entry');
+  assert.ok(!events.some((e) => e.type === 'error'), JSON.stringify(events.filter((e) => e.type === 'error')));
+  await h.dispose();
+});
+
+test('a context overflow is an error event naming the sizes', async () => {
+  const folder = makeFolder();
+  const f = fauxModels();
+  const overflow = () => fauxAssistantMessage('', { stopReason: 'error', errorMessage: "This model's maximum context length is 1000000 tokens. However, your messages resulted in 1200000 tokens." });
+  f.faux.setResponses([overflow, overflow, overflow, overflow, overflow]);
+  const { h, events } = await host(folder, { faux: f });
+  await h.send('chat-o', { text: 'hi', context: ctx() });
+  const err = events.find((e) => e.type === 'error');
+  assert.ok(err, JSON.stringify(events));
+  assert.match(err.message, /maximum context length/);
+  assert.match(err.message, /conversation: \d+ characters/);
+  assert.match(err.message, /context window: 1000000 tokens/);
+  assert.ok(events.some((e) => e.type === 'turn_end' && e.chatId === 'chat-o'));
+  await h.dispose();
+});
+
+test('a tool result over 50 KB and 2000 lines reaches the model whole', async () => {
+  const folder = makeFolder();
+  const content = Array.from({ length: 3000 }, (_, i) => `line ${i} ${'y'.repeat(40)}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(folder, 'big.txt'), content);
+  let seen;
+  const f = fauxModels();
+  f.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('read', { path: 'big.txt' })], { stopReason: 'toolUse' }),
+    (context) => { seen = context.messages.filter((m) => m.role === 'toolResult').map((m) => textOf(m.content)).join(''); return fauxAssistantMessage('read it'); },
+  ]);
+  const { h } = await host(folder, { faux: f });
+  await h.send('chat-big', { text: 'read big.txt', context: ctx() });
+  assert.ok(content.length > 50 * 1024);
+  assert.equal(seen, content);
+  await h.dispose();
+});
+const textOf = (c) => (Array.isArray(c) ? c.filter((x) => x.type === 'text').map((x) => x.text).join('') : String(c));
+
+test('one turn per folder: a send to another chat is queued; B\'s edit survives undoTurn(A)', async () => {
+  const folder = makeFolder();
+  fs.writeFileSync(path.join(folder, 'main.tex'), 'alpha\nmiddle 1\nmiddle 2\nmiddle 3\nmiddle 4\nomega\n');
+  const gate = deferred();
+  const f = fauxModels();
+  f.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'main.tex', oldText: 'alpha\n', newText: 'ALPHA by A\n' })], { stopReason: 'toolUse' }),
+    async () => { await gate.promise; return fauxAssistantMessage('A done'); },
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'main.tex', oldText: 'omega\n', newText: 'OMEGA by B\n' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('B done'),
+  ]);
+  const { h, events } = await host(folder, { faux: f });
+  const a = h.send('chat-A', { text: 'edit top', context: ctx() });
+  await untilEvent(events, (e) => e.type === 'edit' && e.chatId === 'chat-A');
+  const b = await h.send('chat-B', { text: 'edit bottom', context: ctx() });
+  assert.deepEqual(b, { queued: true });
+  assert.ok(events.some((e) => e.type === 'queued' && e.chatId === 'chat-B'));
+  assert.ok(!events.some((e) => e.type === 'tool_start' && e.chatId === 'chat-B'), 'B waits for A');
+  gate.resolve();
+  const turnA = await a;
+  await h.idle();
+  const endA = events.findIndex((e) => e.type === 'turn_end' && e.chatId === 'chat-A');
+  const startB = events.findIndex((e) => e.type === 'tool_start' && e.chatId === 'chat-B');
+  assert.ok(endA !== -1 && startB > endA, 'B started after A ended');
+  const endB = events.find((e) => e.type === 'turn_end' && e.chatId === 'chat-B');
+  assert.deepEqual(endB.summary.removedLines, ['omega'], 'B\'s summary holds only B\'s change');
+  const u = await h.undoTurn('chat-A', turnA.turnId);
+  assert.equal(u.ok, true, JSON.stringify(u));
+  assert.equal(fs.readFileSync(path.join(folder, 'main.tex'), 'utf8'), 'alpha\nmiddle 1\nmiddle 2\nmiddle 3\nmiddle 4\nOMEGA by B\n');
+  await h.dispose();
+});
+
+test('while a finished turn is still saving the chat, stop() cancels the queued follow-up', async () => {
+  const folder = makeFolder();
+  const gate = deferred();
+  const asked = deferred();
+  let calls = 0;
+  const f = fauxModels();
+  f.faux.setResponses([
+    async () => { calls++; asked.resolve(); await gate.promise; return fauxAssistantMessage('first'); },
+    () => { calls++; return fauxAssistantMessage('the follow-up must not run'); },
+  ]);
+  const { h, events } = await host(folder, { faux: f });
+  const first = h.send('hold-stop', { text: 'one', context: ctx() });
+  await asked.promise; // the first request is in flight
+  assert.deepEqual(await h.followUp('hold-stop', 'two', ctx()), { queued: true });
+  const held = deferred(); const reached = deferred();
+  putHold = { match: 'hold-stop', gate: held.promise, reached: reached.resolve };
+  gate.resolve();
+  await reached.promise; // turn_end emitted, PUT in flight
+  assert.ok(events.some((e) => e.type === 'turn_end'));
+  await h.stop('hold-stop');
+  held.resolve();
+  await first;
+  await h.idle();
+  assert.equal(events.filter((e) => e.type === 'turn_end').length, 1, 'the follow-up never started');
+  assert.equal(calls, 1);
+  await h.dispose();
+});
+
+test('a send while the chat is saving waits; the next turn starts only after the save', async () => {
+  const folder = makeFolder();
+  const f = fauxModels();
+  f.faux.setResponses([fauxAssistantMessage('first'), fauxAssistantMessage('second')]);
+  const { h, events } = await host(folder, { faux: f });
+  const held = deferred(); const reached = deferred();
+  putHold = { match: 'hold-send', gate: held.promise, reached: reached.resolve };
+  const first = h.send('hold-send', { text: 'one', context: ctx() });
+  await reached.promise;
+  assert.deepEqual(await h.send('hold-send', { text: 'two', context: ctx() }), { queued: true });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(f.faux.state.callCount, 1, 'second turn waits for the save');
+  held.resolve();
+  await first;
+  await h.idle();
+  const ends = events.filter((e) => e.type === 'turn_end');
+  assert.equal(ends.length, 2);
+  assert.equal(f.faux.state.callCount, 2);
+  await h.dispose();
+});
+
+test('a failing after-turn snapshot is an error event and the chat stays usable', async () => {
+  const folder = makeFolder();
+  const real = new Checkpoints(folder);
+  let failOnce = true;
+  const flaky = {
+    snapshot: (label) => (failOnce && String(label).startsWith('after turn') ? (failOnce = false, Promise.reject(new Error('disk full'))) : real.snapshot(label)),
+    diff: (...a) => real.diff(...a),
+    undo: (...a) => real.undo(...a),
+  };
+  const f = fauxModels();
+  f.faux.setResponses([fauxAssistantMessage('first'), fauxAssistantMessage('second')]);
+  const { h, events } = await host(folder, { faux: f, checkpoints: flaky });
+  const r = await h.send('chat-fail', { text: 'one', context: ctx() });
+  assert.match(r.error, /disk full/);
+  const err = events.find((e) => e.type === 'error');
+  assert.match(err.message, /disk full/);
+  const r2 = await h.send('chat-fail', { text: 'two', context: ctx() });
+  assert.ok(r2.turnId, JSON.stringify(r2));
+  assert.equal(events.filter((e) => e.type === 'turn_end').length, 1);
+  await h.dispose();
+});
+
+test('stop() while the turn is still starting cancels it before the model is called', async () => {
+  const folder = makeFolder();
+  const real = new Checkpoints(folder);
+  const slow = deferred(); const reached = deferred();
+  let first = true;
+  const gated = {
+    snapshot: async (label) => { if (first && String(label).startsWith('before turn')) { first = false; reached.resolve(); await slow.promise; } return real.snapshot(label); },
+    diff: (...a) => real.diff(...a), undo: (...a) => real.undo(...a),
+  };
+  const f = fauxModels();
+  f.faux.setResponses([fauxAssistantMessage('should not run'), fauxAssistantMessage('later')]);
+  const { h } = await host(folder, { faux: f, checkpoints: gated });
+  const t = h.send('chat-st', { text: 'one', context: ctx() });
+  await reached.promise;
+  const stopping = h.stop('chat-st');
+  slow.resolve();
+  await stopping;
+  const r = await t;
+  assert.equal(r.cancelled, true);
+  assert.equal(f.faux.state.callCount, 0);
+  const r2 = await h.send('chat-st', { text: 'two', context: ctx() });
+  assert.ok(r2.turnId);
+  await h.dispose();
+});
+
+test('the guard model is DeepSeek whatever the agent model is', () => {
+  assert.equal(GUARD_MODEL, 'deepseek/deepseek-v4.1-flash-1017');
+  assert.equal(DEFAULT_MODEL, GUARD_MODEL);
 });

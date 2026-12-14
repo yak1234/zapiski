@@ -26,6 +26,10 @@ import { checkCiteKeysInFile } from './tools-editor.mjs';
 export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 export const DEFAULT_CONTEXT_CHARS = 300000;
 export const KEY_VARIABLE = 'OPENROUTER_API_KEY';
+/** The guard's check always runs on this model, whatever model the agent uses (user decision). */
+export const GUARD_MODEL = DEFAULT_MODEL;
+// Provider wording for a request larger than the model's context window.
+const OVERFLOW = /context|too long|too many tokens|maximum.*tokens|token limit|exceed/i;
 
 const ctx = BACKGROUND_CONTEXT;
 const EDIT_TOOLS = new Set(['edit', 'write', 'insert_quote']);
@@ -87,18 +91,18 @@ export function createJudge({ models, provider = 'openrouter', model = DEFAULT_M
 /**
  * createAgentHost({folder, mode, model, baseUrl, ui, onEvent}) → AgentHost.
  * ui: {openFile, buffers?: {get,set}, compiler?, getCompileArgs?}. For tests (and other providers): models (a pi-ai
- * Models), provider (default 'openrouter'), judge (guard model call), contextChars.
+ * Models), provider (default 'openrouter'), judge (guard model call), contextChars, checkpoints (a Checkpoints).
  */
 export async function createAgentHost({
   folder, mode = 'editor', model = DEFAULT_MODEL, baseUrl, ui = {}, onEvent = () => {},
-  models: givenModels, provider = 'openrouter', judge: givenJudge, contextChars: givenChars,
+  models: givenModels, provider = 'openrouter', judge: givenJudge, contextChars: givenChars, checkpoints: givenCheckpoints,
 }) {
   const folderReal = fs.realpathSync.native(folder);
   const models = givenModels ?? (() => { const m = createModels(); m.setProvider(openrouterProvider()); return m; })();
   const modelInfo = models.getModel(provider, model);
   const contextChars = givenChars ?? (modelInfo?.contextWindow ? modelInfo.contextWindow * 3 : DEFAULT_CONTEXT_CHARS);
   const buffers = ui.buffers ?? { get: () => undefined, set: () => { throw new Error('no editor buffers in this window'); } };
-  const checkpoints = new Checkpoints(folderReal);
+  const checkpoints = givenCheckpoints ?? new Checkpoints(folderReal);
   const emit = (e) => { try { onEvent(e); } catch { /* a UI listener never breaks the turn */ } };
 
   function setupError() {
@@ -109,8 +113,10 @@ export async function createAgentHost({
     return null;
   }
 
-  // The guard's DeepSeek check: one call to the configured model, same provider.
-  const judge = givenJudge ?? createJudge({ models, provider, model, setupError });
+  // The guard's DeepSeek check: always GUARD_MODEL on OpenRouter, independent of the agent's model setting.
+  const keyError = () => (process.env[KEY_VARIABLE] ? null : `${KEY_VARIABLE} is not set. The guard check calls ${GUARD_MODEL} through OpenRouter and needs ${KEY_VARIABLE} in the environment (Doppler).`);
+  const judgeModels = provider === 'openrouter' && !givenModels ? models : (() => { const m = createModels(); m.setProvider(openrouterProvider()); return m; })();
+  const judge = givenJudge ?? createJudge({ models: judgeModels, provider: 'openrouter', model: GUARD_MODEL, setupError: keyError });
   const guard = createGuard({ folder: folderReal, judge });
 
   const toolDeps = (chat) => ({
@@ -162,7 +168,14 @@ export async function createAgentHost({
   const harness = await Harness.open(await openNodeSqliteStorage(journal), {
     models, registry,
     identity: { attribution: { name: 'Zapiski' } },
-    settings: { toolExecution: 'sequential', progress: { partialIntervalMs: 50 }, afterFailedRun: 'keep' },
+    settings: {
+      toolExecution: 'sequential',
+      progress: { partialIntervalMs: 50 },
+      afterFailedRun: 'keep',
+      // Chat history is never summarised or shortened (project rule): no compaction, in the background or at the
+      // threshold. A conversation that outgrows the model fails with an error that names the sizes.
+      compaction: { enabled: false, backgroundTokens: 0 },
+    },
   }, ctx);
 
   // ---- chats ------------------------------------------------------------------------------------------------
@@ -307,18 +320,111 @@ export async function createAgentHost({
   }
 
   // ---- turns --------------------------------------------------------------------------------------------------
+  //
+  // One turn runs at a time per host (folder): checkpoints and undo cover the whole folder, so two chats editing at
+  // once would corrupt each other's diffs. Inputs that arrive while a turn runs (a follow-up in the same chat, or a
+  // send to another chat) are queued durably in their chat's document, ordered by `seq`, and started in order when
+  // the running turn has fully finished (chat saved included).
 
-  async function startTurn(chat, text, context) {
+  let active = null; // the chat whose turn is starting, running or finishing; PUMPING while the queue is read
+  const PUMPING = { chatId: null };
+  const queue = []; // chatIds, one per queued input, in arrival order
+  let seq = 0;
+
+  async function enqueue(chat, text, context) {
+    const item = { text, context: clone(context ?? {}) ?? {}, seq: Date.now() * 1000 + (seq++ % 1000) };
+    await harness.commit(async (tx) => {
+      const d = await tx.doc(ChatDoc, chat.convId);
+      d.followUps = clone([...(d.followUps ?? []), item]);
+    }, ctx);
+    queue.push(chat.chatId);
+    emit({ type: 'queued', chatId: chat.chatId });
+    pump();
+    return { queued: true };
+  }
+
+  /** Starts a turn now when the host is idle, else queues the input. */
+  async function submitTurn(chat, text, context) {
     const err = setupError();
     if (err) {
       emit({ type: 'error', chatId: chat.chatId, message: err });
       return { turnId: null, error: err };
     }
-    chat.starting = true; // until chat.turn is set: a send meanwhile queues as a follow-up
+    if (active !== null || disposed) return enqueue(chat, text, context);
+    active = chat; // claimed synchronously: anything arriving from here on queues
+    return runWhole(chat, () => beginTurn(chat, text, context));
+  }
+
+  /** Starts the next queued input once the host is idle. */
+  async function pump() {
+    if (active !== null || disposed) return;
+    active = PUMPING;
     try {
-      return await beginTurn(chat, text, context);
-    } finally {
-      chat.starting = false;
+      while (queue.length && !disposed) {
+        const chat = await getChat(queue.shift());
+        let next = null;
+        await harness.commit(async (tx) => {
+          const d = await tx.doc(ChatDoc, chat.convId);
+          if (d.followUps?.length) {
+            next = clone(d.followUps[0]);
+            d.followUps = clone(d.followUps.slice(1));
+          }
+        }, ctx);
+        if (!next) continue; // cancelled by stop()
+        active = chat;
+        runWhole(chat, () => beginTurn(chat, next.text, next.context));
+        return;
+      }
+    } catch (e) {
+      emit({ type: 'error', chatId: null, message: `Could not start the next queued input: ${e?.message ?? e}` });
+    }
+    if (active === PUMPING) active = null;
+  }
+
+  /**
+   * The whole life of one turn while this chat holds the host: begin (or re-attach), wait, finish. Never rejects:
+   * a failure is an `error` event, and the turn is closed in the journal so the chat is usable again.
+   */
+  function runWhole(chat, begin) {
+    chat.stopRequested = false;
+    chat.finishing = false;
+    const p = (async () => {
+      try {
+        if (begin) {
+          const started = await begin();
+          if (started?.cancelled) return started;
+        }
+        return await awaitAndFinish(chat);
+      } catch (e) {
+        if (disposed) return { turnId: chat.turn?.turnId ?? null, interrupted: true };
+        const message = e?.message ?? String(e);
+        emit({ type: 'error', chatId: chat.chatId, message: `The turn could not finish: ${message}` });
+        await closeFailedTurn(chat, message);
+        return { turnId: null, error: message };
+      } finally {
+        if (active === chat) active = null;
+        if (!disposed) pump();
+      }
+    })();
+    chat.running = p;
+    p.finally(() => { if (chat.running === p) chat.running = null; }).catch(() => {});
+    return p;
+  }
+
+  async function closeFailedTurn(chat, message) {
+    const t = chat.turn;
+    chat.turn = null;
+    chat.lock = null;
+    chat.userMessage = '';
+    if (!t) return;
+    try {
+      await harness.commit(async (tx) => {
+        const d = await tx.doc(ChatDoc, chat.convId);
+        d.turns[t.turnId] = clone({ before: t.before, after: null, edits: t.edits, failed: message });
+        d.active = null;
+      }, ctx);
+    } catch (e) {
+      emit({ type: 'error', chatId: chat.chatId, message: `Could not record the failed turn ${t.turnId}: ${e?.message ?? e}` });
     }
   }
 
@@ -327,6 +433,7 @@ export async function createAgentHost({
     const c = clone(context ?? {}) ?? {};
     if (c.activeFile) c.activeFile = resolvePath(c.activeFile).rel;
     const turnBefore = await checkpoints.snapshot(`before turn ${turnId}`);
+    if (chat.stopRequested) return { turnId: null, cancelled: true };
     const turn = { turnId, before: turnBefore, userMessage: text, context: c, prevSnap: {}, edits: [], submissionId: null };
     const draft = {
       type: 'input', content: userContent(text, c), requestId: turnId,
@@ -340,33 +447,36 @@ export async function createAgentHost({
     chat.turn = turn;
     chat.lock = lockFromContext(lockContext(c));
     chat.userMessage = text;
-    chat.starting = false;
-    return runTurn(chat);
+    if (chat.stopRequested) await abortChat(chat); // stop() came while the input was being admitted
+    return { turnId };
   }
 
-  function runTurn(chat) {
-    const turnId = chat.turn.turnId;
-    const p = (async () => {
-      let settled;
-      try {
-        const sub = await harness.submission(chat.turn.submissionId, ctx);
-        if (!sub) throw new Error(`submission ${chat.turn.submissionId} of turn ${turnId} is missing from the journal`);
-        settled = await sub.wait(ctx);
-      } catch (e) {
-        if (disposed) return { turnId, interrupted: true };
-        emit({ type: 'error', chatId: chat.chatId, message: e?.message ?? String(e) });
-        settled = null;
-      }
-      if (settled && settled.status === 'unanswered' && settled.reason !== 'aborted') {
-        const detail = settled.detail === undefined ? '' : `: ${typeof settled.detail === 'string' ? settled.detail : JSON.stringify(settled.detail)}`;
-        emit({ type: 'error', chatId: chat.chatId, message: `The model run ended without an answer (${settled.reason})${detail}` });
-      }
-      if (disposed) return { turnId, interrupted: true };
-      return finishTurn(chat);
-    })();
-    chat.running = p;
-    p.finally(() => { if (chat.running === p) chat.running = null; }).catch(() => {});
-    return p;
+  async function sizesNote(chat) {
+    try {
+      const view = await chat.conv.context(ctx);
+      const chars = JSON.stringify(view.messages).length;
+      const win = models.getModel(provider, model)?.contextWindow;
+      return ` (conversation: ${chars} characters, about ${Math.ceil(chars / 3)} tokens; ${model} context window: ${win ?? 'unknown'} tokens). History is never summarised or shortened; start a new chat to continue.`;
+    } catch (e) {
+      return ` (could not measure the conversation: ${e?.message ?? e})`;
+    }
+  }
+
+  async function awaitAndFinish(chat) {
+    const t = chat.turn;
+    const sub = await harness.submission(t.submissionId, ctx);
+    if (!sub) throw new Error(`submission ${t.submissionId} of turn ${t.turnId} is missing from the journal`);
+    const settled = await sub.wait(ctx);
+    if (disposed) return { turnId: t.turnId, interrupted: true };
+    if (settled.status === 'unanswered' && settled.reason !== 'aborted') {
+      const detail = settled.detail === undefined ? '' : `: ${typeof settled.detail === 'string' ? settled.detail : JSON.stringify(settled.detail)}`;
+      const overflow = settled.reason === 'model_error' && OVERFLOW.test(detail);
+      emit({
+        type: 'error', chatId: chat.chatId,
+        message: `The model run ended without an answer (${settled.reason})${detail}${overflow ? await sizesNote(chat) : ''}`,
+      });
+    }
+    return finishTurn(chat);
   }
 
   async function finishTurn(chat) {
@@ -391,29 +501,26 @@ export async function createAgentHost({
       removedLines.push(...removedLinesOf(e.patch));
     }
     const summary = { files, added, removed, removedLines };
-    let next = null;
     await harness.commit(async (tx) => {
       await chat.conv.admit(tx, { type: 'write', entry: { kind: 'zapiski.turn_end', data: clone({ turnId: t.turnId, summary }) } });
       const d = await tx.doc(ChatDoc, chat.convId);
       d.turns[t.turnId] = clone({ before: t.before, after: afterId, edits: t.edits });
       d.active = null;
-      if (d.followUps.length) {
-        next = clone(d.followUps[0]);
-        d.followUps = clone(d.followUps.slice(1));
-      }
     }, ctx);
     chat.turn = null;
     chat.lock = null;
     chat.userMessage = '';
+    chat.finishing = true; // the turn is over; only the chat save remains
     emit({ type: 'turn_end', chatId: chat.chatId, turnId: t.turnId, summary });
-    await saveChat(chat);
-    if (next && !disposed) {
-      // The follow-up is its own turn; this turn's caller gets this turn's result.
-      const np = startTurn(chat, next.text, next.context).catch((e) => emit({ type: 'error', chatId: chat.chatId, message: e?.message ?? String(e) }));
-      chat.running = np;
-      np.finally(() => { if (chat.running === np) chat.running = null; });
-    }
+    await saveChat(chat); // still holding the host: inputs arriving now queue
     return { turnId: t.turnId, summary };
+  }
+
+  async function abortChat(chat) {
+    const aborting = chat.conv.abort(ctx);
+    killProcesses(chat);
+    await aborting;
+    killProcesses(chat);
   }
 
   async function transcript(chat) {
@@ -498,14 +605,12 @@ export async function createAgentHost({
     toolNames: prototype.map((t) => t.name),
 
     async send(chatId, { text, context } = {}) {
-      const chat = await getChat(chatId);
-      if (chat.turn || chat.starting) return this.followUp(chatId, text, context);
-      return startTurn(chat, text, context);
+      return submitTurn(await getChat(chatId), text, context);
     },
 
     async steer(chatId, text) {
       const chat = await getChat(chatId);
-      if (!chat.turn) return this.send(chatId, { text, context: {} });
+      if (active !== chat || !chat.turn) return submitTurn(chat, text, chat.turn?.context ?? {});
       chat.userMessage = `${chat.userMessage}\n\n${text}`; // the guard counts steers as the author's consent too
       chat.turn.userMessage = chat.userMessage;
       try {
@@ -518,30 +623,25 @@ export async function createAgentHost({
         }, ctx);
         return { steered: true, turnId: chat.turn.turnId };
       } catch (e) {
-        if (e instanceof ConversationIdle || e?.name === 'ConversationIdle') return this.followUp(chatId, text, chat.turn?.context ?? {});
+        if (e instanceof ConversationIdle || e?.name === 'ConversationIdle') return enqueue(chat, text, chat.turn?.context ?? {});
         throw e;
       }
     },
 
     async followUp(chatId, text, context = {}) {
-      const chat = await getChat(chatId);
-      if (!chat.turn && !chat.starting) return startTurn(chat, text, context);
-      await harness.commit(async (tx) => {
-        const d = await tx.doc(ChatDoc, chat.convId);
-        d.followUps = clone([...(d.followUps ?? []), { text, context }]);
-      }, ctx);
-      return { queued: true };
+      return submitTurn(await getChat(chatId), text, context);
     },
 
     async stop(chatId) {
       const chat = chats.get(chatId);
       if (!chat) return;
+      // Queued inputs of this chat are cancelled, including one the queue has taken but not started yet.
+      for (let i = queue.length - 1; i >= 0; i--) if (queue[i] === chatId) queue.splice(i, 1);
       await harness.commit(async (tx) => { (await tx.doc(ChatDoc, chat.convId)).followUps = []; }, ctx);
-      if (!chat.turn) return;
-      const aborting = chat.conv.abort(ctx);
+      if (active !== chat || chat.finishing) return; // nothing left to stop while the chat is only being saved
+      chat.stopRequested = true;
       killProcesses(chat);
-      await aborting;
-      killProcesses(chat);
+      if (chat.turn) await abortChat(chat);
       if (chat.running) await chat.running.catch(() => {});
     },
 
@@ -558,6 +658,7 @@ export async function createAgentHost({
       const state = await harness.snapshot(ChatDoc, chat.convId, ctx);
       const t = state?.turns?.[turnId];
       if (!t) throw new Error(state?.active?.turnId === turnId ? `turn ${turnId} is still running` : `no turn ${turnId} in chat ${chatId}`);
+      if (!t.after) throw new Error(`turn ${turnId} did not finish (${t.failed}); undo its edits one by one`);
       const r = await checkpoints.undo(t.before, t.after);
       const conflicts = [...r.conflicts];
       for (const e of [...(t.edits ?? [])].reverse()) {
@@ -571,35 +672,30 @@ export async function createAgentHost({
     async resumePending() {
       const map = (await harness.snapshot(ChatsDoc, ctx))?.chats ?? {};
       const pending = [];
-      const queued = []; // a quit between a turn's end and its queued follow-up's start
+      const items = []; // queued inputs left by a quit, as [seq, chatId]
       for (const [chatId, convId] of Object.entries(map)) {
         const state = await harness.snapshot(ChatDoc, convId, ctx);
         if (chats.get(chatId)?.running) continue;
         if (state?.active?.submissionId !== undefined && state.active.submissionId !== null) pending.push(chatId);
-        else if (state?.followUps?.length) queued.push(chatId);
+        if (!queue.includes(chatId)) for (const f of state?.followUps ?? []) items.push([f.seq ?? 0, chatId]);
       }
-      if (!pending.length && !queued.length) return [];
+      const queuedIds = [...new Set(items.map(([, id]) => id))].filter((id) => !pending.includes(id));
+      if (!pending.length && !items.length) return [];
       const err = setupError();
       if (err) {
-        for (const chatId of [...pending, ...queued]) emit({ type: 'error', chatId, message: err });
+        for (const chatId of [...pending, ...queuedIds]) emit({ type: 'error', chatId, message: err });
         return [];
       }
-      for (const chatId of pending) runTurn(await getChat(chatId));
-      harness.resume();
-      for (const chatId of queued) {
+      // One turn per host is the rule, so at most one turn can have been running when the process went away.
+      for (const chatId of pending) {
         const chat = await getChat(chatId);
-        let next = null;
-        await harness.commit(async (tx) => {
-          const d = await tx.doc(ChatDoc, chat.convId);
-          if (d.followUps.length) { next = clone(d.followUps[0]); d.followUps = clone(d.followUps.slice(1)); }
-        }, ctx);
-        if (next) {
-          const np = startTurn(chat, next.text, next.context).catch((e) => emit({ type: 'error', chatId, message: e?.message ?? String(e) }));
-          chat.running = np;
-          np.finally(() => { if (chat.running === np) chat.running = null; });
-        }
+        active = chat;
+        runWhole(chat, null);
       }
-      return [...pending, ...queued];
+      harness.resume();
+      for (const [, chatId] of items.sort((x, y) => x[0] - y[0])) queue.push(chatId);
+      pump();
+      return [...pending, ...queuedIds];
     },
 
     /** Resolves when no chat has a turn running (follow-ups included). */
@@ -607,7 +703,8 @@ export async function createAgentHost({
       for (;;) {
         await new Promise((r) => setTimeout(r, 0));
         const running = [...chats.values()].map((c) => c.running).filter(Boolean);
-        if (!running.length) return;
+        if (!running.length && active === null && !queue.length) return;
+        if (!running.length) { await new Promise((r) => setTimeout(r, 10)); continue; }
         await Promise.allSettled(running);
       }
     },
