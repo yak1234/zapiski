@@ -1,11 +1,12 @@
-// A mode fixes the agent's tool set: editor = folder + Zapiski + editor + Word (.docx) tools; ask = Zapiski tools only.
+// A mode fixes the agent's tool set: editor = folder + Zapiski + editor + Word (.docx) tools + pandoc tools; ask = Zapiski tools only.
 import { folderTools } from './tools-folder.mjs';
 import { zapiskiTools } from './tools-zapiski.mjs';
 import { editorTools } from './tools-editor.mjs';
 import { docxTools } from './tools-docx.mjs';
+import { convertTools } from './tools-convert.mjs';
 
 export const MODES = {
-  editor: { folderTools, zapiskiTools, editorTools, docxTools },
+  editor: { folderTools, zapiskiTools, editorTools, docxTools, convertTools },
   ask: { zapiskiTools },
 };
 
@@ -34,6 +35,12 @@ export function buildModeTools(mode, deps) {
     tools.push(...m.docxTools({
       bridge: deps.ui?.docx, guard: deps.guard, onEdit: deps.onEdit, onAuthorSave: deps.onAuthorSave, getLock: deps.getLock,
       getUserMessage: deps.getUserMessage, contextChars: deps.contextChars,
+    }));
+  }
+  if (m.convertTools) {
+    tools.push(...m.convertTools({
+      folder: deps.folder, guard: deps.guard, onEdit: deps.onEdit, getLock: deps.getLock, getUserMessage: deps.getUserMessage,
+      contextChars: deps.contextChars,
     }));
   }
   return tools;

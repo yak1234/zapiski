@@ -863,6 +863,19 @@ async function loadTree() {
   }
 }
 
+// Tree context menu: pandoc conversion next to the file; errors shown as pandoc/the bridge worded them.
+async function convertFile(p, to) {
+  status(`Converting ${p} to ${to}...`);
+  try {
+    const { outPath } = await api.convert(p, to);
+    await loadTree();
+    await openFile(outPath);
+    status(`Converted ${p} to ${outPath}`);
+  } catch (e) {
+    showError(`Could not convert ${p} to ${to}`, e);
+  }
+}
+
 function scheduleTree() { clearTimeout(treeTimer); treeTimer = setTimeout(loadTree, 300); }
 
 async function loadMainFile() {
@@ -954,7 +967,7 @@ async function start() {
   buildLayout(folderName);
   $('#folder-name').title = api.folder;
 
-  tree = new FileTree($('#tree'), { onOpen: openFileShowingErrors });
+  tree = new FileTree($('#tree'), { onOpen: openFileShowingErrors, onConvert: convertFile });
   editor = createEditor({
     parent: $('#editor-host'),
     onChange: onEditorChange,

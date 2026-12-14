@@ -22,9 +22,35 @@ export function buildTree(entries) {
 }
 
 export class FileTree {
-  constructor(container, { onOpen }) {
+  constructor(container, { onOpen, onConvert }) {
     this.el = container;
     this.onOpen = onOpen;
+    this.onConvert = onConvert;
+    // Right-click on a .md / .tex / .docx file: "Convert to ..." (pandoc) into the other two formats.
+    this.el.addEventListener('contextmenu', (e) => {
+      const row = e.target.closest('[data-path]');
+      this.closeMenu();
+      if (!row || row.dataset.dir === '1' || !this.onConvert) return;
+      const m = /\.(md|tex|docx)$/i.exec(row.dataset.path);
+      if (!m) return;
+      e.preventDefault();
+      const p = row.dataset.path;
+      const menu = document.createElement('div');
+      menu.className = 'tree-menu';
+      menu.style.left = `${e.clientX}px`;
+      menu.style.top = `${e.clientY}px`;
+      for (const to of ['md', 'tex', 'docx'].filter((x) => x !== m[1].toLowerCase())) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = `Convert to ${to}`;
+        b.addEventListener('click', () => { this.closeMenu(); this.onConvert(p, to); });
+        menu.append(b);
+      }
+      document.body.append(menu);
+      this.menu = menu;
+      const away = (ev) => { if (!menu.contains(ev.target)) { this.closeMenu(); document.removeEventListener('mousedown', away, true); } };
+      document.addEventListener('mousedown', away, true);
+    });
     this.nodes = [];
     this.expanded = new Set();
     this.mainFile = null;
@@ -42,6 +68,8 @@ export class FileTree {
       }
     });
   }
+
+  closeMenu() { this.menu?.remove(); this.menu = null; }
 
   setEntries(entries) { this.nodes = buildTree(entries); this.render(); }
   setMainFile(p) { this.mainFile = p; this.render(); }

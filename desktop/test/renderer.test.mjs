@@ -19,8 +19,8 @@ async function bundle() {
   return r.outputFiles[0].text;
 }
 
-function fakeBridge(files, { bibError = null, recovery = {} } = {}) {
-  const calls = { updateBuffer: [], writeFile: [], recoverySave: [], recoveryClear: [], settingsSet: [] };
+function fakeBridge(files, { bibError = null, recovery = {}, convertError = null } = {}) {
+  const calls = { convert: [], updateBuffer: [], writeFile: [], recoverySave: [], recoveryClear: [], settingsSet: [] };
   const handlers = {};
   const rec = { ...recovery };
   let settings = {};
@@ -44,6 +44,13 @@ function fakeBridge(files, { bibError = null, recovery = {} } = {}) {
     onBufferSet: (cb) => { handlers.bufferSet = cb; return () => {}; },
     onOpenFile: (cb) => { handlers.openFile = cb; return () => {}; },
     onDocxRequest: (cb) => { handlers.docx = cb; return () => {}; },
+    convert: async (p, to) => {
+      calls.convert.push([p, to]);
+      if (convertError) throw new Error(convertError);
+      const out = p.replace(/\.[^.]+$/, `.${to}`);
+      files[out] = 'converted';
+      return { outPath: out };
+    },
     compile: async () => ({ ok: true, cancelled: false, pdfPath: null, pdf: null, problems: [], log: '', ms: 1, source: 'editor' }),
     onCompile: () => () => {},
     onAgentEvent: () => () => {}, // the agent panel is tested in agent-panel.test.mjs
@@ -294,4 +301,25 @@ test('renderer: saving with an open conflict bar does not write; it asks to sett
   r.window.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 's', metaKey: true }));
   await wait(50);
   assert.deepEqual(r.calls.writeFile.at(-1), ['notes.md', 'MINE # Notes\n']);
+});
+
+test('renderer: right-click a file offers Convert to; success opens the new file in a tab', async () => {
+  const r = await boot(FILES());
+  r.$('[data-path="notes.md"]').dispatchEvent(new r.window.MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 }));
+  const items = r.$$('.tree-menu button').map((b) => b.textContent);
+  assert.deepEqual(items, ['Convert to tex', 'Convert to docx']);
+  r.click(r.$$('.tree-menu button')[0]);
+  await wait(100);
+  assert.deepEqual(r.calls.convert, [['notes.md', 'tex']]);
+  assert.equal(r.$('.tree-menu'), null);
+  assert.deepEqual(r.$$('.tab').map((t) => t.title), ['notes.tex']);
+});
+
+test('renderer: a failed conversion shows the error verbatim and opens nothing', async () => {
+  const r = await boot(FILES(), { convertError: 'notes.tex already exists; not overwriting it.' });
+  r.$('[data-path="notes.md"]').dispatchEvent(new r.window.MouseEvent('contextmenu', { bubbles: true }));
+  r.click(r.$$('.tree-menu button')[0]);
+  await wait(100);
+  assert.match(r.window.document.body.textContent, /notes\.tex already exists; not overwriting it\./);
+  assert.deepEqual(r.$$('.tab').map((t) => t.title), []);
 });
