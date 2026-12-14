@@ -1,2 +1,568 @@
-// Editor window renderer entry (placeholder; filled in by later tasks).
-export {};
+// Editor window renderer. Sandboxed (no Node): every file, setting and agent call goes through
+// window.zapiskiEditor (preload.js). This file wires the file tree, the tabs (TabState + CodeMirror), saving,
+// the disk watcher, the agent's buffer edits and crash recovery. The PDF pane (Task 13), agent panel (Task 14),
+// Markdown preview (Task 15) and git bar (Task 18) get their own empty containers here.
+import { BIB_EXT, createEditor, extOf } from './codemirror.js';
+import { TabState } from './tabs.js';
+import { FileTree } from './tree.js';
+
+const api = window.zapiskiEditor;
+
+// Files that are not text (opened elsewhere or not at all); everything else is read as UTF-8 text.
+const BINARY_EXT = new Set([
+  'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'eps', 'svgz',
+  'docx', 'doc', 'odt', 'xlsx', 'xls', 'pptx', 'ppt', 'zip', 'gz', 'tgz', 'bz2', 'xz', '7z',
+  'dvi', 'xdv', 'synctex', 'woff', 'woff2', 'ttf', 'otf', 'mp3', 'mp4', 'mov', 'wav', 'sqlite', 'db',
+]);
+
+const BUFFER_DELAY_MS = 300; // dirty text → main process (agent, compile)
+const RECOVERY_EVERY_MS = 5000;
+const AUTOSAVE_DELAY_MS = 1000;
+const RECHECK_DELAY_MS = 150;
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, props = {}, ...children) => {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...children);
+  return n;
+};
+const basename = (p) => p.split('/').pop();
+const msg = (e) => String((e && e.message) || e);
+
+// ---- layout ---------------------------------------------------------------------------------------------------
+
+function buildLayout(folderName) {
+  document.body.innerHTML = `
+    <header class="top"><span class="brand">Zapiski</span><span class="folder" id="folder-name"></span></header>
+    <div class="body">
+      <aside class="side" id="side">
+        <div class="label">FILES</div>
+        <div class="tree" id="tree" role="tree"></div>
+        <div class="label">PROBLEMS</div>
+        <div class="problems" id="problems-pane" data-empty="Problems from the last compile appear here."></div>
+      </aside>
+      <section class="middle" id="middle">
+        <div class="editor-col" id="editor-col">
+          <div class="tabbar" id="tabbar" role="tablist"></div>
+          <div class="tab-notice" id="tab-notice" hidden></div>
+          <div class="editor-area">
+            <div class="editor-host" id="editor-host"></div>
+            <div class="editor-empty" id="editor-empty">Open a file from the list on the left.</div>
+            <div class="md-preview" id="md-preview" hidden></div>
+          </div>
+        </div>
+        <div class="pdf-pane" id="pdf-pane" data-empty="PDF preview"></div>
+      </section>
+      <aside class="agent-panel" id="agent-panel" data-empty="Agent"></aside>
+    </div>
+    <footer class="status">
+      <div class="git-bar" id="git-bar"></div>
+      <span class="status-msg" id="status-msg"></span>
+      <span class="grow"></span>
+      <button type="button" class="bib-status" id="bib-status" hidden></button>
+      <label class="autosave"><input type="checkbox" id="autosave"> Autosave</label>
+      <span class="cursor-pos mono" id="cursor-pos"></span>
+    </footer>
+    <div class="notices" id="notices" aria-live="polite"></div>`;
+  $('#folder-name').textContent = folderName;
+  document.title = `${folderName} — Zapiski`;
+}
+
+// ---- notices: errors and offers, shown whole, dismissed by the user -------------------------------------------
+
+function notice({ title, body = '', kind = 'info', actions = [] }) {
+  const box = el('div', { className: `notice ${kind}` });
+  const close = () => box.remove();
+  const head = el('div', { className: 'notice-head' }, el('strong', { textContent: title }));
+  head.append(el('button', { type: 'button', className: 'x', title: 'Dismiss', textContent: '×', onclick: close }));
+  box.append(head);
+  if (body) box.append(el('pre', { className: 'notice-body', textContent: body }));
+  if (actions.length) {
+    const row = el('div', { className: 'notice-actions' });
+    for (const a of actions) {
+      row.append(el('button', {
+        type: 'button', className: 'btn small' + (a.primary ? ' dark' : ''), textContent: a.label,
+        onclick: async () => { try { await a.run(); close(); } catch (e) { showError(`${a.label} failed`, e); } },
+      }));
+    }
+    box.append(row);
+  }
+  $('#notices').append(box);
+  return { close };
+}
+
+function showError(title, e) {
+  console.error(title, e);
+  return notice({ title, body: msg(e), kind: 'bad' });
+}
+
+let statusTimer = null;
+function status(text) {
+  const s = $('#status-msg');
+  s.textContent = text;
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => { if (s.textContent === text) s.textContent = ''; }, 4000);
+}
+
+// ---- state ----------------------------------------------------------------------------------------------------
+
+const tabs = new TabState();
+const order = []; // open tab paths in tab-bar order
+const deleted = new Set(); // open tabs whose file disappeared from disk
+const lastSent = new Map(); // path → disk-form text main holds for the agent (absent: none)
+const lastRecovered = new Map(); // path → text last written to the recovery file
+let active = null;
+let settings = {};
+let bibKeys = [];
+let tree;
+let editor;
+
+const bufferTimers = new Map();
+const recheckTimers = new Map();
+let autosaveTimer = null;
+let treeTimer = null;
+let bibTimer = null;
+
+// ---- reading files --------------------------------------------------------------------------------------------
+
+// UTF-8 only, checked: a file that is not valid UTF-8 is refused rather than opened (saving would damage it).
+// The byte-order mark, if any, is kept in the text so it is written back.
+async function readText(p) {
+  const bytes = await api.readFileBytes(p);
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch (e) {
+    throw new Error(`${p} is not valid UTF-8 text (${msg(e)}). It was not opened, so saving cannot damage it.`);
+  }
+}
+
+const isMissing = (e) => /ENOENT|no such file/i.test(msg(e));
+
+// ---- buffers for the agent and recovery -----------------------------------------------------------------------
+
+function sendBuffer(p) {
+  clearTimeout(bufferTimers.get(p));
+  bufferTimers.delete(p);
+  const text = tabs.has(p) && tabs.isDirty(p) ? tabs.buffer(p) : null;
+  if (text === null && !lastSent.has(p)) return;
+  if (text !== null && lastSent.get(p) === text) return;
+  if (text === null) lastSent.delete(p); else lastSent.set(p, text);
+  api.updateBuffer(p, text).catch((e) => showError(`Could not pass the unsaved text of ${p} to the agent`, e));
+}
+
+function scheduleBuffer(p) {
+  clearTimeout(bufferTimers.get(p));
+  bufferTimers.set(p, setTimeout(() => sendBuffer(p), BUFFER_DELAY_MS));
+}
+
+function flushBuffers() { for (const p of [...bufferTimers.keys()]) sendBuffer(p); }
+
+function writeRecovery(p) {
+  const text = tabs.buffer(p);
+  if (lastRecovered.get(p) === text) return;
+  lastRecovered.set(p, text);
+  api.recoverySave(p, text).catch((e) => {
+    lastRecovered.delete(p);
+    showError(`Could not write the recovery copy of ${p}`, e);
+  });
+}
+
+function clearRecoveryFor(p) {
+  if (!lastRecovered.has(p)) return;
+  lastRecovered.delete(p);
+  api.recoveryClear(p).catch((e) => showError(`Could not remove the recovery copy of ${p}`, e));
+}
+
+function recoveryTick() {
+  for (const p of tabs.paths()) {
+    if (tabs.isDirty(p)) writeRecovery(p); else clearRecoveryFor(p);
+  }
+}
+
+// A tab became clean (saved, reloaded, closed): main and the recovery file forget its buffer.
+function forgetBuffer(p) {
+  sendBuffer(p);
+  clearRecoveryFor(p);
+}
+
+// ---- rendering ------------------------------------------------------------------------------------------------
+
+function renderTabs() {
+  const bar = $('#tabbar');
+  bar.replaceChildren(...order.map((p) => {
+    const dirty = tabs.isDirty(p);
+    const t = el('div', { className: 'tab' + (p === active ? ' on' : '') + (dirty ? ' dirty' : ''), title: p, role: 'tab' });
+    t.dataset.path = p;
+    t.append(el('span', { className: 'tab-name', textContent: basename(p) }));
+    t.append(el('button', {
+      type: 'button', className: 'tab-close', title: dirty ? 'Unsaved changes — close' : 'Close',
+      textContent: dirty ? '●' : '×',
+      onclick: (e) => { e.stopPropagation(); closeTab(p); },
+    }));
+    t.addEventListener('click', () => activate(p));
+    t.addEventListener('auxclick', (e) => { if (e.button === 1) closeTab(p); });
+    return t;
+  }));
+  tree.setDirty(tabs.paths().filter((p) => tabs.isDirty(p)));
+  $('#editor-empty').hidden = !!active;
+  $('#editor-host').hidden = !active;
+}
+
+function renderNotice() {
+  const bar = $('#tab-notice');
+  bar.replaceChildren();
+  bar.hidden = true;
+  if (!active) return;
+  const p = active;
+  const button = (label, run, primary) => el('button', {
+    type: 'button', className: 'btn small' + (primary ? ' dark' : ''), textContent: label,
+    onclick: () => { try { run(); } catch (e) { showError(`${label} failed`, e); } },
+  });
+  if (deleted.has(p)) {
+    bar.append(
+      el('span', { className: 'grow', textContent: `${p} was deleted on disk. The text is still here.` }),
+      button('Save to recreate it', () => save(p), true),
+      button('Close tab', () => closeTab(p, { force: true })),
+    );
+    bar.hidden = false;
+    return;
+  }
+  const c = tabs.conflict(p);
+  if (!c) return;
+  if (c.kind === 'disk') {
+    bar.append(
+      el('span', { className: 'grow', textContent: `${p} changed on disk while you had unsaved changes.` }),
+      button('Reload', () => resolveConflict(p, 'reload'), true),
+      button('Keep mine', () => resolveConflict(p, 'mine')),
+    );
+  } else {
+    bar.append(
+      el('span', { className: 'grow', textContent: `The agent edited ${p} while you were typing; your text is unchanged.` }),
+      button("Use the agent's version", () => resolveConflict(p, 'reload'), true),
+      button('Keep mine', () => resolveConflict(p, 'mine')),
+    );
+  }
+  bar.hidden = false;
+}
+
+function resolveConflict(p, how) {
+  const kind = tabs.conflict(p)?.kind;
+  if (how === 'reload') tabs.reload(p); else tabs.keepMine(p);
+  editor.setText(p, tabs.text(p));
+  if (!tabs.isDirty(p)) forgetBuffer(p);
+  else {
+    // After an agent conflict main may hold the agent's text; make it match what the tab now shows.
+    if (kind === 'agent') lastSent.delete(p);
+    sendBuffer(p);
+    writeRecovery(p);
+  }
+  renderTabs();
+  renderNotice();
+}
+
+// ---- tabs -----------------------------------------------------------------------------------------------------
+
+async function openFile(p) {
+  if (tabs.has(p)) { activate(p); return; }
+  const ext = extOf(p);
+  if (BINARY_EXT.has(ext)) {
+    notice({ title: `${basename(p)} is not a text file`, body: `${p}\nThe editor window has no viewer for .${ext} files yet.` });
+    return;
+  }
+  const text = await readText(p);
+  if (tabs.has(p)) { activate(p); return; } // opened meanwhile
+  tabs.open(p, text);
+  editor.open(p, tabs.text(p));
+  order.push(p);
+  activate(p);
+}
+
+function openFileShowingErrors(p) {
+  return openFile(p).catch((e) => showError(`Could not open ${p}`, e));
+}
+
+function activate(p) {
+  active = p;
+  editor.show(p);
+  tree.setActive(p);
+  renderTabs();
+  renderNotice();
+  editor.focus();
+}
+
+function closeTab(p, { force = false } = {}) {
+  if (!tabs.has(p)) return;
+  if (!force && tabs.isDirty(p) && !window.confirm(`${p} has unsaved changes. Close it and discard them?`)) return;
+  tabs.close(p);
+  editor.close(p);
+  deleted.delete(p);
+  order.splice(order.indexOf(p), 1);
+  forgetBuffer(p);
+  if (active === p) {
+    active = null;
+    const next = order.at(-1);
+    if (next) activate(next);
+    else { tree.setActive(null); $('#cursor-pos').textContent = ''; }
+  }
+  renderTabs();
+  renderNotice();
+}
+
+function onEditorChange(p, text) {
+  if (!tabs.has(p)) return;
+  const wasDirty = tabs.isDirty(p);
+  tabs.edit(p, text);
+  const dirty = tabs.isDirty(p);
+  if (dirty !== wasDirty) renderTabs();
+  scheduleBuffer(p);
+  if (!dirty) clearRecoveryFor(p);
+  if (settings.autosave) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(autosaveAll, AUTOSAVE_DELAY_MS);
+  }
+}
+
+// ---- saving ---------------------------------------------------------------------------------------------------
+
+async function save(p) {
+  if (!p || !tabs.has(p)) return;
+  if (!tabs.isDirty(p) && !deleted.has(p)) { status(`${basename(p)}: no changes to save`); return; }
+  const text = tabs.save(p);
+  renderTabs();
+  try {
+    await api.writeFile(p, text);
+  } catch (e) {
+    tabs.revertSave(p);
+    renderTabs();
+    showError(`Could not save ${p}`, e);
+    return;
+  }
+  deleted.delete(p);
+  forgetBuffer(p);
+  renderTabs();
+  renderNotice();
+  status(`Saved ${p}`);
+}
+
+function autosaveAll() {
+  for (const p of tabs.paths()) {
+    // A tab waiting on a conflict or deleted on disk is left for the user to decide.
+    if (tabs.isDirty(p) && !tabs.conflict(p) && !deleted.has(p)) save(p);
+  }
+}
+
+// ---- disk watcher ---------------------------------------------------------------------------------------------
+
+async function recheck(p) {
+  if (!tabs.has(p)) return;
+  let text;
+  try {
+    text = await readText(p);
+  } catch (e) {
+    if (isMissing(e)) { deleted.add(p); renderNotice(); return; }
+    showError(`Could not re-read ${p} after it changed on disk`, e);
+    return;
+  }
+  if (!tabs.has(p)) return;
+  deleted.delete(p);
+  const r = tabs.diskChanged(p, text);
+  if (r === 'reloaded') {
+    editor.setText(p, tabs.text(p));
+    forgetBuffer(p);
+    status(`Reloaded ${p} (changed on disk)`);
+  }
+  renderTabs();
+  renderNotice();
+}
+
+function scheduleRecheck(p) {
+  clearTimeout(recheckTimers.get(p));
+  recheckTimers.set(p, setTimeout(() => { recheckTimers.delete(p); recheck(p); }, RECHECK_DELAY_MS));
+}
+
+function onWatch(ev) {
+  if (ev.event === 'error') { showError('The folder watcher stopped working', ev.message ?? 'unknown error'); return; }
+  const p = ev.path;
+  if (p === null) {
+    for (const q of tabs.paths()) scheduleRecheck(q);
+    scheduleTree();
+    scheduleBib();
+    return;
+  }
+  if (tabs.has(p)) scheduleRecheck(p);
+  if (BIB_EXT.includes(extOf(p))) scheduleBib();
+  if (ev.event === 'rename') scheduleTree();
+}
+
+// ---- agent ----------------------------------------------------------------------------------------------------
+
+// The agent edited a dirty buffer: main already holds `text`; the tab takes it unless the user typed since main
+// last got the buffer (then the tab keeps the user's text and shows a bar to choose).
+function onBufferSet({ path: p, text }) {
+  if (!tabs.has(p)) {
+    showError(`The agent edited the unsaved text of ${p}, which is not open`, 'Open the file to see its saved version; the agent holds its edit.');
+    return;
+  }
+  const oldText = lastSent.has(p) ? lastSent.get(p) : tabs.buffer(p);
+  const r = tabs.applyAgentEdit(p, oldText, text);
+  lastSent.set(p, text);
+  if (r === 'applied') {
+    clearTimeout(bufferTimers.get(p));
+    bufferTimers.delete(p);
+    editor.setText(p, tabs.text(p));
+    if (tabs.isDirty(p)) writeRecovery(p); else forgetBuffer(p);
+  }
+  renderTabs();
+  renderNotice();
+}
+
+async function onOpenFile({ path: p, line }) {
+  await openFile(p);
+  if (line) editor.gotoLine(p, line);
+}
+
+// ---- tree, main file, bib keys --------------------------------------------------------------------------------
+
+async function loadTree() {
+  try {
+    tree.setEntries(await api.listTree());
+  } catch (e) {
+    showError('Could not list the folder', e);
+  }
+}
+
+function scheduleTree() { clearTimeout(treeTimer); treeTimer = setTimeout(loadTree, 300); }
+
+async function loadMainFile() {
+  if (settings.mainFile) { tree.setMainFile(settings.mainFile); return; }
+  try {
+    const found = await api.mainFiles();
+    tree.setMainFile(found.length === 1 ? found[0].path : null);
+  } catch (e) {
+    showError('Could not look for the main .tex file', e);
+  }
+}
+
+async function loadBib() {
+  const b = $('#bib-status');
+  try {
+    bibKeys = await api.bibKeys();
+    b.hidden = !bibKeys.length;
+    b.className = 'bib-status';
+    b.textContent = `${bibKeys.length} cite key${bibKeys.length === 1 ? '' : 's'}`;
+    b.title = 'Keys from the folder\'s .bib files, offered after \\cite{';
+    b.onclick = null;
+  } catch (e) {
+    // A malformed .bib: no keys for completion, and the error stays visible in the status bar.
+    bibKeys = [];
+    const text = msg(e);
+    b.hidden = false;
+    b.className = 'bib-status bad';
+    b.textContent = 'BibTeX error — no cite keys';
+    b.title = text;
+    b.onclick = () => notice({ title: 'The .bib files could not be read', body: text, kind: 'bad' });
+    notice({ title: 'The .bib files could not be read', body: text, kind: 'bad' });
+  }
+}
+
+function scheduleBib() { clearTimeout(bibTimer); bibTimer = setTimeout(loadBib, 500); }
+
+// ---- recovery offered on reopen -------------------------------------------------------------------------------
+
+async function offerRecovery() {
+  let list;
+  try { list = await api.recoveryList(); } catch (e) { showError('Could not read the recovery copies of unsaved changes', e); return; }
+  for (const r of list) {
+    let disk = null;
+    try { disk = await readText(r.path); } catch (e) {
+      if (!isMissing(e)) { showError(`Could not read ${r.path} to compare it with its recovery copy`, e); continue; }
+    }
+    if (disk === r.text) { api.recoveryClear(r.path).catch((e) => showError(`Could not remove the recovery copy of ${r.path}`, e)); continue; }
+    const when = r.savedAt ? new Date(r.savedAt).toLocaleString() : 'an earlier session';
+    notice({
+      title: `Unsaved changes to ${r.path} were recovered`,
+      body: `From ${when}.${disk === null ? ' The file no longer exists on disk.' : ''} Restore opens them as unsaved changes; nothing is written until you save.`,
+      kind: 'warn',
+      actions: [
+        { label: 'Restore', primary: true, run: () => restoreRecovery(r, disk) },
+        { label: 'Discard', run: () => api.recoveryClear(r.path) },
+      ],
+    });
+  }
+}
+
+async function restoreRecovery(r, disk) {
+  if (disk === null) {
+    if (!tabs.has(r.path)) {
+      tabs.open(r.path, '');
+      editor.open(r.path, '');
+      order.push(r.path);
+    }
+    deleted.add(r.path);
+  } else {
+    await openFile(r.path);
+  }
+  tabs.edit(r.path, r.text);
+  editor.setText(r.path, tabs.text(r.path));
+  lastRecovered.set(r.path, r.text);
+  activate(r.path);
+  sendBuffer(r.path);
+}
+
+// ---- start ----------------------------------------------------------------------------------------------------
+
+async function start() {
+  if (!api) {
+    document.body.textContent = 'This page runs inside a Zapiski editor window (window.zapiskiEditor is missing).';
+    return;
+  }
+  const folderName = api.folder.split('/').filter(Boolean).pop() || api.folder;
+  buildLayout(folderName);
+  $('#folder-name').title = api.folder;
+
+  tree = new FileTree($('#tree'), { onOpen: openFileShowingErrors });
+  editor = createEditor({
+    parent: $('#editor-host'),
+    onChange: onEditorChange,
+    onSave: () => save(active),
+    onCursor: ({ line, col }) => { $('#cursor-pos').textContent = `Ln ${line}, Col ${col}`; },
+    getBibKeys: () => bibKeys,
+  });
+  renderTabs();
+
+  try { settings = await api.settings.get(); } catch (e) { showError('Could not read the editor settings', e); }
+  if (settings.split) $('#middle').dataset.split = settings.split;
+  const auto = $('#autosave');
+  auto.checked = settings.autosave === true;
+  auto.addEventListener('change', async () => {
+    try {
+      settings = await api.settings.set({ autosave: auto.checked });
+      if (settings.autosave) autosaveAll();
+    } catch (e) {
+      auto.checked = !auto.checked;
+      showError('Could not change the autosave setting', e);
+    }
+  });
+
+  // ⌘S outside the text area (tab bar, tree) saves the active tab too.
+  window.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(active); }
+  });
+  // Closing the window keeps unsaved changes as recovery copies, offered back on the next open.
+  window.addEventListener('beforeunload', () => {
+    flushBuffers();
+    for (const p of tabs.paths()) if (tabs.isDirty(p)) writeRecovery(p);
+  });
+
+  api.watch(onWatch);
+  api.onBufferSet(onBufferSet);
+  api.onOpenFile(onOpenFile);
+  setInterval(recoveryTick, RECOVERY_EVERY_MS);
+
+  await Promise.all([loadTree(), loadMainFile(), loadBib()]);
+  await offerRecovery();
+}
+
+start().catch((e) => showError('The editor window could not start', e));
+

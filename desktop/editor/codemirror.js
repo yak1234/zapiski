@@ -1,0 +1,263 @@
+// CodeMirror 6 for the editor window: one EditorView, one EditorState per open tab (so each tab keeps its own
+// undo history, selection and scroll), language chosen from the file extension.
+// basicSetup brings search/replace (⌘F, ⌘⌥F), multiple cursors, folding, bracket matching, history, completion.
+import { indentWithTab } from '@codemirror/commands';
+import { markdown } from '@codemirror/lang-markdown';
+import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
+import { EditorSelection, EditorState, Prec } from '@codemirror/state';
+import { EditorView, keymap } from '@codemirror/view';
+import { tags as t } from '@lezer/highlight';
+import { basicSetup } from 'codemirror';
+import { latex } from 'codemirror-lang-latex';
+
+export const LATEX_EXT = ['tex', 'sty', 'cls', 'ltx', 'dtx', 'bbx', 'cbx', 'lbx'];
+export const MARKDOWN_EXT = ['md', 'markdown', 'mdown', 'mkd'];
+export const BIB_EXT = ['bib'];
+
+export function extOf(path) {
+  const base = path.split('/').pop();
+  const i = base.lastIndexOf('.');
+  return i > 0 ? base.slice(i + 1).toLowerCase() : '';
+}
+
+// BibTeX highlighting: no maintained CodeMirror 6 BibTeX package exists (codemirror-lang-bibtex was unpublished),
+// so this is a small stream tokenizer: @type, the cite key, field names, braced/quoted values, numbers.
+const bibtex = StreamLanguage.define({
+  name: 'bibtex',
+  startState: () => ({ depth: 0, key: false, quote: false }),
+  copyState: (s) => ({ ...s }),
+  token(stream, st) {
+    if (st.quote) {
+      while (!stream.eol()) {
+        const ch = stream.next();
+        if (ch === '\\') stream.next();
+        else if (ch === '"') { st.quote = false; break; }
+      }
+      return 'string';
+    }
+    if (stream.eatSpace()) return null;
+    if (st.depth === 0) {
+      if (stream.match(/^@[A-Za-z]+/)) return 'keyword';
+      if (stream.eat('{') || stream.eat('(')) { st.depth = 1; st.key = true; return 'bracket'; }
+      stream.next();
+      if (!stream.skipTo('@')) stream.skipToEnd();
+      return 'comment'; // text between entries is ignored by BibTeX
+    }
+    if (st.depth >= 2) {
+      if (stream.eat('{')) { st.depth++; return 'string'; }
+      if (stream.eat('}')) { st.depth--; return st.depth >= 2 ? 'string' : 'bracket'; }
+      stream.match(/^[^{}]+/);
+      return 'string';
+    }
+    // depth 1: inside an entry, outside any value
+    if (st.key) {
+      st.key = false;
+      if (stream.match(/^[^,\s{}()]+/)) return 'labelName';
+    }
+    if (stream.eat('{')) { st.depth = 2; return 'bracket'; }
+    if (stream.eat('}') || stream.eat(')')) { st.depth = 0; return 'bracket'; }
+    if (stream.eat('"')) { st.quote = true; return 'string'; }
+    if (stream.match(/^[A-Za-z][\w:.+-]*(?=\s*=)/)) return 'propertyName';
+    if (stream.match(/^\d+/)) return 'number';
+    if (stream.match(/^[A-Za-z][\w:.+-]*/)) return 'variableName';
+    stream.next();
+    return 'punctuation';
+  },
+});
+
+// Colours come from the Zapiski tokens (editor.css), so light and dark follow the system.
+const highlight = HighlightStyle.define([
+  { tag: [t.keyword, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.tagName], color: 'var(--accent-ink)', fontWeight: '500' },
+  { tag: [t.comment, t.lineComment, t.blockComment], color: 'var(--faint)', fontStyle: 'italic' },
+  { tag: [t.string, t.special(t.string), t.monospace], color: 'var(--ok)' },
+  { tag: [t.number, t.bool, t.atom], color: 'var(--warn)' },
+  { tag: [t.labelName, t.attributeName, t.propertyName], color: 'var(--accent)' },
+  { tag: [t.function(t.variableName), t.macroName, t.typeName, t.className], color: 'var(--accent-ink)' },
+  { tag: [t.bracket, t.brace, t.squareBracket, t.paren], color: 'var(--muted)' },
+  { tag: t.heading, fontWeight: '650', color: 'var(--ink)' },
+  { tag: t.heading1, fontSize: '1.15em' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strong, fontWeight: '650' },
+  { tag: t.link, color: 'var(--accent)', textDecoration: 'underline' },
+  { tag: t.url, color: 'var(--accent)' },
+  { tag: [t.quote], color: 'var(--ink2)' },
+  { tag: t.invalid, color: 'var(--bad)' },
+  { tag: [t.meta, t.processingInstruction], color: 'var(--muted)' },
+]);
+
+const theme = EditorView.theme({
+  '&': { height: '100%', color: 'var(--ink)', backgroundColor: 'var(--panel)', fontSize: '13px' },
+  '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.6' },
+  '.cm-content': { caretColor: 'var(--ink)', padding: '10px 0' },
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)' },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'var(--accent-soft) !important' },
+  '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--sel) 45%, transparent)' },
+  '.cm-gutters': { backgroundColor: 'var(--panel)', color: 'var(--faint)', borderRight: '1px solid var(--line)' },
+  '.cm-activeLineGutter': { backgroundColor: 'var(--sel)', color: 'var(--ink2)' },
+  '.cm-foldPlaceholder': { backgroundColor: 'var(--sunk)', border: '1px solid var(--line2)', color: 'var(--muted)' },
+  '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: 'var(--accent-soft)', outline: '1px solid var(--line2)' },
+  '.cm-searchMatch': { backgroundColor: 'var(--hl)' },
+  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'var(--hl)', outline: '1px solid var(--warn)' },
+  '.cm-selectionMatch': { backgroundColor: 'var(--sel)' },
+  '.cm-panels': { backgroundColor: 'var(--ground)', color: 'var(--ink)' },
+  '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--line)' },
+  '.cm-panels.cm-panels-bottom': { borderTop: '1px solid var(--line)' },
+  '.cm-panel.cm-search': { padding: '6px 10px', fontFamily: 'var(--sans)', fontSize: '12px' },
+  '.cm-panel.cm-search input, .cm-panel.cm-search button, .cm-textfield, .cm-button': {
+    font: 'inherit', color: 'var(--ink)', background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: '6px', padding: '3px 8px',
+  },
+  '.cm-button': { backgroundImage: 'none' },
+  '.cm-tooltip': { backgroundColor: 'var(--panel)', color: 'var(--ink)', border: '1px solid var(--line2)', borderRadius: '6px' },
+  '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--accent-soft)', color: 'var(--ink)' },
+  '.cm-completionDetail': { color: 'var(--muted)', fontStyle: 'normal', marginLeft: '8px' },
+  '.cm-completionInfo': { maxWidth: '420px', whiteSpace: 'normal', fontFamily: 'var(--sans)' },
+});
+
+// \cite{…} completion from the folder's .bib keys. Matches \cite, \parencite, \textcite, \autocite, \footcite,
+// \citep/\citet, starred forms, optional [..] arguments, multi-cite groups ({a}{b}) and comma lists ({a, b}).
+const CITE_RE = /\\(?:[A-Za-z]*cite[A-Za-z]*|nocite)\*?(?:\s*\[[^\]]*\]|\s*\{[^{}]*\})*\s*\{([^{}]*)$/;
+
+export function citeContext(before) {
+  const m = CITE_RE.exec(before);
+  if (!m) return null;
+  const inside = m[1];
+  const word = inside.slice(inside.lastIndexOf(',') + 1).replace(/^\s+/, '');
+  return { word };
+}
+
+function citeSource(getKeys) {
+  return (ctx) => {
+    const line = ctx.state.doc.lineAt(ctx.pos);
+    const c = citeContext(line.text.slice(0, ctx.pos - line.from));
+    if (!c) return null;
+    const keys = getKeys();
+    if (!keys.length) return null;
+    return {
+      from: ctx.pos - c.word.length,
+      options: keys.map((k) => ({
+        label: k.key,
+        type: 'constant',
+        detail: k.year || undefined,
+        info: [k.title, k.file].filter(Boolean).join(' — ') || undefined,
+      })),
+      validFor: /^[^,\s{}]*$/,
+    };
+  };
+}
+
+function languageFor(path, getKeys) {
+  const ext = extOf(path);
+  if (LATEX_EXT.includes(ext)) {
+    return [
+      latex({ enableLinting: false }),
+      EditorState.languageData.of(() => [{ autocomplete: citeSource(getKeys) }]),
+    ];
+  }
+  if (MARKDOWN_EXT.includes(ext)) return markdown();
+  if (BIB_EXT.includes(ext)) return bibtex;
+  return [];
+}
+
+/**
+ * createEditor({parent, onChange(path, text), onSave(), onCursor({line, col}), getBibKeys()}) → editor.
+ * Text given to and taken from the editor uses '\n' line ends (TabState converts).
+ */
+export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys }) {
+  const states = new Map();
+  let current = null;
+  let quiet = false; // set while the program (not the user) replaces a document
+
+  const view = new EditorView({ parent, state: EditorState.create({ doc: '' }) });
+
+  function extensionsFor(path) {
+    return [
+      Prec.high(keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { onSave(); return true; } }])),
+      basicSetup,
+      keymap.of([indentWithTab]),
+      languageFor(path, getBibKeys),
+      syntaxHighlighting(highlight),
+      theme,
+      EditorView.lineWrapping,
+      EditorView.updateListener.of((u) => {
+        if (u.docChanged && !quiet) onChange(path, u.state.doc.toString());
+        if (u.selectionSet || u.docChanged) {
+          const head = u.state.selection.main.head;
+          const line = u.state.doc.lineAt(head);
+          onCursor?.({ line: line.number, col: head - line.from + 1 });
+        }
+      }),
+    ];
+  }
+
+  function stash() { if (current) states.set(current, view.state); }
+
+  // Smallest single change turning `from` into `to`, so the cursor and undo history stay sensible.
+  function minimalChange(from, to) {
+    let a = 0;
+    const max = Math.min(from.length, to.length);
+    while (a < max && from.charCodeAt(a) === to.charCodeAt(a)) a++;
+    let b = 0;
+    while (b < max - a && from.charCodeAt(from.length - 1 - b) === to.charCodeAt(to.length - 1 - b)) b++;
+    return { from: a, to: from.length - b, insert: to.slice(a, to.length - b) };
+  }
+
+  return {
+    view,
+    get current() { return current; },
+    has: (path) => states.has(path),
+
+    open(path, text) {
+      states.set(path, EditorState.create({ doc: text, extensions: extensionsFor(path) }));
+    },
+
+    show(path) {
+      if (current === path) return;
+      stash();
+      const st = states.get(path);
+      if (!st) throw new Error(`no editor state for ${path}`);
+      current = path;
+      view.setState(st);
+      const head = st.selection.main.head;
+      const line = st.doc.lineAt(head);
+      onCursor?.({ line: line.number, col: head - line.from + 1 });
+    },
+
+    close(path) {
+      states.delete(path);
+      if (current === path) {
+        current = null;
+        view.setState(EditorState.create({ doc: '' }));
+      }
+    },
+
+    text(path) {
+      if (path === current) return view.state.doc.toString();
+      const st = states.get(path);
+      if (!st) throw new Error(`no editor state for ${path}`);
+      return st.doc.toString();
+    },
+
+    // Replace a tab's text from outside (reload from disk, agent edit, recovery). Undoable with ⌘Z.
+    setText(path, text) {
+      const old = this.text(path);
+      if (old === text) return;
+      const changes = minimalChange(old, text);
+      quiet = true;
+      try {
+        if (path === current) view.dispatch({ changes });
+        else states.set(path, states.get(path).update({ changes }).state);
+      } finally { quiet = false; }
+    },
+
+    gotoLine(path, line) {
+      if (path !== current) this.show(path);
+      const doc = view.state.doc;
+      const n = Math.max(1, Math.min(doc.lines, Number(line) || 1));
+      const pos = doc.line(n).from;
+      view.dispatch({ selection: EditorSelection.cursor(pos), effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
+      view.focus();
+    },
+
+    focus() { view.focus(); },
+  };
+}

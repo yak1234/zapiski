@@ -117,6 +117,7 @@ async function openEditor(folder) {
     minWidth: 900,
     minHeight: 600,
     title: `${path.basename(real)} — Zapiski`,
+    show: !process.env.ZAPISKI_SCREENSHOT,
     titleBarStyle: "hiddenInset",
     backgroundColor: "#F4F3EF",
     webPreferences: {
@@ -150,7 +151,27 @@ async function openEditor(folder) {
   ewin.webContents.on("will-redirect", guard);
   ewin.webContents.on("will-attach-webview", (e) => e.preventDefault());
   ewin.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
+  screenshotOnce(ewin);
   ewin.loadFile(EDITOR_INDEX, { query: { folder: real } });
+}
+
+// ZAPISKI_SCREENSHOT=/path.png: save a picture of the first window (reader, or editor with --edit) once loaded,
+// then quit (used to check the UI). The window stays hidden while it is taken.
+let screenshotTaken = false;
+function screenshotOnce(w) {
+  if (!process.env.ZAPISKI_SCREENSHOT || screenshotTaken) return;
+  screenshotTaken = true;
+  // Never left running: quit after 60 s even if the page or the capture hangs.
+  setTimeout(() => { console.error("ZAPISKI_SCREENSHOT: timed out after 60 s"); app.exit(1); }, 60000).unref?.();
+  w.webContents.on("console-message", (e) => console.log(`[page] ${e.message}`));
+  w.webContents.once("did-finish-load", async () => {
+    const js = process.env.ZAPISKI_SCREENSHOT_JS;
+    if (js) await w.webContents.executeJavaScript(js).catch((e) => console.error(e));
+    await new Promise((r) => setTimeout(r, Number(process.env.ZAPISKI_SCREENSHOT_WAIT || 2500)));
+    const img = await w.webContents.capturePage();
+    fs.writeFileSync(process.env.ZAPISKI_SCREENSHOT, img.toPNG());
+    app.quit();
+  });
 }
 
 async function pickAndOpenFolder() {
@@ -244,17 +265,7 @@ app.whenReady().then(async () => {
   const editFolder = ipcMod.editFolderFromArgv(process.argv);
   if (editFolder) openEditor(editFolder);
   else createWindow();
-  // ZAPISKI_SCREENSHOT=/path.png: save a picture of the window once loaded, then quit (used to check the UI).
-  if (process.env.ZAPISKI_SCREENSHOT && win) {
-    win.webContents.once("did-finish-load", async () => {
-      const js = process.env.ZAPISKI_SCREENSHOT_JS;
-      if (js) await win.webContents.executeJavaScript(js).catch((e) => console.error(e));
-      await new Promise((r) => setTimeout(r, Number(process.env.ZAPISKI_SCREENSHOT_WAIT || 2500)));
-      const img = await win.webContents.capturePage();
-      fs.writeFileSync(process.env.ZAPISKI_SCREENSHOT, img.toPNG());
-      app.quit();
-    });
-  }
+  if (win) screenshotOnce(win);
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 

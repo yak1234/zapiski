@@ -74,6 +74,11 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     onBufferSet: (cb) => on("editor:buffer-set", cb),
     onOpenFile: (cb) => { requestHandlers.openFile = cb; return () => { if (requestHandlers.openFile === cb) delete requestHandlers.openFile; }; },
 
+    // Crash recovery: unsaved buffers kept under ~/.cache/zapiski/recovery/<folder hash>/ until saved.
+    recoverySave: (p, text) => call("recoverySave", p, text),
+    recoveryList: () => call("recoveryList"),
+    recoveryClear: (p) => call("recoveryClear", p),
+
     convert: (p, to) => call("convert", p, to),
     settings: {
       get: () => call("settingsGet"),

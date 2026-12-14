@@ -368,3 +368,28 @@ test('watch forwards changes relative to the folder, skipping .git; dispose clos
   await s.dispose();
   assert.equal(closed, true);
 });
+
+test('recovery bridge: save / list / clear with the folder path checks', async () => {
+  process.env.ZAPISKI_CACHE_DIR = tmp('zapiski-cache-');
+  const { s, outside } = makeSession();
+  fs.symlinkSync(outside, path.join(s.folder, 'linkdir'));
+  await s.recoverySave('sec/a.tex', 'unsaved\r\n');
+  assert.deepEqual((await s.recoveryList()).map((r) => [r.path, r.text]), [['sec/a.tex', 'unsaved\r\n']]);
+  await assert.rejects(async () => s.recoverySave('../x.tex', 'x'), /outside the folder/);
+  await assert.rejects(async () => s.recoverySave('linkdir/x.tex', 'x'), /outside the folder/);
+  await assert.rejects(async () => s.recoveryClear(path.join(outside, 'x')), /outside the folder/);
+  await s.recoveryClear('sec/a.tex');
+  assert.deepEqual(await s.recoveryList(), []);
+  for (const m of ['recoverySave', 'recoveryList', 'recoveryClear']) assert.ok(ipc.BRIDGE_METHODS.includes(m), m);
+  await s.dispose();
+});
+
+test('autosave setting: boolean, off unless set', () => {
+  process.env.ZAPISKI_CONFIG_DIR = tmp('zapiski-cfg-');
+  const { folder } = project();
+  assert.equal(settings.getSettings(folder).autosave, undefined);
+  assert.equal(settings.setSettings(folder, { autosave: true }).autosave, true);
+  assert.throws(() => settings.setSettings(folder, { autosave: 'yes' }), /autosave/);
+  settings.setSettings(folder, { autosave: false });
+  assert.equal(settings.getSettings(folder).autosave, false);
+});

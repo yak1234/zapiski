@@ -10,6 +10,7 @@ import { Compiler } from './latex/compile.mjs';
 import { findMainFiles, parseMagic } from './latex/project.mjs';
 import * as synctexDefault from './latex/synctex.mjs';
 import { resolveInside } from './paths.mjs';
+import { clearRecovery, listRecovery, saveRecovery } from './recovery.mjs';
 import { ENGINES, getSettings, setSettings } from './settings.mjs';
 
 export { resolveInside };
@@ -272,6 +273,11 @@ export function createEditorSession({
       else throw new Error(`buffer ${p} is not text`);
     },
 
+    // Crash recovery of unsaved buffers (paths checked inside the folder by recovery.mjs).
+    recoverySave: (p, text) => saveRecovery(root, p, text),
+    recoveryList: () => listRecovery(root),
+    recoveryClear: (p) => clearRecovery(root, p),
+
     reply(id, { ok, value, error } = {}) {
       const r = pending.get(id);
       if (!r) return;
@@ -297,5 +303,5 @@ export const BRIDGE_METHODS = [
   'listTree', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'watch',
   'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
   'defaultCommitMessage', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn',
-  'chats', 'loadChat', 'convert', 'settingsGet', 'settingsSet', 'bufferUpdate', 'reply',
+  'chats', 'loadChat', 'convert', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
 ];

@@ -1,4 +1,4 @@
-// Per-folder editor settings (main file, LaTeX engine, agent model, split direction) in
+// Per-folder editor settings (main file, LaTeX engine, agent model, split direction, autosave) in
 // <configDir>/editor-settings.json, keyed by the folder's real path.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,6 +31,10 @@ const CHECKS = {
   },
   split: (v) => {
     if (!SPLITS.includes(v)) throw new Error(`split must be one of ${SPLITS.join(', ')}; got ${JSON.stringify(v)}`);
+    return v;
+  },
+  autosave: (v) => {
+    if (typeof v !== 'boolean') throw new Error(`autosave must be true or false; got ${JSON.stringify(v)}`);
     return v;
   },
 };
