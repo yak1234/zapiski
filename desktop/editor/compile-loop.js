@@ -8,17 +8,21 @@ export const DEFAULT_ENGINE = 'pdflatex';
 const msg = (e) => String((e && e.message) || e);
 
 /**
- * createCompileLoop({compile, buffers, idleMs = 1500, onChange}) → loop.
- * compile(buffers) → Promise<CompileResult>; buffers() → the dirty buffers at the moment the compile starts.
- * Main kills a running compile when a new one starts, so a new trigger is sent at once; results of older
- * triggers (cancelled or late) are dropped. onChange(result|null) runs on every state change.
+ * createCompileLoop({target, compile, buffers, idleMs = 1500, onChange}) → loop.
+ * target() → Promise<target> (main file and engine; may ask the user) is settled first; then
+ * compile(buffers, target) → Promise<CompileResult> with buffers() taken at that moment. A request whose target
+ * settles after a newer request started is dropped, so compiles reach main in the order they were asked.
+ * Main kills a running compile when a new one starts; results of older requests (cancelled or late) are dropped.
+ * When the newest is cancelled (the agent started one) the previous state comes back until a result arrives.
+ * onChange(result|null, {restored}) runs on every state change (null: compiling).
  * loop.state: 'idle' | 'compiling' | 'ok' | 'failed'; loop.last: newest result; loop.lastGood: newest ok result.
  */
-export function createCompileLoop({ compile, buffers, idleMs = IDLE_MS, onChange = () => {} }) {
+export function createCompileLoop({ target = null, compile, buffers, idleMs = IDLE_MS, onChange = () => {} }) {
   let timer = null;
-  let seq = 0;
-  let pending = 0; // own compiles sent and not yet answered, newest only
+  let seq = 0; // newest request
+  let pending = 0; // the newest request while it has no answer
   let disposed = false;
+  const failure = (e) => ({ ok: false, cancelled: false, error: msg(e), problems: [], log: '', pdfPath: null, pdf: null });
 
   const loop = {
     idleMs,
@@ -48,13 +52,24 @@ export function createCompileLoop({ compile, buffers, idleMs = IDLE_MS, onChange
       onChange(null);
       let r;
       try {
-        r = await compile(buffers());
+        let t;
+        if (target) {
+          t = await target();
+          if (mine !== seq || disposed) return null; // a newer request exists: never send this one after it
+        }
+        r = await compile(buffers(), t);
       } catch (e) {
-        r = { ok: false, cancelled: false, error: msg(e), problems: [], log: '', pdfPath: null, pdf: null };
+        r = failure(e);
       }
       if (mine !== seq || disposed) return null; // a newer compile was started: its result is the one shown
       pending = 0;
-      if (r.cancelled) return null; // killed by a compile the agent started; that result arrives via external()
+      if (r.cancelled) {
+        // Killed by a compile the agent started; its result arrives via external(). Until then (or if it never
+        // comes) the pane shows what it showed before, not "Compiling…".
+        loop.state = loop.last ? (loop.last.ok ? 'ok' : 'failed') : 'idle';
+        onChange(loop.last, { restored: true });
+        return null;
+      }
       apply(r);
       return r;
     },

@@ -122,6 +122,57 @@ test('compile loop: results of compiles the agent ran are shown when the editor 
   loop.dispose();
 });
 
+test('compile loop: the newest compile cancelled and nothing else arriving → back to the previous state, not stuck', async () => {
+  const f = fakeCompile();
+  const seen = [];
+  const loop = createCompileLoop({ compile: f.compile, buffers: () => ({}), onChange: (r, info) => seen.push([loop.state, r?.pdfPath ?? null, info?.restored ?? false]) });
+  const p0 = loop.saved();
+  f.calls[0].resolve({ ...ok(), cancelled: true, ok: false });
+  await p0;
+  assert.equal(loop.state, 'idle');
+  const p1 = loop.saved();
+  f.calls[1].resolve(ok('/good.pdf'));
+  await p1;
+  const p2 = loop.saved();
+  f.calls[2].resolve({ ...ok('/x.pdf'), cancelled: true, ok: false });
+  await p2;
+  assert.equal(loop.state, 'ok');
+  assert.equal(loop.lastGood.pdfPath, '/good.pdf');
+  assert.deepEqual(seen.at(-1), ['ok', '/good.pdf', true]);
+  loop.dispose();
+});
+
+test('compile loop: the target (main file, engine) is settled before the compile is sent, so requests reach main in order', async () => {
+  const f = fakeCompile();
+  const targets = [];
+  const target = () => new Promise((resolve) => targets.push(resolve));
+  const compiles = [];
+  const loop = createCompileLoop({
+    target, buffers: () => ({}),
+    compile: (bufs, t) => { compiles.push(t); return f.compile(bufs); },
+  });
+  const a = loop.saved();
+  const b = loop.saved();
+  assert.equal(loop.state, 'compiling');
+  assert.equal(compiles.length, 0, 'nothing sent before the target is known');
+  targets[1]({ main: 'b.tex', engine: 'pdflatex' }); // the newer request settles first
+  await wait(0);
+  targets[0]({ main: 'a.tex', engine: 'pdflatex' }); // the older one later: dropped, never sent after the newer
+  await wait(0);
+  assert.deepEqual(compiles, [{ main: 'b.tex', engine: 'pdflatex' }]);
+  f.calls[0].resolve(ok('/b.pdf'));
+  assert.equal(await a, null);
+  assert.equal((await b).pdfPath, '/b.pdf');
+
+  // a target that fails (no main file, picker cancelled) is a failure with its message
+  const failing = createCompileLoop({ target: async () => { throw new Error('No main file chosen.'); }, compile: f.compile, buffers: () => ({}) });
+  await failing.saved();
+  assert.equal(failing.state, 'failed');
+  assert.match(failing.last.error, /No main file chosen/);
+  loop.dispose();
+  failing.dispose();
+});
+
 test('compile loop: idle time defaults to 1.5 s', () => {
   const loop = createCompileLoop({ compile: async () => ok(), buffers: () => ({}) });
   assert.equal(loop.idleMs, 1500);

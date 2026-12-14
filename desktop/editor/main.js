@@ -498,26 +498,27 @@ async function compileTarget() {
   return { main, engine: engineFor({ mainText, activeText: activeSrc?.text ?? '', settings }) };
 }
 
-async function compileNow(buffers) {
-  const { main, engine } = await compileTarget();
-  return api.compile(main, engine, buffers);
-}
-
 function showLog(r) {
   notice({ title: r.error ? 'The compile could not run' : `Compile failed (${r.engine ?? 'latexmk'}, ${r.main ?? ''})`, body: r.error ?? r.log ?? '', kind: 'bad' });
 }
 
-function onCompileChange(r) {
+function badgeFor(r) {
+  if (r.ok) pdfView.setStatus({ kind: 'ok', text: `Compiled in ${(r.ms / 1000).toFixed(1)} s`, title: 'Click to see the latexmk output', onClick: () => notice({ title: 'latexmk output', body: r.log ?? '' }) });
+  else pdfView.setStatus({ kind: 'bad', text: 'Compile failed', title: 'The last good PDF stays. Click to see the whole log.', onClick: () => showLog(r) });
+}
+
+// r: null while compiling; {restored: true}: the editor's compile was cancelled, show the earlier state again.
+function onCompileChange(r, { restored = false } = {}) {
+  if (restored) { if (r) badgeFor(r); else pdfView.setStatus(null); return; }
   if (!r) { pdfView.setStatus({ kind: 'busy', text: 'Compiling…' }); return; }
   const problems = [...(r.problems ?? [])];
   if (r.error) problems.unshift({ severity: 'error', file: '', line: null, message: r.error });
   setProblems(problems);
+  badgeFor(r);
   if (r.ok) {
-    pdfView.setStatus({ kind: 'ok', text: `Compiled in ${(r.ms / 1000).toFixed(1)} s`, title: 'Click to see the latexmk output', onClick: () => notice({ title: 'latexmk output', body: r.log ?? '' }) });
     if (r.pdf) showPdf(r.pdf);
     else pdfView.setEmptyText('The compile succeeded but made no PDF.');
   } else {
-    pdfView.setStatus({ kind: 'bad', text: 'Compile failed', title: 'The last good PDF stays. Click to see the whole log.', onClick: () => showLog(r) });
     if (r.error) pdfView.setEmptyText(r.error);
     // Nothing shown yet (window just opened): the PDF the compiler kept is the last good one.
     else if (!pdfView.hasPdf && r.pdf) showPdf(r.pdf);
@@ -597,7 +598,12 @@ function setupCompile() {
   }).hidden = true;
   button('pdf-forward', 'Show in PDF', 'Show the cursor line in the PDF (⌘J)', showInPdf);
   button('pdf-compile', 'Compile', 'Compile now (also on save, and after 1.5 s without typing)', () => compileLoop.run());
-  compileLoop = createCompileLoop({ compile: compileNow, buffers: () => tabs.buffers(), onChange: onCompileChange });
+  compileLoop = createCompileLoop({
+    target: compileTarget,
+    compile: (buffers, { main, engine }) => api.compile(main, engine, buffers),
+    buffers: () => tabs.buffers(),
+    onChange: onCompileChange,
+  });
   // The agent's compiles are pushed; the window's own come back as the call's result.
   api.onCompile((r) => { if (r && r.source !== 'editor') compileLoop.external(r); });
 }

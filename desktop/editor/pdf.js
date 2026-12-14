@@ -121,14 +121,23 @@ export function createPdfView({ container, pdfjs, onInverse = () => {} }) {
         throw e;
       }
       if (mine !== token) { pdf.destroy(); return false; }
-      const first = await pdf.getPage(1);
-      const scale = fitScale(first.getViewport({ scale: 1 }));
-      const state = { pdf, pages: [], scale, width: scroller.clientWidth, tasks: new Set() };
-      for (let n = 1; n <= pdf.numPages; n++) {
-        const page = n === 1 ? first : await pdf.getPage(n);
-        if (mine !== token) { state.dead = true; pdf.destroy(); return false; }
-        const viewport = page.getViewport({ scale });
-        state.pages.push({ n, page, viewport, div: pageDiv(n, viewport, scale), rendered: null });
+      let state;
+      try {
+        const first = await pdf.getPage(1);
+        const scale = fitScale(first.getViewport({ scale: 1 }));
+        state = { pdf, pages: [], scale, width: scroller.clientWidth, tasks: new Set() };
+        for (let n = 1; n <= pdf.numPages; n++) {
+          const page = n === 1 ? first : await pdf.getPage(n);
+          if (mine !== token) { state.dead = true; pdf.destroy(); return false; }
+          const viewport = page.getViewport({ scale });
+          state.pages.push({ n, page, viewport, div: pageDiv(n, viewport, scale), rendered: null });
+        }
+      } catch (e) {
+        // A page pdf.js cannot read: close this document, keep what is shown.
+        if (state) state.dead = true;
+        pdf.destroy();
+        if (mine !== token) return false;
+        throw e;
       }
       // Draw the pages that will be in view before swapping, so the pane does not flash blank.
       const wanted = visiblePages().filter((n) => n <= state.pages.length);
@@ -146,6 +155,8 @@ export function createPdfView({ container, pdfjs, onInverse = () => {} }) {
       scroller.scrollLeft = scrollLeft;
       observe(state);
       if (old) { old.dead = true; for (const t of old.tasks) t.cancel?.(); old.pdf.destroy(); }
+      // The pane width changed while this PDF loaded (its refit ran on the old one): fit this one now.
+      if (scroller.clientWidth && Math.abs(scroller.clientWidth - state.width) >= 24) view.relayout();
       return true;
     },
 
@@ -217,10 +228,10 @@ export function createPdfView({ container, pdfjs, onInverse = () => {} }) {
   }
 
   // Lay the current document out again at the fitting scale, keeping the relative scroll position.
+  // Synchronous, and it does not touch `token`: a show() in flight still swaps its new PDF in afterwards.
   view.relayout = async () => {
     const state = current;
     if (!state) return;
-    const mine = ++token;
     const ratio = scroller.scrollHeight ? scroller.scrollTop / scroller.scrollHeight : 0;
     const first = state.pages[0].page;
     const scale = fitScale(first.getViewport({ scale: 1 }));
@@ -229,7 +240,6 @@ export function createPdfView({ container, pdfjs, onInverse = () => {} }) {
       const viewport = p.page.getViewport({ scale });
       next.pages.push({ n: p.n, page: p.page, viewport, div: pageDiv(p.n, viewport, scale), rendered: null });
     }
-    if (mine !== token) return;
     state.dead = true;
     for (const t of state.tasks) t.cancel?.();
     current = next;

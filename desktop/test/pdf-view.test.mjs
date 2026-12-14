@@ -37,6 +37,7 @@ function fakePdfjs() {
         return {
           numPages: n,
           async getPage(i) {
+            if (n === 7 && i === 2) throw new Error('Page 2 is damaged.');
             return {
               getViewport: ({ scale }) => viewport(scale),
               render: ({ viewport: vp }) => { log.renders.push([n, i, vp.scale]); return { promise: Promise.resolve(), cancel() {} }; },
@@ -161,4 +162,24 @@ test('pdf view: reveal scrolls to the SyncTeX box and flashes it', async () => {
   assert.equal(flash.style.top, `${(144 - 12) * s}px`);
   assert.equal(flash.style.width, `${200 * s}px`);
   await assert.rejects(t.view.reveal({ page: 9, x: 0, y: 0, w: 0, h: 0 }), /page 9/);
+});
+
+test('pdf view: a refit (relayout) while a new PDF loads does not discard the new PDF', async () => {
+  const t = await setup();
+  await t.view.show(new Uint8Array([2]));
+  let release;
+  t.log.gates.set(3, { promise: new Promise((r) => { release = r; }) });
+  const pending = t.view.show(new Uint8Array([3]));
+  await t.view.relayout();
+  release();
+  assert.equal(await pending, true);
+  assert.equal(t.$$('.pdf-page').length, 3);
+});
+
+test('pdf view: a page that cannot be read: the document is closed, the shown pages stay, the reason is given', async () => {
+  const t = await setup();
+  await t.view.show(new Uint8Array([2]));
+  await assert.rejects(t.view.show(new Uint8Array([7])), /Page 2 is damaged/);
+  assert.ok(t.log.destroyed.includes(7));
+  assert.equal(t.$$('.pdf-page').length, 2);
 });
