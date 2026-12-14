@@ -100,37 +100,40 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     },
   };
 
+  // Shared with insert_quote: the same lock check, guard and buffer-aware write as the edit tool.
+  async function applyEdit(p, oldText, newText) {
+    const refusal = checkEdit(getLock(), rel(p), oldText);
+    if (refusal) return text(refusal);
+    const b = await blocked('edit', { path: p, oldText, newText });
+    if (b) return text(b);
+    let cur;
+    try {
+      cur = currentText(p);
+    } catch (e) {
+      return text(`Error: ${e.message}`);
+    }
+    let o = oldText;
+    let n = newText;
+    if (cur.text.includes('\r\n')) {
+      o = o.replace(/\r?\n/g, '\r\n');
+      n = n.replace(/\r?\n/g, '\r\n');
+    }
+    if (!o) return text('Error: oldText is empty');
+    let count = 0;
+    for (let i = cur.text.indexOf(o); i !== -1; i = cur.text.indexOf(o, i + 1)) count++;
+    if (count !== 1) return text(`Error: oldText occurs ${count} times in ${p}; it must occur exactly once. Make it longer so it is unique.`);
+    const idx = cur.text.indexOf(o);
+    store(p, cur.text.slice(0, idx) + n + cur.text.slice(idx + o.length), cur.target);
+    advanceLock(getLock(), oldText, newText);
+    return text(`Edited ${p} (${cur.target})`, { edited: true });
+  }
+
   const edit = {
     name: 'edit',
     label: 'Edit file',
     description: 'Replace oldText with newText in a file. oldText must occur exactly once.',
     parameters: Type.Object({ path: Type.String(), oldText: Type.String(), newText: Type.String() }),
-    async execute(_id, { path: p, oldText, newText }) {
-      const refusal = checkEdit(getLock(), rel(p), oldText);
-      if (refusal) return text(refusal);
-      const b = await blocked('edit', { path: p, oldText, newText });
-      if (b) return text(b);
-      let cur;
-      try {
-        cur = currentText(p);
-      } catch (e) {
-        return text(`Error: ${e.message}`);
-      }
-      let o = oldText;
-      let n = newText;
-      if (cur.text.includes('\r\n')) {
-        o = o.replace(/\r?\n/g, '\r\n');
-        n = n.replace(/\r?\n/g, '\r\n');
-      }
-      if (!o) return text('Error: oldText is empty');
-      let count = 0;
-      for (let i = cur.text.indexOf(o); i !== -1; i = cur.text.indexOf(o, i + 1)) count++;
-      if (count !== 1) return text(`Error: oldText occurs ${count} times in ${p}; it must occur exactly once. Make it longer so it is unique.`);
-      const idx = cur.text.indexOf(o);
-      store(p, cur.text.slice(0, idx) + n + cur.text.slice(idx + o.length), cur.target);
-      advanceLock(getLock(), oldText, newText);
-      return text(`Edited ${p} (${cur.target})`);
-    },
+    execute: (_id, { path: p, oldText, newText }) => applyEdit(p, oldText, newText),
   };
 
   const bash = {
@@ -211,5 +214,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     },
   };
 
-  return [read, write, edit, bash, grep, ls];
+  const tools = [read, write, edit, bash, grep, ls];
+  tools.applyEdit = applyEdit;
+  return tools;
 }
