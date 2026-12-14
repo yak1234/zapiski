@@ -30,3 +30,13 @@ test('advanceLock follows earlier edits', () => {
   assert.equal(checkEdit(l, 'a.tex', 'goodbye'), null);
   assert.equal(checkEdit(l, 'a.tex', 'hello'), OUTSIDE);
 });
+
+test('CRLF selection and LF oldText (or the other way) are compared in one form; the lock advances across forms', () => {
+  const l = lockFromContext({ path: 'a.tex', selection: 'first line\r\nsecond line\r\nthird' });
+  assert.equal(checkEdit(l, 'a.tex', 'first line\nsecond line'), null);
+  const m = lockFromContext({ path: 'a.tex', selection: 'first line\nsecond line' });
+  assert.equal(checkEdit(m, 'a.tex', 'first line\r\nsecond line'), null);
+  advanceLock(l, 'first line\nsecond line', 'one\ntwo');
+  assert.equal(checkEdit(l, 'a.tex', 'one\ntwo\nthird'), null);
+  assert.equal(checkEdit(l, 'a.tex', 'first line'), OUTSIDE);
+});
