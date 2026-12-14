@@ -111,7 +111,8 @@ def test_bibtex_uses_the_citekey_when_the_doc_has_one(client, cli_env):
     finally:
         store.close()
     body = client.get("/api/bibtex", params={"docid": docid}).json()
-    assert body["key"] == "umma30" and "@article{umma30," in body["bibtex"] or "@misc{umma30," in body["bibtex"]
+    assert body["key"] == "umma30"
+    assert body["bibtex"].startswith("@misc{umma30,")
 
 
 def test_bibtex_unknown_is_404_and_unresolved_is_422(client, cli_env):
@@ -126,3 +127,21 @@ def test_bibtex_unknown_is_404_and_unresolved_is_422(client, cli_env):
     res = client.get("/api/bibtex", params={"docid": "short.md"})
     assert res.status_code == 422
     assert "metadata" in res.json()["error"]
+
+
+def test_bibtex_escapes_special_characters(client, cli_env):
+    docid = _set_meta(cli_env, "short.md", title="R&D 50% of a_b #1 $5", creators="A B", year="2001")
+    bib = client.get("/api/bibtex", params={"docid": docid}).json()["bibtex"]
+    assert r"title = {R\&D 50\% of a\_b \#1 \$5}" in bib
+
+
+def test_optimize_keeps_chats_whole(cli_env):
+    store = Store.open(load_config().store_path)
+    try:
+        for i in range(4):
+            store.put_chat("c", "/a", f"t{i}", json.dumps(["x" * 100_000, i]), float(i))
+        store.optimize()
+        row = store.get_chat("c")
+        assert row["title"] == "t3" and json.loads(row["messages_json"]) == ["x" * 100_000, 3]
+    finally:
+        store.close()

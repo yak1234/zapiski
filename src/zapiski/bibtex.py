@@ -13,8 +13,8 @@ class MetadataMissing(Exception):
 
 
 def _escape(text: str) -> str:
-    # Braces and backslashes would break the entry; keep everything else as written.
-    return re.sub(r"([{}\\])", r"\\\1", text)
+    # Characters BibTeX/LaTeX treats specially are escaped; the text is otherwise as written.
+    return re.sub(r"([{}\\&%_#$])", r"\\\1", text)
 
 
 def _ascii_word(text: str) -> str:

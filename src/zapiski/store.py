@@ -1049,6 +1049,6 @@ class Store:
     def optimize(self) -> None:
         """Compact all tables and prune untagged versions older than 30 days."""
         with self.writing():
-            for t in (*DATA_TABLES, LOG_TABLE):
+            for t in (*DATA_TABLES, LOG_TABLE, EDITOR_CHATS_TABLE):
                 self._table(t).optimize(cleanup_older_than=RETENTION)
             self._log("optimize")
