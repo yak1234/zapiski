@@ -165,3 +165,29 @@ test('overlapping matches are counted; edit guard gets old and new text', async 
   assert.match(await run('edit', { path: 'o.txt', oldText: 'aa', newText: 'b' }), /occurs 2 times/);
   assert.deepEqual(checks[0].args, { path: 'o.txt', oldText: 'aa', newText: 'b' });
 });
+
+test('edit result: a pure insertion says nothing more; a change to existing text states the removed and new span whole', async () => {
+  const { folder, run } = setup();
+  fs.writeFileSync(path.join(folder, 'a.tex'), 'One. Two \\cite{x}. Three.\n');
+  const ins = await run('edit', { path: 'a.tex', oldText: 'One.', newText: 'One. Added sentence.' });
+  assert.match(ins, /^Edited a\.tex \(disk\)$/);
+  const ins2 = await run('edit', { path: 'a.tex', oldText: 'Three.', newText: 'Before. Three.' });
+  assert.match(ins2, /^Edited a\.tex \(disk\)$/);
+  const long = 'Two \\cite{x}.'.padEnd(500, ' word');
+  fs.writeFileSync(path.join(folder, 'b.tex'), `Start. ${long} End.\n`);
+  const chg = await run('edit', { path: 'b.tex', oldText: `Start. ${long} End.`, newText: 'Start. Two. New. End.' });
+  assert.match(chg, /^Edited b\.tex \(disk\)/);
+  assert.match(chg, /changed existing text/i);
+  assert.ok(chg.includes(long.slice(3)), 'the removed span is given whole');
+  assert.match(chg, /New\./);
+});
+
+test('the system prompt: insert by keeping oldText, no unasked neighbour changes, never edit insert_quote text', async () => {
+  const { systemPrompt } = await import('../src/agent/prompts.mjs');
+  const p = systemPrompt({ folder: '/f', mode: 'editor' });
+  assert.match(p, /newText = oldText \+ new text/);
+  assert.match(p, /oldText unchanged/);
+  assert.match(p, /neighbouring sentences/);
+  assert.match(p, /suggest them in your answer/i);
+  assert.match(p, /Don't edit text inserted by insert_quote/);
+});

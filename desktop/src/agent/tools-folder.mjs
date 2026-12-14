@@ -17,6 +17,18 @@ function countLines(s) {
   return s.endsWith('\n') ? n - 1 : n;
 }
 
+// The part of oldText an edit removes or replaces, and what takes its place; null for a pure insertion (oldText kept
+// whole, text added before, after or inside it at one place).
+export function changedSpan(oldText, newText) {
+  const max = Math.min(oldText.length, newText.length);
+  let p = 0;
+  while (p < max && oldText[p] === newText[p]) p++;
+  let s = 0;
+  while (s < max - p && oldText[oldText.length - 1 - s] === newText[newText.length - 1 - s]) s++;
+  if (p + s >= oldText.length) return null;
+  return { removed: oldText.slice(p, oldText.length - s), added: newText.slice(p, newText.length - s) };
+}
+
 // processes: optional Set; running bash process-group ids are kept in it so the host can kill them on stop/quit.
 export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock = () => null, contextChars, getUserMessage = () => '', processes }) {
   const abs = (p) => path.resolve(folder, p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
@@ -126,7 +138,9 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     const idx = cur.text.indexOf(o);
     store(p, cur.text.slice(0, idx) + n + cur.text.slice(idx + o.length), cur.target);
     advanceLock(getLock(), oldText, newText);
-    return text(`Edited ${p} (${cur.target})`, { edited: true });
+    const c = changedSpan(oldText, newText);
+    const note = c ? `. It changed existing text (not a pure insertion):\nremoved:\n${c.removed}\nput in its place:\n${c.added || '(nothing)'}` : '';
+    return text(`Edited ${p} (${cur.target})${note}`, { edited: true });
   }
 
   const edit = {
