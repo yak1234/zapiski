@@ -311,6 +311,7 @@ export function createEditorSession({
     agentStop: async (chatId) => (await agent()).stop(chatId),
     agentUndoEdit: async (chatId, editId) => (await agent()).undoEdit(chatId, editId),
     agentUndoTurn: async (chatId, turnId) => (await agent()).undoTurn(chatId, turnId),
+    agentUndoUndo: async (chatId, undoId) => (await agent()).undoUndo(chatId, undoId),
 
     chats: () => serveJson(fetchFn, `${baseUrl}/api/editor/chats?folder=${encodeURIComponent(root)}`),
     loadChat: (id) => serveJson(fetchFn, `${baseUrl}/api/editor/chats/${encodeURIComponent(id)}`),
@@ -361,6 +362,6 @@ export function createEditorSession({
 export const BRIDGE_METHODS = [
   'listTree', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'watch',
   'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
-  'defaultCommitMessage', 'agentBusy', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn',
+  'defaultCommitMessage', 'agentBusy', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn', 'agentUndoUndo',
   'chats', 'loadChat', 'convert', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
 ];

@@ -111,6 +111,12 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
 
   const state = () => states.get(chatId);
 
+  // Redo on an undone card: undoes the undo (its undoId), so the change is back and Undo works again.
+  function redoButton(it) {
+    if (!it.undone || !it.redoId) return null;
+    return el('button', { type: 'button', className: 'btn small redo', textContent: 'Redo', title: 'Undo the undo: put the change back', onclick: () => redo(it) });
+  }
+
   // ---- rendering ----------------------------------------------------------------------------------------------
 
   function renderItem(it) {
@@ -159,7 +165,7 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
         n.append(el('div', { className: 'card-head' },
           el('span', { className: 'edit-label', textContent: 'Edited' }), pathBtn, ...counts(it.added, it.removed),
           it.target === 'buffer' ? el('span', { className: 'target', textContent: 'unsaved text' }) : null,
-          el('span', { className: 'grow' }), undo));
+          el('span', { className: 'grow' }), undo, redoButton(it)));
         if (it.citeWarning) n.append(el('pre', { className: 'cite-warning', textContent: it.citeWarning }));
         if (it.quoteWarning) n.append(el('pre', { className: 'cite-warning quote-warning', textContent: it.quoteWarning }));
         n.append(el('details', { className: 'diff-box', open: true }, el('summary', { textContent: 'Diff' }), diffView(it.patch)));
@@ -173,7 +179,7 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
         n.append(el('div', { className: 'card-head' },
           el('span', { textContent: s.files.length ? `Turn finished: ${s.files.length} file${s.files.length === 1 ? '' : 's'} changed` : 'Turn finished: no files changed' }),
           ...(s.files.length ? counts(s.added, s.removed) : []),
-          el('span', { className: 'grow' }), s.files.length ? undo : null));
+          el('span', { className: 'grow' }), s.files.length ? undo : null, redoButton(it)));
         if (s.files.length) {
           n.append(el('ul', { className: 'files' }, ...s.files.map((p) => el('li', {}, el('button', { type: 'button', className: 'link mono', textContent: p, onclick: () => onOpenFile(p) })))));
         }
@@ -271,6 +277,15 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
       apply(id, { type: 'undo_turn_result', turnId, result: await api.agentUndoTurn(id, turnId) });
     } catch (e) {
       apply(id, { type: 'undo_turn_result', turnId, error: msg(e) });
+    }
+  }
+
+  async function redo(it) {
+    const id = chatId;
+    try {
+      apply(id, { type: 'redo_result', kind: it.kind, id: it.id, result: await api.agentUndoUndo(id, it.redoId) });
+    } catch (e) {
+      apply(id, { type: 'redo_result', kind: it.kind, id: it.id, error: msg(e) });
     }
   }
 

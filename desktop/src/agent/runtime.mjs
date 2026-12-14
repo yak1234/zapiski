@@ -640,6 +640,8 @@ export async function createAgentHost({
     return all.find((e) => e.editId === editId);
   }
 
+  // Reverses one text change (an agent's edit of a buffer or of a file outside the checkpoints, or a recorded undo).
+  // change: what it wrote ({path, target, was, now}; null text = no file), so the undo can be undone in turn.
   function undoText(e) {
     let target = e.target;
     const cur = () => {
@@ -650,7 +652,8 @@ export async function createAgentHost({
       }
       try { return fs.readFileSync(resolvePath(e.path).abs, 'utf8'); } catch { return null; }
     };
-    const current = cur();
+    let current = cur();
+    if (current === null && e.after === '') current = ''; // the file was removed (an undone creation): it is empty
     let restored;
     if (current === e.after) restored = e.before;
     else if (current !== null) {
@@ -658,10 +661,23 @@ export async function createAgentHost({
       restored = res === false ? null : res;
     }
     if (restored === null || restored === undefined) return { ok: false, conflicts: [e.path] };
+    const was = target === 'disk' && !fs.existsSync(resolvePath(e.path).abs) ? null : current;
+    let now = restored;
     if (target === 'buffer') buffers.set(e.path, restored);
-    else if (!e.existed && restored === '') fs.rmSync(resolvePath(e.path).abs, { force: true });
+    else if (!e.existed && restored === '') { fs.rmSync(resolvePath(e.path).abs, { force: true }); now = null; }
     else fs.writeFileSync(resolvePath(e.path).abs, restored, 'utf8');
-    return { ok: true, conflicts: [] };
+    return { ok: true, conflicts: [], change: { path: e.path, target, was, now } };
+  }
+
+  // An undo is itself undoable (Redo): it is recorded under an id with the checkpoints around its folder writes
+  // (undo(from, to) reverses them) and the text changes it made.
+  async function recordUndo(chat, checkpoint, texts) {
+    const undoId = `u-${crypto.randomUUID()}`;
+    await harness.commit(async (tx) => {
+      const d = await tx.doc(ChatDoc, chat.convId);
+      d.undos = clone({ ...(d.undos ?? {}), [undoId]: { checkpoint, texts } });
+    }, ctx);
+    return undoId;
   }
 
   // ---- the host -----------------------------------------------------------------------------------------------
@@ -731,10 +747,34 @@ export async function createAgentHost({
       if (!e) throw new Error(`no edit ${editId} in chat ${chatId}`);
       if (e.kind === 'checkpoint') {
         const r = await checkpoints.undo(e.from, e.to, [e.path]);
-        if (!r.missing?.length) return r;
-        return { ...r, ok: false, error: `Nothing was undone: ${r.missing.join(', ')} ${r.missing.length === 1 ? 'is' : 'are'} not in this edit's checkpoints and differ${r.missing.length === 1 ? 's' : ''} from the state before the edit.` };
+        const out = { ok: r.ok, conflicts: r.conflicts, missing: r.missing, undoId: await recordUndo(chat, { from: r.undoId, to: r.redoTo }, []) };
+        if (!r.missing?.length) return out;
+        return { ...out, ok: false, error: `Nothing was undone: ${r.missing.join(', ')} ${r.missing.length === 1 ? 'is' : 'are'} not in this edit's checkpoints and differ${r.missing.length === 1 ? 's' : ''} from the state before the edit.` };
       }
-      return undoText(e);
+      const u = undoText(e);
+      return { ok: u.ok, conflicts: u.conflicts, undoId: u.change ? await recordUndo(chat, null, [u.change]) : null };
+    },
+
+    /** Undoes an undo (Redo): the changes it made are reversed; the result's undoId undoes this again. */
+    async undoUndo(chatId, undoId) {
+      const chat = await getChat(chatId);
+      const state = await harness.snapshot(ChatDoc, chat.convId, ctx);
+      const rec = state?.undos?.[undoId];
+      if (!rec) throw new Error(`no undo ${undoId} in chat ${chatId}`);
+      const conflicts = [];
+      let checkpoint = null;
+      if (rec.checkpoint?.from && rec.checkpoint?.to) {
+        const r = await checkpoints.undo(rec.checkpoint.from, rec.checkpoint.to);
+        conflicts.push(...r.conflicts);
+        checkpoint = { from: r.undoId, to: r.redoTo };
+      }
+      const texts = [];
+      for (const c of [...(rec.texts ?? [])].reverse()) {
+        const u = undoText({ path: c.path, target: c.target, before: c.was ?? '', after: c.now ?? '', existed: c.was !== null, patch: textPatch(c.path, c.was ?? '', c.now ?? '') });
+        conflicts.push(...u.conflicts);
+        if (u.change) texts.push(u.change);
+      }
+      return { ok: conflicts.length === 0, conflicts, undoId: await recordUndo(chat, checkpoint, texts) };
     },
 
     async undoTurn(chatId, turnId) {
@@ -745,23 +785,30 @@ export async function createAgentHost({
       if (!t.after) throw new Error(`turn ${turnId} did not finish (${t.failed}); undo its edits one by one`);
       // Files the author saved during the turn are undone to that save (t.bases), the rest to the turn's start.
       const bases = t.bases ?? {};
-      let r;
-      if (!Object.keys(bases).length) r = await checkpoints.undo(t.before, t.after);
+      const conflicts = [];
+      let cpFrom = null; // the checkpoint before this undo's first folder write and after its last: Redo reverses those
+      let cpTo = null;
+      const run = async (from, paths) => {
+        const u = await checkpoints.undo(from, t.after, paths);
+        conflicts.push(...u.conflicts);
+        cpFrom = cpFrom ?? u.undoId;
+        cpTo = u.redoTo;
+      };
+      if (!Object.keys(bases).length) await run(t.before);
       else {
         const rest = (await checkpoints.diff(t.before, t.after)).map((d) => d.path).filter((p) => !(p in bases));
-        r = rest.length ? await checkpoints.undo(t.before, t.after, rest) : { conflicts: [], undoId: null };
-        for (const [rel, base] of Object.entries(bases)) {
-          const u = await checkpoints.undo(base, t.after, [rel]);
-          r = { conflicts: [...r.conflicts, ...u.conflicts], undoId: r.undoId ?? u.undoId };
-        }
+        if (rest.length) await run(t.before, rest);
+        for (const [rel, base] of Object.entries(bases)) await run(base, [rel]);
       }
-      const conflicts = [...r.conflicts];
+      const texts = [];
       for (const e of [...(t.edits ?? [])].reverse()) {
         if (e.kind !== 'text') continue;
         const u = undoText(e);
         conflicts.push(...u.conflicts);
+        if (u.change) texts.push(u.change);
       }
-      return { ok: conflicts.length === 0, conflicts, undoId: r.undoId };
+      const undoId = await recordUndo(chat, cpFrom ? { from: cpFrom, to: cpTo } : null, texts);
+      return { ok: conflicts.length === 0, conflicts, undoId };
     },
 
     async resumePending() {

@@ -67,6 +67,7 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     agentStop: (chatId) => call("agentStop", chatId),
     agentUndoEdit: (chatId, editId) => call("agentUndoEdit", chatId, editId),
     agentUndoTurn: (chatId, turnId) => call("agentUndoTurn", chatId, turnId),
+    agentUndoUndo: (chatId, undoId) => call("agentUndoUndo", chatId, undoId),
     onAgentEvent: (cb) => on("editor:agent-event", cb),
     chats: () => call("chats"),
     loadChat: (id) => call("loadChat", id),

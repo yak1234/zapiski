@@ -27,7 +27,7 @@ async function bundle() {
 const PATCH = '===================================================================\n--- a/main.tex\n+++ b/main.tex\n@@ -1,3 +1,3 @@\n \\documentclass{article}\n-Old line.\n+New line.\n \\end{document}\n';
 
 function fakeBridge(files, { settings: s0 = {}, chats = [], stored = {}, undo = {} } = {}) {
-  const calls = { agentSend: [], agentSteer: [], agentFollowUp: [], agentStop: [], agentUndoEdit: [], agentUndoTurn: [], settingsSet: [], compile: [], loadChat: [] };
+  const calls = { agentSend: [], agentSteer: [], agentFollowUp: [], agentStop: [], agentUndoEdit: [], agentUndoTurn: [], agentUndoUndo: [], settingsSet: [], compile: [], loadChat: [] };
   const handlers = {};
   const sends = [];
   let settings = { ...s0 };
@@ -60,6 +60,7 @@ function fakeBridge(files, { settings: s0 = {}, chats = [], stored = {}, undo = 
     agentStop: async (chatId) => { calls.agentStop.push(chatId); },
     agentUndoEdit: async (chatId, editId) => { calls.agentUndoEdit.push([chatId, editId]); return undo.edit ?? { ok: true, conflicts: [] }; },
     agentUndoTurn: async (chatId, turnId) => { calls.agentUndoTurn.push([chatId, turnId]); return undo.turn ?? { ok: true, conflicts: [] }; },
+    agentUndoUndo: async (chatId, undoId) => { calls.agentUndoUndo.push([chatId, undoId]); return undo.redo ?? { ok: true, conflicts: [], undoId: 'u-redo' }; },
     gitStatus: async () => ({ isRepo: false, hasRemote: false, branch: null, ahead: 0, behind: 0, changed: [], untracked: [], conflicted: [] }),
     onAgentEvent: (cb) => { (handlers.agentAll ??= []).push(cb); handlers.agent = (e) => { for (const h of handlers.agentAll) h(e); }; return () => {}; },
     agentBusy: async () => false,
@@ -330,4 +331,25 @@ test('agent panel: a send queued behind another turn leaves Stop hidden once its
   assert.ok(!r.$('#agent-stop').hidden);
   r.emit({ type: 'turn_end', chatId: r.chatId(), turnId: 'T1', summary: { files: [], added: 0, removed: 0, removedLines: [] } });
   assert.ok(r.$('#agent-stop').hidden, 'not stuck running');
+});
+
+test('agent panel: an undone edit offers Redo (undo of the undo); after it the card can be undone again', async () => {
+  const r = await boot(FILES(), { undo: { edit: { ok: true, conflicts: [], undoId: 'u-1' } } });
+  r.type('go');
+  r.key('Enter');
+  await wait(10);
+  const c = r.chatId();
+  r.emit({ type: 'edit', chatId: c, turnId: 'T1', editId: 'e1', path: 'main.tex', target: 'disk', patch: PATCH, added: 1, removed: 1 });
+  assert.equal(r.$('.chat-item.edit button.redo'), null, 'no Redo before an undo');
+  r.click(r.$('.chat-item.edit button.undo'));
+  await wait(10);
+  const redo = r.$('.chat-item.edit button.redo');
+  assert.ok(redo, 'Redo on the undone card');
+  r.click(redo);
+  await wait(10);
+  assert.deepEqual(r.calls.agentUndoUndo, [[c, 'u-1']]);
+  const card = r.$('.chat-item.edit');
+  assert.ok(!card.classList.contains('undone'));
+  assert.equal(card.querySelector('button.undo').disabled, false);
+  assert.equal(card.querySelector('button.redo'), null);
 });

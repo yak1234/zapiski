@@ -163,6 +163,7 @@ function fakeHost(log, { busy = () => false } = {}) {
       async stop(chatId) { log.push(['stop', chatId]); },
       async undoEdit(c, e) { log.push(['undoEdit', c, e]); return { ok: true }; },
       async undoTurn(c, t) { log.push(['undoTurn', c, t]); return { ok: true }; },
+      async undoUndo(c, u) { log.push(['undoUndo', c, u]); return { ok: true, undoId: 'u-2' }; },
       turnActive: () => busy(),
       async noteAuthorWrite(p) { log.push(['authorWrite', p]); },
       async dispose() { log.push(['dispose']); },
@@ -199,6 +200,7 @@ test('agent host: created in editor mode with the serve URL, resumePending runs 
   await s.agentStop('c1');
   assert.deepEqual(await s.agentUndoEdit('c1', 'e1'), { ok: true });
   assert.deepEqual(await s.agentUndoTurn('c1', 't1'), { ok: true });
+  assert.deepEqual(await s.agentUndoUndo('c1', 'u-1'), { ok: true, undoId: 'u-2' });
   await s.dispose();
   assert.deepEqual(log.at(-1), ['dispose']);
   await assert.rejects(s.agentSend('c1', { text: 'x' }), /closed/);

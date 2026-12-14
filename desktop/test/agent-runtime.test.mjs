@@ -799,3 +799,58 @@ test('a turn that cannot finish aborts its run before the turn is closed', async
     Harness.open = orig;
   }
 });
+
+// Spec: Undo is itself undoable. undoEdit/undoTurn return an undoId; undoUndo(undoId) puts the change back.
+test('undo of an undo: undoEdit, undoTurn and a buffer edit come back with undoUndo, which is undoable again', async () => {
+  const folder = makeFolder();
+  const f = fauxModels();
+  const buffers = new Map([['sec.tex', 'Buffer text\n']]);
+  fs.writeFileSync(path.join(folder, 'sec.tex'), 'Buffer text\n');
+  const events = [];
+  const h = await createAgentHost({
+    folder, mode: 'editor', model: 'scripted', baseUrl,
+    ui: { openFile: async () => {}, buffers: { get: (p) => buffers.get(p), set: (p, t) => buffers.set(p, t) } },
+    onEvent: (e) => events.push(e), models: f.models, provider: f.faux.provider.id,
+    judge: async () => '{"allow": true, "reason": "fine"}',
+  });
+  f.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'main.tex', oldText: 'Hello\n', newText: 'Hello agent\n' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'sec.tex', oldText: 'Buffer text', newText: 'Buffer agent' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('ok'),
+  ]);
+  const turn = await h.send('chat-redo', { text: 'edit', context: ctx() });
+  const [diskEdit, bufEdit] = events.filter((e) => e.type === 'edit');
+  const main = () => fs.readFileSync(path.join(folder, 'main.tex'), 'utf8');
+  assert.match(main(), /Hello agent/);
+
+  const u1 = await h.undoEdit('chat-redo', diskEdit.editId);
+  assert.equal(u1.ok, true);
+  assert.ok(u1.undoId);
+  assert.doesNotMatch(main(), /Hello agent/);
+  const r1 = await h.undoUndo('chat-redo', u1.undoId);
+  assert.equal(r1.ok, true, JSON.stringify(r1));
+  assert.match(main(), /Hello agent/);
+  assert.ok(r1.undoId, 'the redo is undoable too');
+  const r1b = await h.undoUndo('chat-redo', r1.undoId);
+  assert.equal(r1b.ok, true);
+  assert.doesNotMatch(main(), /Hello agent/);
+  await h.undoUndo('chat-redo', r1b.undoId);
+  assert.match(main(), /Hello agent/);
+
+  const u2 = await h.undoEdit('chat-redo', bufEdit.editId);
+  assert.equal(buffers.get('sec.tex'), 'Buffer text\n');
+  const r2 = await h.undoUndo('chat-redo', u2.undoId);
+  assert.equal(r2.ok, true, JSON.stringify(r2));
+  assert.equal(buffers.get('sec.tex'), 'Buffer agent\n');
+
+  const u3 = await h.undoTurn('chat-redo', turn.turnId);
+  assert.equal(u3.ok, true, JSON.stringify(u3));
+  assert.doesNotMatch(main(), /Hello agent/);
+  assert.equal(buffers.get('sec.tex'), 'Buffer text\n');
+  const r3 = await h.undoUndo('chat-redo', u3.undoId);
+  assert.equal(r3.ok, true, JSON.stringify(r3));
+  assert.match(main(), /Hello agent/);
+  assert.equal(buffers.get('sec.tex'), 'Buffer agent\n');
+  await assert.rejects(h.undoUndo('chat-redo', 'u-nothing'), /no undo u-nothing/);
+  await h.dispose();
+});

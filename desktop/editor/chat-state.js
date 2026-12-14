@@ -6,14 +6,16 @@
 //   {kind:'user', id, text, context, mode: 'send'|'steer'|'followUp'}
 //   {kind:'assistant', id, text}                          streamed deltas appended
 //   {kind:'tool', id: toolId, name, input, output, status: 'running'|'done'|'failed'}
-//   {kind:'edit', id: editId, turnId, path, target, patch, added, removed, citeWarning, quoteWarning, undone, undoConflicts, undoError}
-//   {kind:'turn', id: turnId, summary: {files, added, removed, removedLines}, undone, undoConflicts, undoError}
+//   {kind:'edit', id: editId, turnId, path, target, patch, added, removed, citeWarning, quoteWarning, undone, undoConflicts, undoError, redoId}
+//   {kind:'turn', id: turnId, summary: {files, added, removed, removedLines}, undone, undoConflicts, undoError, redoId}
+//   redoId: the undoId an undo returned; undoing it (Redo) puts the change back.
 //   {kind:'blocked', id, reason}
 //   {kind:'error', id, message}
 //
 // Panel actions (not from the runtime): {type:'user', text, context, mode}, {type:'settled', result} (the send call
 // returned), {type:'stopped'}, {type:'undo_edit_result', editId, result|error}, {type:'undo_turn_result', turnId,
-// result|error}, {type:'load', messages} (a chat stored by zapiski serve).
+// result|error}, {type:'redo_result', kind: 'edit'|'turn', id, result|error}, {type:'load', messages} (a chat stored by
+// zapiski serve).
 //
 // Running bookkeeping (the runtime sends no "turn started" event, and a send can itself be queued):
 //   inFlight  calls (send, steer, follow-up) whose fate is not known yet: +1 on the panel's 'user', -1 when the call
@@ -59,7 +61,7 @@ function editItem(e) {
   return {
     kind: 'edit', id: e.editId, turnId: e.turnId, path: e.path, target: e.target, patch: e.patch ?? '',
     added: e.added ?? 0, removed: e.removed ?? 0, citeWarning: e.citeWarning ?? null, quoteWarning: e.quoteWarning ?? null,
-    undone: false, undoConflicts: null, undoError: null,
+    undone: false, undoConflicts: null, undoError: null, redoId: null,
   };
 }
 
@@ -67,7 +69,7 @@ function turnItem(turnId, summary) {
   return {
     kind: 'turn', id: turnId,
     summary: { files: summary?.files ?? [], added: summary?.added ?? 0, removed: summary?.removed ?? 0, removedLines: summary?.removedLines ?? [] },
-    undone: false, undoConflicts: null, undoError: null,
+    undone: false, undoConflicts: null, undoError: null, redoId: null,
   };
 }
 
@@ -105,7 +107,16 @@ function undoResult(it, ev) {
   if (typeof ev.result?.error === 'string' && ev.result.ok === false) return { ...it, undoError: ev.result.error, undoConflicts: null };
   const conflicts = ev.result?.conflicts ?? [];
   const ok = ev.result?.ok !== false && conflicts.length === 0;
-  return { ...it, undone: ok || it.undone, undoConflicts: ok ? null : conflicts, undoError: null };
+  return { ...it, undone: ok || it.undone, undoConflicts: ok ? null : conflicts, undoError: null, redoId: ok ? (ev.result?.undoId ?? null) : it.redoId };
+}
+
+// Redo (undo of the undo): back to not undone, so Undo can be used again.
+function redoResult(it, ev) {
+  if (ev.error !== undefined) return { ...it, undoError: String(ev.error) };
+  if (typeof ev.result?.error === 'string' && ev.result.ok === false) return { ...it, undoError: ev.result.error, undoConflicts: null };
+  const conflicts = ev.result?.conflicts ?? [];
+  if (ev.result?.ok === false || conflicts.length) return { ...it, undoConflicts: conflicts, undoError: null };
+  return { ...it, undone: false, redoId: null, undoConflicts: null, undoError: null };
 }
 
 const textOf = (content) => (Array.isArray(content) ? content : [])
@@ -189,6 +200,12 @@ function step(s0, ev) {
       let n = update(s, (it) => it.kind === 'turn' && it.id === ev.turnId, (it) => undoResult(it, ev));
       const t = n.items.find((it) => it.kind === 'turn' && it.id === ev.turnId);
       if (t && t.undone) n = update(n, (it) => it.kind === 'edit' && it.turnId === ev.turnId && !it.undone, (it) => ({ ...it, undone: true, undoConflicts: null }));
+      return n;
+    }
+    case 'redo_result': {
+      let n = update(s, (it) => it.kind === ev.kind && it.id === ev.id, (it) => redoResult(it, ev));
+      const t = ev.kind === 'turn' ? n.items.find((it) => it.kind === 'turn' && it.id === ev.id) : null;
+      if (t && !t.undone) n = update(n, (it) => it.kind === 'edit' && it.turnId === ev.id && it.undone && !it.redoId, (it) => ({ ...it, undone: false }));
       return n;
     }
     case 'load':

@@ -241,3 +241,26 @@ test('chat-state: an edit keeps its quoteWarning (also from a stored transcript)
   const loaded = chatReducer(createChatState('c1'), { type: 'load', messages: [{ kind: 'zapiski.edit', data: ev }] });
   assert.equal(loaded.items[0].quoteWarning, 'Unverified quote in a.tex: «x»');
 });
+
+test('chat-state: an undone card keeps the undoId for Redo; a redo result makes it undoable again', () => {
+  let s = fold(createChatState('c1'), [
+    { type: 'user', text: 'go', mode: 'send' },
+    { type: 'edit', chatId: 'c1', turnId: 'T1', editId: 'e1', path: 'a.tex', target: 'disk', patch: PATCH, added: 1, removed: 1 },
+    { type: 'turn_end', chatId: 'c1', turnId: 'T1', summary: { files: ['a.tex'], added: 1, removed: 1, removedLines: [] } },
+  ]);
+  s = chatReducer(s, { type: 'undo_edit_result', editId: 'e1', result: { ok: true, conflicts: [], undoId: 'u-1' } });
+  assert.equal(s.items.find((i) => i.id === 'e1').redoId, 'u-1');
+  s = chatReducer(s, { type: 'redo_result', kind: 'edit', id: 'e1', result: { ok: true, conflicts: [], undoId: 'u-2' } });
+  let e = s.items.find((i) => i.id === 'e1');
+  assert.equal(e.undone, false);
+  assert.equal(e.redoId, null);
+  s = chatReducer(s, { type: 'undo_turn_result', turnId: 'T1', result: { ok: true, conflicts: [], undoId: 'u-3' } });
+  assert.equal(s.items.find((i) => i.kind === 'turn').redoId, 'u-3');
+  assert.equal(s.items.find((i) => i.id === 'e1').undone, true);
+  s = chatReducer(s, { type: 'redo_result', kind: 'turn', id: 'T1', result: { ok: false, conflicts: ['a.tex'] } });
+  assert.deepEqual(s.items.find((i) => i.kind === 'turn').undoConflicts, ['a.tex']);
+  assert.equal(s.items.find((i) => i.kind === 'turn').undone, true);
+  s = chatReducer(s, { type: 'redo_result', kind: 'turn', id: 'T1', result: { ok: true, conflicts: [] } });
+  assert.equal(s.items.find((i) => i.kind === 'turn').undone, false);
+  assert.equal(s.items.find((i) => i.id === 'e1').undone, false, 'the redo of the turn brings its edits back');
+});
