@@ -6,7 +6,7 @@ import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { allHidden, cleanupUserState, compileNow, launch, recordSends, tmpDir } from './helpers.mjs';
+import { allHidden, compileNow, launch, recordSends, tmpDir } from './helpers.mjs';
 
 const EXEC = process.env.ZAPISKI_APP_EXECUTABLE;
 const PAPER = process.env.ZAPISKI_E2E_PAPER;
@@ -63,7 +63,6 @@ test('installed app: compiles a paper copy, pdf.js worker, KaTeX fonts and ONLYO
     expect(stderr.join('')).not.toMatch(/Blocked a network request/);
   } finally {
     await app.close();
-    cleanupUserState([folder]);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

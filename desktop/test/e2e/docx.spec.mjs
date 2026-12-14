@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { testState } from './helpers.mjs';
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const TOOLS_URL = pathToFileURL(path.join(desktop, 'src', 'agent', 'tools-docx.mjs')).href;
@@ -36,7 +37,7 @@ test('agent replaces paragraph 2 of a .docx in offline ONLYOFFICE; saved file ha
   const app = await electron.launch({
     args: [desktop, '--edit', folder],
     cwd: desktop,
-    env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_E2E: '1', ZAPISKI_USER_DATA: path.join(tmp, 'profile') },
+    env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_E2E: '1', ZAPISKI_USER_DATA: path.join(tmp, 'profile'), ...testState(tmp) },
   });
   const stderr = [];
   app.process().stderr.on('data', (b) => stderr.push(String(b)));

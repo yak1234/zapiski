@@ -4,7 +4,7 @@
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { agentEvents, allHidden, cleanupUserState, compileNow, launch, recordSends, tmpDir } from './helpers.mjs';
+import { agentEvents, allHidden, compileNow, launch, recordSends, tmpDir } from './helpers.mjs';
 
 const TEX = String.raw`\documentclass{article}
 \begin{document}
@@ -64,7 +64,6 @@ test('plain folder: one .tex, no .bib, no git → compiles, no Pull/Push, the ag
   } finally {
     if (chatId && serverUrl) await fetch(`${serverUrl}/api/editor/chats/${encodeURIComponent(chatId)}`, { method: 'DELETE' }).catch(() => {});
     await app.close();
-    cleanupUserState([folder]);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

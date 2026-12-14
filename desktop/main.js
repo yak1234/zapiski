@@ -66,8 +66,13 @@ function findZapiski() {
 function startServer() {
   return new Promise((resolve, reject) => {
     const bin = findZapiski();
+    const env = { ...process.env, PATH: `${path.join(os.homedir(), ".local/bin")}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ""}` };
+    // Tests: the app keeps its caches and settings in a temporary folder (ZAPISKI_CACHE_DIR / ZAPISKI_CONFIG_DIR)
+    // while `zapiski serve` may still read the user's literature index (ZAPISKI_SERVE_CACHE_DIR / _CONFIG_DIR).
+    if (process.env.ZAPISKI_SERVE_CACHE_DIR) env.ZAPISKI_CACHE_DIR = process.env.ZAPISKI_SERVE_CACHE_DIR;
+    if (process.env.ZAPISKI_SERVE_CONFIG_DIR) env.ZAPISKI_CONFIG_DIR = process.env.ZAPISKI_SERVE_CONFIG_DIR;
     server = spawn(bin, ["serve", "--port", "0"], {
-      env: { ...process.env, PATH: `${path.join(os.homedir(), ".local/bin")}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ""}` },
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stderr = "";

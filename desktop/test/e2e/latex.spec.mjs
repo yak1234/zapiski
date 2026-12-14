@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  agentEvents, allHidden, cleanupUserState, compileNow, desktop, launch, recordSends, sameSnapshot, snapshot, tmpDir,
+  agentEvents, allHidden, compileNow, desktop, launch, recordSends, sameSnapshot, snapshot, tmpDir,
 } from './helpers.mjs';
 
 const PAPER = process.env.ZAPISKI_E2E_PAPER;
@@ -62,7 +62,7 @@ test('LaTeX paper copy: biber compile, SyncTeX click, real agent cites a .bib so
     expect(execFileSync('git', ['-C', folder, 'remote'], { encoding: 'utf8' }).trim()).toBe('');
   }
 
-  const { app, win, stderr } = await launch({ folder, profile: path.join(tmp, 'profile') });
+  const { app, win, stderr } = await launch({ folder, profile: path.join(tmp, 'profile'), serveUserIndex: true });
   let chatId = null;
   let serverUrl = null;
   try {
@@ -198,7 +198,6 @@ test('LaTeX paper copy: biber compile, SyncTeX click, real agent cites a .bib so
     // The original folder is exactly as it was.
     expect(sameSnapshot(originalBefore, snapshot(original))).toEqual([]);
     expect(execFileSync('git', ['-C', original, 'status', '--porcelain'], { encoding: 'utf8' })).toBe(originalGit);
-    cleanupUserState([folder]);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

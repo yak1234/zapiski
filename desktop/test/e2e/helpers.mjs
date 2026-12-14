@@ -1,7 +1,7 @@
-// Shared pieces of the Electron e2e specs: launch hidden with a test profile, record what the main process sends
-// to the editor window (agent events, compile results), and remove what a test left in the user's caches.
+// Shared pieces of the Electron e2e specs: launch hidden with a test profile and test caches, and record what the
+// main process sends to the editor window (agent events, compile results). Nothing is written to the user's
+// ~/.cache/zapiski or ~/.config/zapiski: the app gets temporary ones next to its profile.
 import { _electron as electron, expect } from '@playwright/test';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,11 +11,25 @@ export const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 
 export const tmpDir = (prefix) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 
-// The app, hidden, with its own profile. `executablePath` launches a packaged app instead of the dev tree.
-export async function launch({ folder, profile, executablePath, env = {} }) {
+// The app's caches (latex-build, latex-checkpoints, agent, recovery) and settings (recent folders, editor settings)
+// in `dir`, never the user's. `zapiski serve` gets the same unless userIndexForServe() is added.
+export const testState = (dir) => ({ ZAPISKI_CACHE_DIR: path.join(dir, 'cache'), ZAPISKI_CONFIG_DIR: path.join(dir, 'config') });
+
+// For a spec whose agent searches the user's literature: `zapiski serve` reads the user's index and collections
+// (its chats go there too; the spec deletes its chat).
+export const userIndexForServe = () => ({
+  ZAPISKI_SERVE_CACHE_DIR: process.env.ZAPISKI_CACHE_DIR || path.join(os.homedir(), '.cache', 'zapiski'),
+  ZAPISKI_SERVE_CONFIG_DIR: process.env.ZAPISKI_CONFIG_DIR || path.join(os.homedir(), '.config', 'zapiski'),
+});
+
+// The app, hidden, with its own profile and test state next to it. `executablePath` launches a packaged app.
+export async function launch({ folder, profile, executablePath, env = {}, serveUserIndex = false }) {
   const opts = {
     args: executablePath ? ['--edit', folder] : [desktop, '--edit', folder],
-    env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_E2E: '1', ZAPISKI_USER_DATA: profile, ...env },
+    env: {
+      ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_E2E: '1', ZAPISKI_USER_DATA: profile,
+      ...testState(path.dirname(profile)), ...(serveUserIndex ? userIndexForServe() : {}), ...env,
+    },
   };
   if (executablePath) opts.executablePath = executablePath; else opts.cwd = desktop;
   const app = await electron.launch(opts);
@@ -81,28 +95,6 @@ export function sameSnapshot(a, b) {
     else if (!a.get(k).equals(b.get(k))) diffs.push(`changed ${k}`);
   }
   return diffs;
-}
-
-// The test's own traces in the user's caches and recent-folders list (keyed by the temporary folder's real path).
-export function cleanupUserState(folders) {
-  const cache = process.env.ZAPISKI_CACHE_DIR || path.join(os.homedir(), '.cache', 'zapiski');
-  for (const f of folders) {
-    let real;
-    try { real = fs.realpathSync(f); } catch { real = f; }
-    const hash = crypto.createHash('sha256').update(real).digest('hex').slice(0, 16);
-    for (const kind of ['latex-build', 'latex-checkpoints', 'recovery']) {
-      fs.rmSync(path.join(cache, kind, hash), { recursive: true, force: true });
-    }
-  }
-  const config = process.env.ZAPISKI_CONFIG_DIR || path.join(os.homedir(), '.config', 'zapiski');
-  const recent = path.join(config, 'recent-folders.json');
-  try {
-    const data = JSON.parse(fs.readFileSync(recent, 'utf8'));
-    const reals = new Set(folders.map((f) => { try { return fs.realpathSync(f); } catch { return f; } }));
-    const strip = (list) => list.filter((x) => !reals.has(typeof x === 'string' ? x : x?.path));
-    const next = Array.isArray(data) ? strip(data) : { ...data, folders: Array.isArray(data.folders) ? strip(data.folders) : data.folders };
-    fs.writeFileSync(recent, JSON.stringify(next, null, 2));
-  } catch { /* no recent list */ }
 }
 
 // Waits for the process to exit; resolves with its exit code, or null after `ms`.

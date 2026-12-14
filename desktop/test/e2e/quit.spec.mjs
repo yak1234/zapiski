@@ -6,7 +6,7 @@ import { test, expect } from '@playwright/test';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { allHidden, cleanupUserState, desktop, exitWithin, launch, tmpDir } from './helpers.mjs';
+import { allHidden, desktop, exitWithin, launch, testState, tmpDir } from './helpers.mjs';
 
 const EXEC = process.env.ZAPISKI_APP_EXECUTABLE;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -27,7 +27,7 @@ for (const how of ['quit event', 'SIGTERM']) {
       // A second process with the same profile hands folder b to the first and quits.
       const bin = EXEC ?? (await import('electron')).default;
       const second = spawn(bin, EXEC ? ['--edit', b] : [desktop, '--edit', b], {
-        env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_USER_DATA: profile }, stdio: 'ignore',
+        env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_USER_DATA: profile, ...testState(tmp) }, stdio: 'ignore',
       });
       expect(await exitWithin(second, 30000)).not.toBeNull();
       await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), { timeout: 30000 }).toBe(2);
@@ -49,7 +49,6 @@ for (const how of ['quit event', 'SIGTERM']) {
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await app.close().catch(() => {});
-      cleanupUserState([a, b]);
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
