@@ -867,10 +867,11 @@ async function loadTree() {
 async function convertFile(p, to) {
   status(`Converting ${p} to ${to}...`);
   try {
-    const { outPath } = await api.convert(p, to);
+    const { outPath, warnings } = await api.convert(p, to);
     await loadTree();
     await openFile(outPath);
     status(`Converted ${p} to ${outPath}`);
+    if (warnings?.length) notice({ title: `Pandoc warnings converting ${p}`, body: warnings.join('\n'), kind: 'bad' });
   } catch (e) {
     showError(`Could not convert ${p} to ${to}`, e);
   }

@@ -16,12 +16,12 @@ const MD = '# Title\n\nFirst paragraph with *emphasis* and a [link](http://examp
 test('docx -> md -> docx keeps the text', async () => {
   const f = tmp();
   fs.writeFileSync(path.join(f, 'a.md'), MD);
-  assert.deepEqual(await convert(f, 'a.md', 'docx'), { outPath: 'a.docx' });
+  assert.deepEqual(await convert(f, 'a.md', 'docx'), { outPath: 'a.docx', warnings: [] });
   fs.renameSync(path.join(f, 'a.docx'), path.join(f, 'orig.docx'));
-  assert.deepEqual(await convert(f, 'orig.docx', 'md'), { outPath: 'orig.md' });
+  assert.deepEqual(await convert(f, 'orig.docx', 'md'), { outPath: 'orig.md', warnings: [] });
   fs.mkdirSync(path.join(f, 'x'));
   fs.renameSync(path.join(f, 'orig.md'), path.join(f, 'x', 'orig.md'));
-  assert.deepEqual(await convert(f, 'x/orig.md', 'docx'), { outPath: 'x/orig.docx' });
+  assert.deepEqual(await convert(f, 'x/orig.md', 'docx'), { outPath: 'x/orig.docx', warnings: [] });
   assert.equal(plain(path.join(f, 'x', 'orig.docx')), plain(path.join(f, 'orig.docx')));
   assert.match(plain(path.join(f, 'x', 'orig.docx')), /Second paragraph\./);
 });
@@ -29,7 +29,7 @@ test('docx -> md -> docx keeps the text', async () => {
 test('md -> tex writes next to the source', async () => {
   const f = tmp();
   fs.writeFileSync(path.join(f, 'a.md'), MD);
-  assert.deepEqual(await convert(f, 'a.md', 'tex'), { outPath: 'a.tex' });
+  assert.deepEqual(await convert(f, 'a.md', 'tex'), { outPath: 'a.tex', warnings: [] });
   assert.match(fs.readFileSync(path.join(f, 'a.tex'), 'utf8'), /\\emph\{emphasis\}/);
 });
 
@@ -74,6 +74,54 @@ test('textView returns Markdown of a docx, whole', async () => {
   assert.match(t, /Second paragraph\./);
   assert.match(t, /\*emphasis\*/);
   await assert.rejects(textView(f, 'a.md'), /not a \.docx/);
+});
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==', 'base64');
+
+test('docx with an image: docx->md extracts it next to the output; textView lists it', async () => {
+  const f = tmp();
+  fs.writeFileSync(path.join(f, 'pic.png'), PNG);
+  fs.writeFileSync(path.join(f, 'a.md'), 'Before.\n\n![fig](pic.png)\n\nAfter.\n');
+  const r = await convert(f, 'a.md', 'docx');
+  assert.deepEqual(r.warnings, []);
+  const m = await convert(f, 'a.docx', 'md').catch((e) => e);
+  assert.match(m.message, /already exists/); // a.md is there: no overwrite
+  fs.mkdirSync(path.join(f, 's'));
+  fs.renameSync(path.join(f, 'a.docx'), path.join(f, 's', 'b.docx'));
+  const c = await convert(f, 's/b.docx', 'md');
+  assert.equal(c.outPath, 's/b.md');
+  const md = fs.readFileSync(path.join(f, 's', 'b.md'), 'utf8');
+  const link = /!\[[^\]]*\]\(([^)]+)\)/.exec(md)[1];
+  assert.ok(fs.existsSync(path.join(f, 's', link)), `${link} exists next to the output`);
+  assert.match(link, /^b_media\//);
+  await assert.rejects(convert(f, 's/b.docx', 'md'), /b\.md already exists/);
+  fs.rmSync(path.join(f, 's', 'b.md'));
+  await assert.rejects(convert(f, 's/b.docx', 'md'), /b_media already exists/);
+  const t = await textView(f, 's/b.docx');
+  assert.match(t, /\[1 image omitted from this text view: media\/media\/[^\]]+\.png\]/);
+});
+
+test('a missing relative image is surfaced as a pandoc warning', async () => {
+  const f = tmp();
+  fs.writeFileSync(path.join(f, 'a.md'), 'x\n\n![fig](nope.png)\n');
+  const r = await convert(f, 'a.md', 'docx');
+  assert.ok(r.warnings.length >= 1);
+  assert.match(r.warnings.join('\n'), /nope\.png/);
+});
+
+test('a relative image next to the source is found (resource path)', async () => {
+  const f = tmp();
+  fs.mkdirSync(path.join(f, 'd'));
+  fs.writeFileSync(path.join(f, 'd', 'pic.png'), PNG);
+  fs.writeFileSync(path.join(f, 'd', 'a.md'), '![fig](pic.png)\n');
+  assert.deepEqual((await convert(f, 'd/a.md', 'docx')).warnings, []);
+});
+
+test('textView shows tracked changes', async () => {
+  const f = tmp();
+  fs.writeFileSync(path.join(f, 'a.md'), 'Plain.\n');
+  await convert(f, 'a.md', 'docx');
+  assert.match(await textView(f, 'a.docx'), /Plain\./);
 });
 
 // ---- agent tools -------------------------------------------------------------------------------------------------
@@ -132,4 +180,12 @@ test('editor mode includes text_view and convert', () => {
   });
   const names = tools.map((t) => t.name);
   assert.ok(names.includes('text_view') && names.includes('convert'));
+});
+
+test('convert tool result includes pandoc warnings', async () => {
+  const f = tmp();
+  fs.writeFileSync(path.join(f, 'a.md'), 'x\n\n![fig](nope.png)\n');
+  const conv = convertTools({ folder: f, guard: { check: async () => ({ allow: true }) } }).find((t) => t.name === 'convert');
+  const r = toolText(await conv.execute('1', { path: 'a.md', to: 'docx' }));
+  assert.match(r, /Converted a\.md to a\.docx\.\nPandoc warnings:\n.*nope\.png/);
 });

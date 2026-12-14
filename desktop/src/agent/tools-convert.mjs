@@ -1,5 +1,5 @@
 // Pandoc tools for the editor agent: text_view (Markdown text of a .docx, for quoting) and convert (md/tex/docx
-// next to the source, never overwriting). convert goes through the guard as a write of the new file.
+// next to the source, never overwriting; docx to md also writes embedded images to <name>_media/). convert goes through the guard as a write of the new file.
 import { Type } from 'typebox';
 import { NO_NEW_FILES } from './edit-lock.mjs';
 import { convert, targetFor, textView } from '../convert.mjs';
@@ -10,7 +10,7 @@ export function convertTools({ folder, guard, onEdit = () => {}, getLock = () =>
   const text_view = {
     name: 'text_view',
     label: 'View Word file as text',
-    description: 'Read a .docx file as Markdown text (via pandoc), whole, for reading and quoting. Does not need the editor. To change a .docx use the docx_ tools. If the text is too large for the context an error gives its size.',
+    description: 'Read a .docx file as Markdown text (via pandoc), whole, for reading and quoting. Tracked changes and comments are shown in the text. Embedded images are listed in a final line (they cannot be shown). Does not need the editor. To change a .docx use the docx_ tools. If the text is too large for the context an error gives its size.',
     parameters: Type.Object({ path: Type.String({ description: 'Path of the .docx file relative to the folder' }) }),
     async execute(_id, { path: p }) {
       let out;
@@ -36,9 +36,11 @@ export function convertTools({ folder, guard, onEdit = () => {}, getLock = () =>
       if (getLock()) return text(NO_NEW_FILES);
       const r = await guard.check({ tool: 'write', args: { path: outPath, content: `(pandoc conversion of ${p})` }, userMessage: getUserMessage() });
       if (!r.allow) return text(`Blocked: ${r.reason}`);
-      try { await convert(folder, p, to); } catch (e) { return text(`Error: ${e?.message ?? e}`); }
+      let res;
+      try { res = await convert(folder, p, to); } catch (e) { return text(`Error: ${e?.message ?? e}`); }
       onEdit({ path: outPath, target: 'disk' });
-      return text(`Converted ${p} to ${outPath}.`, { edited: true });
+      const w = res.warnings?.length ? `\nPandoc warnings:\n${res.warnings.join('\n')}` : '';
+      return text(`Converted ${p} to ${outPath}.${w}`, { edited: true, warnings: res.warnings ?? [] });
     },
   };
   return [text_view, convert_tool];
