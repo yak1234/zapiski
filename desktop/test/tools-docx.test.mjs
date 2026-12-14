@@ -181,6 +181,16 @@ test('docx_read escapes line breaks and backslashes inside a paragraph; replace 
   assert.match(await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: 'back\\slash', newText: 'b' }), /^Replaced/);
 });
 
+test('newText and insert text are unescaped like docx_read shows them (\\\\ → \\; \\n is a line break, refused)', async () => {
+  const { run, bridge } = setup();
+  assert.match(await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: 'Second paragraph.', newText: 'C:\\\\dir and \\cite' }), /^Replaced/);
+  assert.equal(bridge.doc[1].text, 'C:\\dir and \\cite');
+  assert.match(await run('docx_replace_paragraph', { path: 'paper.docx', index: 3, oldText: 'Third.', newText: 'a\\nb' }), /line break/);
+  assert.match(await run('docx_insert_after', { path: 'paper.docx', index: 1, text: 'x\\ny' }), /line break/);
+  assert.match(await run('docx_insert_after', { path: 'paper.docx', index: 1, text: 'back\\\\slash' }), /^Inserted/);
+  assert.equal(bridge.doc[1].text, 'back\\slash');
+});
+
 test('docx_insert_after refuses line breaks', async () => {
   const { run, bridge, edits } = setup();
   assert.match(await run('docx_insert_after', { path: 'paper.docx', index: 1, text: 'a\nb' }), /line break/);
@@ -281,6 +291,16 @@ test('readParagraphs names what a paragraph holds besides plain text runs', () =
   assert.deepEqual(r[0].contains, []);
   assert.deepEqual(r[1].contains, ['footnote reference', 'field', 'image or drawing', 'hyperlink', 'comment anchor', 'equation', 'bookmark', 'content control']);
   assert.deepEqual(r[2].contains, ['tracked change', 'other element (type 153)']);
+});
+
+test('bookmarks are named; _GoBack is explained', () => {
+  const { Api, list } = fakeApi(['Title', 'Body']);
+  list[1].content = [
+    { Type: 0x47, GetBookmarkName: () => '_GoBack' }, { Type: 0x27, GetReviewType: () => 0, Content: [{ Type: 0x01 }] },
+    { Type: 0x47, GetBookmarkName: () => '_GoBack' }, { Type: 0x47, GetBookmarkName: () => 'sec:intro' },
+  ];
+  const r = runCommand(buildCommand('readParagraphs', {}), Api);
+  assert.deepEqual(r[1].contains, ["bookmark _GoBack (Word's hidden last-edit position)", 'bookmark sec:intro']);
 });
 
 test('replaceParagraph refuses a paragraph that holds more than plain text runs; nothing changes', () => {

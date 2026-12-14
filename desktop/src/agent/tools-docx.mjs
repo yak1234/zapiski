@@ -11,6 +11,9 @@ const isDocx = (p) => typeof p === 'string' && p.toLowerCase().endsWith('.docx')
 // One paragraph per line: a backslash shows as \\ and a line break inside the paragraph as \n, so a paragraph can
 // never look like two. Paragraphs holding more than plain text say what (they cannot be replaced, only added to).
 export const escapeText = (t) => t.replace(/\\/g, '\\\\').replace(/\r\n|\r|\n/g, '\\n');
+// The reverse, for text the agent sends (newText, insert text): \\ → \ and \n → line break (then refused);
+// any other backslash stays as typed.
+export const unescapeText = (t) => t.replace(/\\(\\|n)/g, (_, c) => (c === 'n' ? '\n' : '\\'));
 const line = (p) => `[${p.index}] (${p.style || 'no style'}) ${p.contains?.length ? `[contains: ${p.contains.join(', ')}] ` : ''}${escapeText(p.text)}`;
 
 /**
@@ -84,9 +87,10 @@ export function docxTools({
   const docx_replace_paragraph = {
     name: 'docx_replace_paragraph',
     label: 'Replace Word paragraph',
-    description: "Replace the whole text of one paragraph of a .docx file. oldText must be the paragraph's current text exactly (copy it from docx_read, as shown or with real line breaks); if it differs, nothing is changed and the current text is returned. Refused for a paragraph marked [contains: ...]: replacing it would delete those things. newText is one paragraph (no line breaks; use docx_insert_after for new paragraphs). The paragraph keeps its style and the first run's character formatting. The file is saved.",
+    description: "Replace the whole text of one paragraph of a .docx file. oldText must be the paragraph's current text exactly (copy it from docx_read, as shown or with real line breaks); if it differs, nothing is changed and the current text is returned. Refused for a paragraph marked [contains: ...]: replacing it would delete those things. newText is written as docx_read shows text: \\\\ for a backslash; \\n (a line break) is refused. newText is one paragraph (no line breaks; use docx_insert_after for new paragraphs). The paragraph keeps its style and the first run's character formatting. The file is saved.",
     parameters: Type.Object({ path: Type.String(), index: Type.Number(), oldText: Type.String(), newText: Type.String() }),
-    async execute(_id, { path: p, index, oldText, newText }) {
+    async execute(_id, { path: p, index, oldText, newText: shownNew }) {
+      const newText = typeof shownNew === 'string' ? unescapeText(shownNew) : shownNew;
       if (typeof newText === 'string' && /[\r\n]/.test(newText)) {
         return text('Error: newText has a line break. Replace one paragraph with one paragraph, and add new paragraphs with docx_insert_after.');
       }
@@ -116,9 +120,10 @@ export function docxTools({
   const docx_insert_after = {
     name: 'docx_insert_after',
     label: 'Insert Word paragraph',
-    description: 'Insert a new paragraph after paragraph index of a .docx file, in the same style. The paragraphs after it move down by one. The file is saved.',
+    description: 'Insert a new paragraph after paragraph index of a .docx file, in the same style. The paragraphs after it move down by one. text is one paragraph, written as docx_read shows text (\\\\ for a backslash; no line breaks). The file is saved.',
     parameters: Type.Object({ path: Type.String(), index: Type.Number(), text: Type.String() }),
-    async execute(_id, { path: p, index, text: t }) {
+    async execute(_id, { path: p, index, text: shown }) {
+      const t = typeof shown === 'string' ? unescapeText(shown) : shown;
       if (typeof t === 'string' && /[\r\n]/.test(t)) {
         return text('Error: text has a line break. Insert one paragraph per call (call docx_insert_after again for the next one).');
       }

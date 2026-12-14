@@ -41,6 +41,9 @@ function contentsOfImpl(p) {
       for (var j = 0; j < c.length; j++) {
         if (!RUN_OK[c[j].Type]) add(RUN_KIND[c[j].Type] || 'other inline element (type ' + c[j].Type + ')');
       }
+    } else if (item.Type === 71) { // bookmark start or end: named, so the author can find it
+      var name = item.GetBookmarkName ? item.GetBookmarkName() : '';
+      add('bookmark' + (name ? ' ' + name : '') + (name === '_GoBack' ? " (Word's hidden last-edit position)" : ''));
     } else {
       add(ITEM_KIND[item.Type] || 'other element (type ' + item.Type + ')');
     }

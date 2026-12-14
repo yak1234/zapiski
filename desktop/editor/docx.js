@@ -12,7 +12,8 @@ const COMMAND_TIMEOUT_MS = 90000; // the host page gives the plugin 60 s
 /**
  * createDocxView({container, title, onState(modified), onError(message), onSaveShortcut()}) → view.
  * view.open(bytes) loads a document (again, on reload); view.ready resolves when the current one is interactive.
- * view.save() → Uint8Array of the .docx; view.command(name, args) → the plugin's result; view.destroy().
+ * view.save() → {bytes: Uint8Array of the .docx, exportId}; after writing them, view.markSaved(exportId) → {clean}
+ * (clean false: edited during the export, stays modified). view.command(name, args) → the plugin's result.
  */
 export function createDocxView({ container, title, onState = () => {}, onError = () => {}, onSaveShortcut = () => {} }) {
   const frame = document.createElement('iframe');
@@ -88,8 +89,11 @@ export function createDocxView({ container, title, onState = () => {}, onError =
     get error() { return error; },
     async save() {
       await view.ready;
-      const buf = await request({ zd: 'save' }, SAVE_TIMEOUT_MS, 'save');
-      return new Uint8Array(buf);
+      const r = await request({ zd: 'save' }, SAVE_TIMEOUT_MS, 'save');
+      return { bytes: new Uint8Array(r.bytes), exportId: r.exportId };
+    },
+    async markSaved(exportId) {
+      return request({ zd: 'markSaved', exportId }, COMMAND_TIMEOUT_MS, 'markSaved');
     },
     async command(name, args) {
       await view.ready;

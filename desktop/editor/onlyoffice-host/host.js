@@ -2,10 +2,14 @@
 // offline build's DocsAPI, opens the document from bytes the editor page sends, saves by catching the editor's
 // own download of the file (AscCommon.DownloadFileFromBytes in the editor frame), and relays the agent's
 // commands to Zapiski's plugin. Everything crossing to the editor page (window.parent, file://) is plain data:
-//   page → host  {zd: 'open', bytes, title} | {zd: 'save', id} | {zd: 'command', id, name, args}
+//   page → host  {zd: 'open', bytes, title} | {zd: 'save', id} → {bytes, exportId}
+//                | {zd: 'markSaved', id, exportId} (after the page wrote the bytes) → {clean} | {zd: 'command', id, name, args}
 //   host → page  {zd: 'loaded'} | {zd: 'documentReady'} | {zd: 'state', modified} | {zd: 'error', message}
 //                | {zd: 'saveShortcut'} | {zd: 'reply', id, ok, value | error}
 // The approach (DocsAPI with a blob: URL, the DownloadFileFromBytes hook) follows zuoanCo/onlyoffice-local.
+// Loaded as a module (host.html); the saved-state rules are in save-state.js.
+import { exportPoint, markSaved } from './save-state.js';
+
 (function () {
   'use strict';
   window.__zapiskiDocxHost = true;
@@ -25,6 +29,8 @@
   var pluginReplies = {};
   var saving = null; // {resolve, reject, timer}
   var saveChain = Promise.resolve();
+  var exports = {}; // exportId → History.Index when that export started
+  var nextExport = 1;
 
   function toPage(msg, transfer) { window.parent.postMessage(msg, '*', transfer || []); }
   function status(text, bad) {
@@ -92,8 +98,12 @@
     var run = function () {
       return new Promise(function (resolve, reject) {
         if (!hookDownload()) { reject(new Error('the ONLYOFFICE editor frame is not ready to save (AscCommon.DownloadFileFromBytes missing)')); return; }
+        var at;
+        try { at = exportPoint(editorFrame().contentWindow); } catch (e) { reject(e); return; }
+        var exportId = nextExport++;
+        exports[exportId] = at;
         saving = {
-          resolve: resolve, reject: reject,
+          resolve: function (buf) { resolve({ buf: buf, exportId: exportId }); }, reject: reject,
           timer: setTimeout(function () { saving = null; reject(new Error('ONLYOFFICE did not produce the .docx within ' + SAVE_TIMEOUT_MS / 1000 + ' s')); }, SAVE_TIMEOUT_MS),
         };
         try {
@@ -132,21 +142,6 @@
         w.postMessage({ zdp: 'command', id: id, name: name, args: args }, ORIGIN);
       });
     });
-  }
-
-  // After a save, ONLYOFFICE still counts the document as modified (downloadAs does not clear it), so later edits
-  // would never report a change again. Mark the current state as saved: the undo history's saved point
-  // (AscCommon.History.Reset_SavedIndex) and the editor's modified flag (editor.SetUnchangedDocument, which also
-  // sends onDocumentStateChange(false)); the next edit reports modified again.
-  function markSaved() {
-    var f = editorFrame();
-    var w = f && f.contentWindow;
-    if (!w || !w.AscCommon || !w.AscCommon.History || typeof w.AscCommon.History.Reset_SavedIndex !== 'function'
-        || !w.editor || typeof w.editor.SetUnchangedDocument !== 'function') {
-      throw new Error('saved, but ONLYOFFICE has no History.Reset_SavedIndex / editor.SetUnchangedDocument to mark the document as saved');
-    }
-    w.AscCommon.History.Reset_SavedIndex();
-    w.editor.SetUnchangedDocument();
   }
 
   function open(bytes, title) {
@@ -201,12 +196,18 @@
         open(d.bytes, String(d.title || 'document.docx')).catch(function (err) { fail(errText(err)); });
       } else if (d.zd === 'save') {
         save().then(
-          function (buf) {
-            try { markSaved(); } catch (err) { toPage({ zd: 'error', message: errText(err) }); }
-            toPage({ zd: 'reply', id: d.id, ok: true, value: buf }, [buf]);
-          },
+          function (r) { toPage({ zd: 'reply', id: d.id, ok: true, value: { bytes: r.buf, exportId: r.exportId } }, [r.buf]); },
           function (err) { toPage({ zd: 'reply', id: d.id, ok: false, error: errText(err) }); }
         );
+      } else if (d.zd === 'markSaved') {
+        try {
+          if (!(d.exportId in exports)) throw new Error('no export ' + d.exportId + ' to mark as saved');
+          var at = exports[d.exportId];
+          delete exports[d.exportId];
+          toPage({ zd: 'reply', id: d.id, ok: true, value: markSaved(editorFrame().contentWindow, at) });
+        } catch (err) {
+          toPage({ zd: 'reply', id: d.id, ok: false, error: errText(err) });
+        }
       } else if (d.zd === 'command') {
         command(d.id, d.name, d.args).then(
           function (v) { toPage({ zd: 'reply', id: d.id, ok: true, value: v }); },

@@ -369,11 +369,14 @@ async function openDocx(p) {
 function saveDocx(p) {
   const d = docxTabs.get(p);
   if (!d) return Promise.reject(new Error(`${p} is not open`));
+  // Marked saved in ONLYOFFICE only after the write succeeded, and only if nothing was edited during the export
+  // (save-state.js); a failed write leaves the tab dirty.
   const run = async () => {
-    const bytes = await d.view.save();
+    const { bytes, exportId } = await d.view.save();
     await api.writeFileBytes(p, bytes);
     d.disk = bytes;
-    d.dirty = false;
+    const { clean } = await d.view.markSaved(exportId);
+    d.dirty = !clean;
     d.deleted = false;
     d.changedOnDisk = null;
     renderTabs();

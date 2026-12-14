@@ -136,6 +136,20 @@ test('agent replaces paragraph 2 of a .docx in offline ONLYOFFICE; saved file ha
     expect(pandocParas(docx)).toEqual([`TYPEDONE TYPEDTWO AUTHOR ${PARAS[0]}`, NEW_TEXT, PARAS[2], 'Agent fourth.']);
     expect(await tabDirty()).toBe(false);
 
+    // A save whose disk write fails leaves the tab dirty (ONLYOFFICE is marked saved only after the write).
+    await type('UNWRITTEN ');
+    await expect.poll(tabDirty, { timeout: 10000 }).toBe(true);
+    const saveNow = () => win.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true })));
+    fs.chmodSync(docx, 0o444);
+    await saveNow();
+    await expect(win.locator('.notice.bad', { hasText: 'Could not save paper.docx' })).toHaveCount(1, { timeout: 30000 });
+    expect(await tabDirty()).toBe(true);
+    expect(pandocParas(docx)[0]).toBe(`TYPEDONE TYPEDTWO AUTHOR ${PARAS[0]}`);
+    fs.chmodSync(docx, 0o644);
+    await saveNow();
+    await expect.poll(() => pandocParas(docx)[0], { timeout: 30000 }).toBe(`TYPEDONE TYPEDTWO AUTHOR UNWRITTEN ${PARAS[0]}`);
+    await expect.poll(tabDirty, { timeout: 10000 }).toBe(false);
+
     if (process.env.ZAPISKI_E2E_SHOT) {
       await new Promise((res) => setTimeout(res, 1500));
       const png = await app.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString('base64'));
