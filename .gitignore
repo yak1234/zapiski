@@ -8,3 +8,5 @@ build/
 desktop/node_modules/
 desktop/out/
 .zapiski/
+desktop/out.noindex/
+desktop/editor/dist/
