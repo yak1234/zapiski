@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { cacheDir } from '../paths.mjs';
@@ -51,6 +52,13 @@ function safeRel(p) {
   return n;
 }
 
+// PATH for latexmk: works when the app is launched from Finder (minimal inherited PATH).
+export function buildPath(inherited = process.env.PATH) {
+  return [
+    path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', inherited, TEXBIN,
+  ].filter(Boolean).join(path.delimiter);
+}
+
 export class Compiler {
   constructor(folder) {
     this.folder = fs.realpathSync(folder);
@@ -100,7 +108,7 @@ export class Compiler {
       ], {
         cwd: this.buildSrc,
         detached: true,
-        env: { ...process.env, PATH: [process.env.PATH, TEXBIN].filter(Boolean).join(path.delimiter) },
+        env: { ...process.env, PATH: buildPath() },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       const run = { proc, cancelled: false };
@@ -109,7 +117,10 @@ export class Compiler {
       proc.stdout.on('data', (d) => { log += d; });
       proc.stderr.on('data', (d) => { log += d; });
       run.done = new Promise((resolve) => {
+        let settled = false;
         const finish = (code, spawnError) => {
+          if (settled) return;
+          settled = true;
           if (this.running === run) this.running = null;
           if (spawnError) log += `\nFailed to start latexmk: ${spawnError.message}\n`;
           const ok = !run.cancelled && code === 0;
@@ -123,7 +134,7 @@ export class Compiler {
             cancelled: run.cancelled,
             pdfPath: fs.existsSync(pdf) ? pdf : null,
             synctexPath: fs.existsSync(stx) ? stx : null,
-            problems: run.cancelled ? [] : parseLog(log, this.buildSrc),
+            problems: run.cancelled ? [] : this._problems(log, base, started),
             log,
             ms: Date.now() - started,
           });
@@ -142,5 +153,24 @@ export class Compiler {
       }
       return launch();
     });
+  }
+
+  // Only the final pass: the last <base>.log, biber's .blg, and latexmk's own error lines.
+  _problems(log, base, started) {
+    const read = (f) => {
+      try {
+        if (fs.statSync(f).mtimeMs < started - 1000) return '';
+        return fs.readFileSync(f, 'utf8');
+      } catch { return ''; }
+    };
+    const out = parseLog(read(path.join(this.buildOut, base + '.log')), this.buildSrc);
+    out.push(...parseLog(read(path.join(this.buildOut, base + '.blg')), this.buildSrc)
+      .filter((p) => !p.file));
+    for (const line of log.split(/\r?\n/)) {
+      if (/^Latexmk: (Error|Could not|Failed)/.test(line)) {
+        out.push({ severity: 'error', file: '', line: null, message: line });
+      }
+    }
+    return out;
   }
 }

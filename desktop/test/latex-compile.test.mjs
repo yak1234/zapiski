@@ -115,3 +115,28 @@ test('parseLog: file-line-error, warnings with line, relative paths', () => {
   assert.equal(w.line, 7);
   assert.equal(w.file, 'main.tex');
 });
+
+test('compile works with a Finder-style minimal PATH', async () => {
+  const { buildPath } = await import('../src/latex/compile.mjs');
+  assert.ok(buildPath('/usr/bin:/bin').endsWith('/Library/TeX/texbin'));
+  const saved = process.env.PATH;
+  process.env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+  try {
+    const c = new Compiler(copyFixture('biber'));
+    const r = await c.compile({ main: 'main.tex', engine: 'pdflatex', buffers: {} });
+    assert.equal(r.ok, true, r.log);
+  } finally { process.env.PATH = saved; }
+});
+
+test('clean biber compile reports no stale intermediate-pass warnings', async () => {
+  const c = new Compiler(copyFixture('biber'));
+  const r = await c.compile({ main: 'main.tex', engine: 'pdflatex', buffers: {} });
+  assert.equal(r.ok, true, r.log);
+  assert.deepEqual(r.problems.filter((p) => /citation|rerun|undefined|empty/i.test(p.message)), []);
+});
+
+test('error compile reports its error exactly once', async () => {
+  const c = new Compiler(copyFixture('broken'));
+  const r = await c.compile({ main: 'main.tex', engine: 'pdflatex', buffers: {} });
+  assert.equal(r.problems.filter((p) => p.severity === 'error' && p.line === 4).length, 1, JSON.stringify(r.problems));
+});
