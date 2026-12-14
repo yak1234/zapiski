@@ -42,10 +42,10 @@ zapiski daemon stop
 
 ## Development
 
-Source lives in `~/Documents/qmd` (git). `zapiski` on PATH is an editable `uv tool` install of this folder, so code edits take effect immediately.
+Source lives in `~/Documents/zapiski` (git). `zapiski` on PATH is an editable `uv tool` install of this folder, so code edits take effect immediately.
 
 ```bash
-cd ~/Documents/qmd
+cd ~/Documents/zapiski
 uv run --with pytest pytest -q        # test suite (no models needed)
 uv add <package>                      # new dependency, then:
 uv tool install --editable . --force  # refresh the installed `zapiski` tool env

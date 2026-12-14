@@ -307,7 +307,7 @@ app.whenReady().then(async () => {
   try {
     serverUrl = await startServer();
   } catch (err) {
-    dialog.showErrorBox("Zapiski could not start", `${err.message}\n\nCheck that zapiski is installed (uv tool install --editable ~/Documents/qmd).`);
+    dialog.showErrorBox("Zapiski could not start", `${err.message}\n\nCheck that zapiski is installed (uv tool install --editable ~/Documents/zapiski).`);
     app.quit();
     return;
   }
