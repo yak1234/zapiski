@@ -80,7 +80,7 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
   const insert_quote = {
     name: 'insert_quote',
     label: 'Insert verified quote',
-    description: 'Insert a quotation with its citation after afterText (which must occur exactly once). LaTeX: \\enquote{quote}\\parencite{key}; Markdown: "quote" [key]. Only if citeKey is in bib_keys and quoteText occurs verbatim in lines fromLine-toLine of the Zapiski document ref; otherwise nothing is inserted and the reason is returned.',
+    description: 'Insert a quotation with its citation after afterText (which must occur exactly once). One space is put between afterText and the quotation unless afterText ends in whitespace or one of ( [ { ~. LaTeX: \\enquote{quote}\\parencite{key}; Markdown: "quote" [key]. Only if citeKey is in bib_keys and quoteText occurs verbatim in lines fromLine-toLine of the Zapiski document ref; otherwise nothing is inserted and the reason is returned.',
     parameters: Type.Object({
       path: Type.String(), afterText: Type.String(), quoteText: Type.String(),
       ref: Type.String({ description: 'Zapiski document ref (#docid, citekey, path)' }),
@@ -106,7 +106,8 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
       const v = verifyQuote(quoteText, passage.text);
       if (!v.ok) return text(`Nothing inserted: ${v.reason}`);
       const insertion = markdown ? `"${quoteText}" [${citeKey}]` : `\\enquote{${texEscape(quoteText)}}\\parencite{${citeKey}}`;
-      const r = await applyEdit(p, afterText, afterText + insertion);
+      const sep = /[\s([{~]$/.test(afterText) ? '' : ' ';
+      const r = await applyEdit(p, afterText, afterText + sep + insertion);
       if (!r.details?.edited) return r;
       return text(`Inserted verified quote with citation ${citeKey} in ${p} (lines ${passage.line_start}-${passage.line_end} of ${passage.file})`, { inserted: true });
     },

@@ -120,14 +120,24 @@ test('open_file and bib_keys', async () => {
 test('insert_quote inserts once for a valid quote (LaTeX)', async () => {
   const { t, read } = editorSetup({ files: { 'main.tex': 'Intro. Anchor sentence. End.' } });
   const r = (await t.insert_quote.execute('i', quoteArgs())).content[0].text;
-  assert.equal(read('main.tex'), 'Intro. Anchor sentence.\\enquote{maintained by force}\\parencite{smith2020} End.');
+  assert.equal(read('main.tex'), 'Intro. Anchor sentence. \\enquote{maintained by force}\\parencite{smith2020} End.');
   assert.match(r, /Inserted/);
 });
 
 test('insert_quote Markdown format', async () => {
   const { t, read } = editorSetup({ files: { 'n.md': 'Anchor sentence. Rest.' } });
   await t.insert_quote.execute('i', quoteArgs({ path: 'n.md' }));
-  assert.equal(read('n.md'), 'Anchor sentence."maintained by force" [smith2020] Rest.');
+  assert.equal(read('n.md'), 'Anchor sentence. "maintained by force" [smith2020] Rest.');
+});
+
+test('insert_quote adds one space after the anchor unless it ends in whitespace or ( [ { ~; the description says so', async () => {
+  for (const [anchor, sep] of [['Anchor sentence.', ' '], ['Anchor sentence. ', ''], ['Anchor sentence\n', ''], ['(see', ' '], ['note (', ''], ['[', ''], ['\\footnote{', ''], ['p.~', '']]) {
+    const { t, read } = editorSetup({ files: { 'main.tex': `X ${anchor}Y` } });
+    await t.insert_quote.execute('i', quoteArgs({ afterText: `X ${anchor}` }));
+    assert.equal(read('main.tex'), `X ${anchor}${sep}\\enquote{maintained by force}\\parencite{smith2020}Y`, JSON.stringify(anchor));
+  }
+  const { t } = editorSetup({ files: {} });
+  assert.match(t.insert_quote.description, /space/i);
 });
 
 test('insert_quote refuses a quote not in the passage and says why', async () => {
@@ -180,5 +190,5 @@ test('insert_quote escapes LaTeX specials in .tex after verifying the raw text',
   PASSAGE.text += '\nA 50% share & more_stuff.';
   const { t, read } = editorSetup({ files: { 'main.tex': 'Anchor sentence.' } });
   await t.insert_quote.execute('i', quoteArgs({ quoteText: 'A 50% share & more_stuff.' }));
-  assert.equal(read('main.tex'), 'Anchor sentence.\\enquote{A 50\\% share \\& more\\_stuff.}\\parencite{smith2020}');
+  assert.equal(read('main.tex'), 'Anchor sentence. \\enquote{A 50\\% share \\& more\\_stuff.}\\parencite{smith2020}');
 });
