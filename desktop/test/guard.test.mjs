@@ -190,3 +190,13 @@ test('~/ expands and missing userMessage does not throw', async () => {
   const b = await g.check({ tool: 'bash', args: { command: 'ls' } });
   assert.equal(typeof b.allow, 'boolean');
 });
+
+test('.git check is case-insensitive', async () => {
+  const calls = [];
+  const g = createGuard({ folder, judge: fakeJudge(calls) });
+  for (const p of ['.GIT/hooks/pre-commit', 'sub/.Git/config']) {
+    const r = await g.check({ tool: 'write', args: { path: p, content: 'x' }, userMessage: 'commit' });
+    assert.equal(r.allow, false, p);
+  }
+  assert.equal(calls.length, 0);
+});

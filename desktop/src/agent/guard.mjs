@@ -28,7 +28,7 @@ function realOfDeepestExisting(p) {
   const rest = [];
   for (;;) {
     try {
-      return path.join(fs.realpathSync(cur), ...rest.reverse());
+      return path.join(fs.realpathSync.native(cur), ...rest.reverse());
     } catch (e) {
       if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
       const parent = path.dirname(cur);
@@ -76,7 +76,7 @@ function parseAnswer(raw) {
 }
 
 export function createGuard({ folder, judge }) {
-  const folderReal = fs.realpathSync(folder);
+  const folderReal = fs.realpathSync.native(folder);
   return {
     async check({ tool, args, userMessage = '' }) {
       if (PATH_TOOLS.has(tool)) {
@@ -94,7 +94,7 @@ export function createGuard({ folder, judge }) {
           return { allow: false, reason: `${tool} outside the opened folder: ${real}` };
         }
         const relToFolder = path.relative(folderReal, real);
-        if (isInside(folderReal, real) && relToFolder.split(path.sep).includes('.git') && !namesPath(userMessage, given, real)) {
+        if (isInside(folderReal, real) && relToFolder.split(path.sep).some((c) => c.toLowerCase() === ".git") && !namesPath(userMessage, given, real)) {
           return { allow: false, reason: `${tool} inside .git: ${real}` };
         }
       }
