@@ -2,20 +2,57 @@
 // No DOM and no bridge calls, so it is tested in Node (test/tabs.test.mjs).
 //
 // Two forms of text:
-// - editor text: what CodeMirror holds, line ends always '\n' (text(path), edit(path, text));
-// - disk text: what the file holds, with the line ends it was found with (open, diskChanged, save, buffers,
-//   applyAgentEdit). The line end is detected on open and restored whenever disk-form text is produced.
+// - editor text: what CodeMirror holds. Every '\r\n' becomes '\n'; a lone '\r' stays a character (CodeMirror is
+//   set to split lines on '\n' only), so nothing else changes (text(path), edit(path, text));
+// - disk text: what the file holds (open, diskChanged, save, buffers, buffer, applyAgentEdit).
+// Disk text is produced by splicing: the part of the editor text that changed since the disk text was read replaces
+// the matching span of the original disk string, so every byte outside the edit, line ends included (also in a file
+// that mixes CRLF and LF), stays as it was. Inserted line ends take the ending of the line they are inserted into.
 
 export function detectEol(text) {
   return text.includes('\r\n') ? '\r\n' : '\n';
 }
 
 const toEditor = (text) => text.replace(/\r\n/g, '\n');
-const toDisk = (text, eol) => (eol === '\n' ? text : text.replace(/\n/g, eol));
+
+// Offset in the raw disk string of editor offset `pos` (each raw '\r\n' is one editor '\n').
+function rawOffset(raw, pos) {
+  let e = 0;
+  let r = 0;
+  while (e < pos && r < raw.length) {
+    r += raw[r] === '\r' && raw[r + 1] === '\n' ? 2 : 1;
+    e++;
+  }
+  return r;
+}
+
+// The ending of the raw line containing raw offset r: the next line break after r, else the one before, else `fallback`.
+function eolAt(raw, r, fallback) {
+  const next = raw.indexOf('\n', r);
+  if (next >= 0) return next > 0 && raw[next - 1] === '\r' ? '\r\n' : '\n';
+  const prev = raw.lastIndexOf('\n', r - 1);
+  if (prev >= 0) return prev > 0 && raw[prev - 1] === '\r' ? '\r\n' : '\n';
+  return fallback;
+}
+
+// Disk form of editor text `text`, given the raw disk string and its editor form `base`.
+export function splice(raw, base, text, fallbackEol = '\n') {
+  if (text === base) return raw;
+  let a = 0;
+  const max = Math.min(base.length, text.length);
+  while (a < max && base.charCodeAt(a) === text.charCodeAt(a)) a++;
+  let b = 0;
+  while (b < max - a && base.charCodeAt(base.length - 1 - b) === text.charCodeAt(text.length - 1 - b)) b++;
+  const rStart = rawOffset(raw, a);
+  const rEnd = rawOffset(raw, base.length - b);
+  const eol = eolAt(raw, rStart, fallbackEol);
+  const middle = text.slice(a, text.length - b);
+  return raw.slice(0, rStart) + (eol === '\n' ? middle : middle.replace(/\n/g, eol)) + raw.slice(rEnd);
+}
 
 export class TabState {
   constructor() {
-    this.tabs = new Map(); // path → {eol, disk, text, conflict, prevDisk}
+    this.tabs = new Map(); // path → {eol, raw, disk, text, conflict, prev}
   }
 
   get(path) {
@@ -28,16 +65,15 @@ export class TabState {
   paths() { return [...this.tabs.keys()]; }
 
   open(path, diskText) {
-    const eol = detectEol(diskText);
     const text = toEditor(diskText);
-    this.tabs.set(path, { eol, disk: text, text, conflict: null, prevDisk: null });
+    this.tabs.set(path, { eol: detectEol(diskText), raw: diskText, disk: text, text, conflict: null, prev: null });
   }
 
   close(path) { this.tabs.delete(path); }
 
   text(path) { return this.get(path).text; }
   eol(path) { return this.get(path).eol; }
-  diskText(path) { const t = this.get(path); return toDisk(t.disk, t.eol); }
+  diskText(path) { return this.get(path).raw; }
   isDirty(path) { const t = this.get(path); return t.text !== t.disk; }
   conflict(path) { return this.get(path).conflict; }
 
@@ -52,13 +88,14 @@ export class TabState {
     const fresh = toEditor(newDiskText);
     if (fresh === t.disk) return 'unchanged';
     if (t.text === t.disk || t.text === fresh) {
+      t.raw = newDiskText;
       t.disk = fresh;
       t.text = fresh;
       t.eol = detectEol(newDiskText);
       t.conflict = null;
       return 'reloaded';
     }
-    t.conflict = { kind: 'disk', text: fresh, eol: detectEol(newDiskText) };
+    t.conflict = { kind: 'disk', text: fresh, raw: newDiskText };
     return 'conflict';
   }
 
@@ -80,7 +117,7 @@ export class TabState {
     const t = this.get(path);
     const c = t.conflict;
     if (!c) return;
-    if (c.kind === 'disk') { t.disk = c.text; t.text = c.text; t.eol = c.eol; } else t.text = c.text;
+    if (c.kind === 'disk') { t.raw = c.raw; t.disk = c.text; t.text = c.text; t.eol = detectEol(c.raw); } else t.text = c.text;
     t.conflict = null;
   }
 
@@ -90,34 +127,36 @@ export class TabState {
     const t = this.get(path);
     const c = t.conflict;
     if (!c) return;
-    if (c.kind === 'disk') { t.disk = c.text; t.eol = c.eol; }
+    if (c.kind === 'disk') { t.raw = c.raw; t.disk = c.text; t.eol = detectEol(c.raw); }
     t.conflict = null;
   }
 
   // Mark the buffer as written and return it in disk form. If the write then fails, call revertSave.
   save(path) {
     const t = this.get(path);
-    t.prevDisk = t.disk;
+    const out = splice(t.raw, t.disk, t.text, t.eol);
+    t.prev = { raw: t.raw, disk: t.disk };
+    t.raw = out;
     t.disk = t.text;
     t.conflict = null;
-    return toDisk(t.text, t.eol);
+    return out;
   }
 
   revertSave(path) {
     const t = this.get(path);
-    if (t.prevDisk !== null) t.disk = t.prevDisk;
-    t.prevDisk = null;
+    if (t.prev) { t.raw = t.prev.raw; t.disk = t.prev.disk; }
+    t.prev = null;
   }
 
   // Unsaved buffers, disk form: what the agent and the compiler see.
   buffers() {
     const out = {};
-    for (const [p, t] of this.tabs) if (t.text !== t.disk) out[p] = toDisk(t.text, t.eol);
+    for (const [p, t] of this.tabs) if (t.text !== t.disk) out[p] = splice(t.raw, t.disk, t.text, t.eol);
     return out;
   }
 
   buffer(path) {
     const t = this.get(path);
-    return toDisk(t.text, t.eol);
+    return splice(t.raw, t.disk, t.text, t.eol);
   }
 }

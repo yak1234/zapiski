@@ -314,7 +314,9 @@ function onEditorChange(p, text) {
   tabs.edit(p, text);
   const dirty = tabs.isDirty(p);
   if (dirty !== wasDirty) renderTabs();
-  scheduleBuffer(p);
+  // The first edit reaches main at once (an agent edit right after it must go to the buffer, not the file);
+  // later keystrokes are debounced.
+  if (dirty && !wasDirty) sendBuffer(p); else scheduleBuffer(p);
   if (!dirty) clearRecoveryFor(p);
   if (settings.autosave) {
     clearTimeout(autosaveTimer);
@@ -327,6 +329,11 @@ function onEditorChange(p, text) {
 async function save(p) {
   if (!p || !tabs.has(p)) return;
   if (!tabs.isDirty(p) && !deleted.has(p)) { status(`${basename(p)}: no changes to save`); return; }
+  if (tabs.conflict(p)) {
+    // Saving now would overwrite the other version without the user choosing; the bar above the text decides.
+    notice({ title: `${p} was not saved`, body: 'Choose an option in the bar above the text first (Reload or Keep mine), then save.', kind: 'warn' });
+    return;
+  }
   const text = tabs.save(p);
   renderTabs();
   try {

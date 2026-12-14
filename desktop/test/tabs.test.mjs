@@ -143,3 +143,56 @@ test('a byte-order mark is kept through open and save', () => {
   t.edit('a.tex', '﻿x\ny\n');
   assert.equal(t.save('a.tex'), '﻿x\r\ny\r\n');
 });
+
+test('mixed line endings: editing one line leaves every other byte identical', () => {
+  const t = new TabState();
+  const disk = 'a\r\nb\nc\nd\r\ne';
+  t.open('m.tex', disk);
+  assert.equal(t.text('m.tex'), 'a\nb\nc\nd\ne');
+  t.edit('m.tex', 'a\nb\nC\nd\ne');
+  assert.equal(t.buffer('m.tex'), 'a\r\nb\nC\nd\r\ne');
+  assert.equal(t.save('m.tex'), 'a\r\nb\nC\nd\r\ne');
+  // a second edit after the save splices against the newly saved text
+  t.edit('m.tex', 'a\nb\nC\nd\ne!');
+  assert.equal(t.save('m.tex'), 'a\r\nb\nC\nd\r\ne!');
+});
+
+test('mixed line endings: inserted lines take the line ending of the line they are inserted into', () => {
+  const t = new TabState();
+  t.open('m.tex', 'a\r\nb\nc\n');
+  t.edit('m.tex', 'a\nb\nnew1\nnew2\nc\n'); // inserted after "b\n" (an LF line)
+  assert.equal(t.save('m.tex'), 'a\r\nb\nnew1\nnew2\nc\n');
+  t.edit('m.tex', 'a\nX\nY\nb\nnew1\nnew2\nc\n'); // inserted at the start of "b" — next ending is LF
+  const out = t.save('m.tex');
+  assert.ok(out.startsWith('a\r\n'), out);
+  assert.ok(out.endsWith('b\nnew1\nnew2\nc\n'), out);
+});
+
+test('a lone \\r is a character: kept through open, edit elsewhere and save; undoing makes the tab clean', () => {
+  const t = new TabState();
+  const disk = 'one\rtwo\r\nthree\n';
+  t.open('r.tex', disk);
+  assert.equal(t.text('r.tex'), 'one\rtwo\nthree\n');
+  t.edit('r.tex', 'one\rtwo\nthree!\n');
+  assert.equal(t.save('r.tex'), 'one\rtwo\r\nthree!\n');
+  t.edit('r.tex', 'one\rtwo\nthree!!\n');
+  t.edit('r.tex', 'one\rtwo\nthree!\n'); // undo back to the saved text
+  assert.equal(t.isDirty('r.tex'), false);
+});
+
+test('buffers() for a mixed file use the same splice as save', () => {
+  const t = new TabState();
+  t.open('m.tex', 'a\r\nb\nc');
+  t.edit('m.tex', 'a\nb\ncc');
+  assert.deepEqual(t.buffers(), { 'm.tex': 'a\r\nb\ncc' });
+});
+
+test('revertSave after a splice restores the old disk text', () => {
+  const t = new TabState();
+  t.open('m.tex', 'a\r\nb\n');
+  t.edit('m.tex', 'a\nB\n');
+  t.save('m.tex');
+  t.revertSave('m.tex');
+  assert.equal(t.diskText('m.tex'), 'a\r\nb\n');
+  assert.equal(t.isDirty('m.tex'), true);
+});

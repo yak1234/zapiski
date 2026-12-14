@@ -14,6 +14,10 @@ export const LATEX_EXT = ['tex', 'sty', 'cls', 'ltx', 'dtx', 'bbx', 'cbx', 'lbx'
 export const MARKDOWN_EXT = ['md', 'markdown', 'mdown', 'mkd'];
 export const BIB_EXT = ['bib'];
 
+// Lines split on '\n' only: a lone '\r' in a file stays a character instead of becoming a line break that would be
+// written back as '\n' (TabState turns '\r\n' into '\n' and back).
+const LINES = EditorState.lineSeparator.of('\n');
+
 export function extOf(path) {
   const base = path.split('/').pop();
   const i = base.lastIndexOf('.');
@@ -167,10 +171,11 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys })
   let current = null;
   let quiet = false; // set while the program (not the user) replaces a document
 
-  const view = new EditorView({ parent, state: EditorState.create({ doc: '' }) });
+  const view = new EditorView({ parent, state: EditorState.create({ doc: '', extensions: LINES }) });
 
   function extensionsFor(path) {
     return [
+      LINES,
       Prec.high(keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { onSave(); return true; } }])),
       basicSetup,
       keymap.of([indentWithTab]),
@@ -226,7 +231,7 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys })
       states.delete(path);
       if (current === path) {
         current = null;
-        view.setState(EditorState.create({ doc: '' }));
+        view.setState(EditorState.create({ doc: '', extensions: LINES }));
       }
     },
 

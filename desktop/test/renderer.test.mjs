@@ -203,3 +203,55 @@ test('renderer: closing the window keeps dirty buffers as recovery copies; autos
   assert.equal(JSON.stringify(r.calls.settingsSet.at(-1)), '{"autosave":true}'); // object made in the page's realm
   assert.deepEqual(r.calls.writeFile.at(-1), ['notes.md', 'x# Notes\n']); // turning it on saves dirty tabs
 });
+
+test('renderer: a lone CR stays a character in CodeMirror; edit + revert is clean; save keeps every other byte', async () => {
+  const files = { ...FILES(), 'cr.tex': 'one\rtwo\r\nthree\nfour\r\n' };
+  const r = await boot(files);
+  r.click(r.$('[data-path="cr.tex"]'));
+  await wait(50);
+  const v = r.view();
+  assert.equal(v.state.doc.lines, 4); // "one\rtwo", "three", "four", ""
+  assert.equal(v.state.doc.toString(), 'one\rtwo\nthree\nfour\n');
+  v.dispatch({ changes: { from: 0, insert: 'X' } });
+  assert.ok(r.$('.tab.dirty'));
+  v.dispatch({ changes: { from: 0, to: 1 } });
+  assert.equal(r.$('.tab.dirty'), null);
+  const at = v.state.doc.line(2).to;
+  v.dispatch({ changes: { from: at, insert: '!' } });
+  r.window.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 's', metaKey: true }));
+  await wait(50);
+  assert.deepEqual(r.calls.writeFile.at(-1), ['cr.tex', 'one\rtwo\r\nthree!\nfour\r\n']);
+});
+
+test('renderer: the first edit reaches main at once; later keystrokes are debounced', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="notes.md"]'));
+  await wait(50);
+  r.view().dispatch({ changes: { from: 0, insert: 'a' } });
+  assert.deepEqual(r.calls.updateBuffer.at(-1), ['notes.md', 'a# Notes\n']);
+  r.view().dispatch({ changes: { from: 1, insert: 'b' } });
+  assert.deepEqual(r.calls.updateBuffer.at(-1), ['notes.md', 'a# Notes\n']);
+  await wait(400);
+  assert.deepEqual(r.calls.updateBuffer.at(-1), ['notes.md', 'ab# Notes\n']);
+});
+
+test('renderer: saving with an open conflict bar does not write; it asks to settle the bar first', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="notes.md"]'));
+  await wait(50);
+  r.view().dispatch({ changes: { from: 0, insert: 'MINE ' } });
+  await r.api.writeFile('notes.md', 'theirs\n');
+  const writes = r.calls.writeFile.length;
+  r.handlers.watch({ event: 'change', path: 'notes.md' });
+  await wait(300);
+  assert.equal(r.$('#tab-notice').hidden, false);
+  r.window.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 's', metaKey: true }));
+  await wait(50);
+  assert.equal(r.calls.writeFile.length, writes);
+  assert.ok(r.$$('.notice.warn').some((x) => /was not saved/.test(x.textContent)));
+  // Keep mine, then saving overwrites deliberately
+  r.click([...r.$('#tab-notice').querySelectorAll('button')].find((b) => b.textContent === 'Keep mine'));
+  r.window.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 's', metaKey: true }));
+  await wait(50);
+  assert.deepEqual(r.calls.writeFile.at(-1), ['notes.md', 'MINE # Notes\n']);
+});
