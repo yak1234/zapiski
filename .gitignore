@@ -8,3 +8,11 @@ build/
 desktop/node_modules/
 desktop/out/
 .zapiski/
+desktop/out.noindex/
+desktop/editor/dist/
+# ONLYOFFICE offline build: fetched by desktop/scripts/fetch-onlyoffice.mjs; only VERSION and LICENSE are committed.
+desktop/vendor/onlyoffice/*
+!desktop/vendor/onlyoffice/VERSION
+!desktop/vendor/onlyoffice/LICENSE
+desktop/test-results/
+desktop/playwright-report/

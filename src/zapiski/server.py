@@ -8,6 +8,7 @@ Indexing (update / embed) runs as one background job at a time, with progress th
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import traceback
@@ -23,6 +24,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__
+from .bibtex import MetadataMissing, bibtex_for
 from .config import CollectionConfig, ZapiskiConfig, load_config, save_config
 from .daemon import DaemonError, LlamaDaemonManager
 from .indexer import embed_missing, sync_all
@@ -327,6 +329,57 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
             return _err(404, f"No document matches {ref}")
         return JSONResponse(asdict(res))
 
+    async def chats(request: Request) -> JSONResponse:
+        folder = request.query_params.get("folder", "")
+        if not folder:
+            return _err(400, "folder is required")
+        return JSONResponse(stores.get(current_cfg()).list_chats(folder))
+
+    async def chat(request: Request) -> JSONResponse:
+        chat_id = request.path_params["chat_id"]
+        store = stores.get(current_cfg())
+        if request.method == "PUT":
+            try:
+                body = await request.json()
+            except ValueError:
+                return _err(400, "The body must be JSON")
+            if not isinstance(body, dict) or not isinstance(body.get("folder"), str) or not body["folder"]:
+                return _err(400, "folder is required")
+            if not isinstance(body.get("title"), str) or not isinstance(body.get("messages"), list):
+                return _err(400, "title (text) and messages (list) are required")
+            updated = time.time()
+            store.put_chat(chat_id, body["folder"], body["title"], json.dumps(body["messages"], ensure_ascii=False), updated)
+            return JSONResponse({"chat_id": chat_id, "updated": updated})
+        if request.method == "DELETE":
+            if not store.delete_chat(chat_id):
+                return _err(404, f"No chat {chat_id}")
+            return JSONResponse({"deleted": chat_id})
+        row = store.get_chat(chat_id)
+        if row is None:
+            return _err(404, f"No chat {chat_id}")
+        return JSONResponse(
+            {
+                "chat_id": row["chat_id"],
+                "folder": row["folder"],
+                "title": row["title"],
+                "messages": json.loads(row["messages_json"]),
+                "updated": row["updated"],
+            }
+        )
+
+    async def bibtex(request: Request) -> JSONResponse:
+        ref = request.query_params.get("docid", "").strip()
+        if not ref:
+            return _err(400, "docid is required")
+        row = stores.get(current_cfg()).find_document(ref)
+        if row is None:
+            return _err(404, f"No document matches {ref}")
+        try:
+            key, text = bibtex_for(row)
+        except MetadataMissing as exc:
+            return _err(422, str(exc))
+        return JSONResponse({"key": key, "bibtex": text})
+
     async def jobs(request: Request) -> JSONResponse:
         body = await request.json()
         action = body.get("action")
@@ -352,6 +405,9 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
         Route("/api/collections/{name}/documents", documents),
         Route("/api/search", search, methods=["POST"]),
         Route("/api/document", document),
+        Route("/api/editor/chats", chats),
+        Route("/api/editor/chats/{chat_id}", chat, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/bibtex", bibtex),
         Route("/api/jobs", jobs, methods=["POST"]),
         Route("/api/jobs/{id}", job),
         Mount("/ui", StaticFiles(directory=UI_DIR), name="ui"),

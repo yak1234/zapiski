@@ -10,6 +10,7 @@ import io
 import json
 import re
 import shutil
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -1221,6 +1222,38 @@ def _cmd_mcp(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _zapiski_app_candidates() -> list[Path]:
+    """Where the Zapiski desktop app is looked for, in order."""
+    return [Path.home() / "Applications" / "Zapiski.app", Path("/Applications/Zapiski.app")]
+
+
+def _cmd_edit(args: argparse.Namespace) -> int:
+    """Open a folder in the desktop app's editor: `open -n -a Zapiski --args --edit <abs folder>`.
+
+    `-n` starts a new app process even when Zapiski is running; that process hands the folder to the running app
+    (Electron single-instance lock, `second-instance` event) and quits. Without `-n`, macOS only activates the
+    running app and the folder is never delivered.
+    """
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.is_dir():
+        print(f"Error: not a folder: {folder}", file=sys.stderr)
+        return 1
+    if sys.platform != "darwin":
+        print("Error: zapiski edit opens the macOS Zapiski app and only works on macOS.", file=sys.stderr)
+        return 1
+    candidates = _zapiski_app_candidates()
+    if not any(c.is_dir() for c in candidates):
+        looked = "\n  ".join(str(c) for c in candidates)
+        print(f"Error: the Zapiski app is not installed. Looked for:\n  {looked}", file=sys.stderr)
+        return 1
+    cmd = ["open", "-n", "-a", "Zapiski", "--args", "--edit", str(folder)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Error: {' '.join(cmd)} failed (exit {res.returncode}):\n{res.stdout}{res.stderr}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_serve(cfg: ZapiskiConfig, args: argparse.Namespace) -> int:
     from .server import serve
 
@@ -1378,6 +1411,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv = sub.add_parser("serve", help="Serve the Zapiski app and its local API on 127.0.0.1")
     p_srv.add_argument("--port", type=int, default=7700, help="Port (0 picks a free one and prints it)")
 
+    # edit (desktop editor)
+    p_edit = sub.add_parser("edit", help="Open a folder in the Zapiski desktop editor (macOS)")
+    p_edit.add_argument("folder", nargs="?", default=".", help="Folder to open (default: .)")
+
     return parser
 
 
@@ -1391,6 +1428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "edit":
+        return _cmd_edit(args)
 
     cfg = load_config(force_global=args.force_global, index_name=args.index_name)
 

@@ -152,6 +152,19 @@ DOC_ALIASES_SCHEMA = pa.schema(
     ]
 )
 
+# Agent chats of the editor window. Not a corpus table: it is outside DATA_TABLES, so versions, tags,
+# restore and the store log leave it alone. `messages_json` holds the whole message list as JSON text.
+EDITOR_CHATS_TABLE = "editor_chats"
+EDITOR_CHATS_SCHEMA = pa.schema(
+    [
+        pa.field("chat_id", pa.string(), nullable=False),
+        pa.field("folder", pa.string(), nullable=False),
+        pa.field("title", pa.string(), nullable=False),
+        pa.field("messages_json", pa.large_string(), nullable=False),
+        pa.field("updated", pa.float64(), nullable=False),
+    ]
+)
+
 TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "documents": DOCUMENTS_SCHEMA,
     "sections": SECTIONS_SCHEMA,
@@ -234,7 +247,7 @@ def _sql_in(values: Sequence[str]) -> str:
 
 def _arrow_rows(name: str, rows: list[dict]) -> pa.Table:
     """Build and validate a table's rows (types and non-null columns) before anything is written."""
-    schema = TABLE_SCHEMAS[name]
+    schema = EDITOR_CHATS_SCHEMA if name == EDITOR_CHATS_TABLE else TABLE_SCHEMAS[name]
     tbl = pa.Table.from_pylist(rows, schema=schema)
     for field in schema:
         if not field.nullable and tbl.column(field.name).null_count:
@@ -284,6 +297,10 @@ class Store:
                         db.create_table(name, schema=schema)
                 if store._log_table().count_rows() == 0:
                     store._log("create")
+        if EDITOR_CHATS_TABLE not in set(db.list_tables()):
+            with store.writing():
+                if EDITOR_CHATS_TABLE not in set(db.list_tables()):
+                    db.create_table(EDITOR_CHATS_TABLE, schema=EDITOR_CHATS_SCHEMA)
         if store._missing_document_columns():
             with store.writing():
                 if store._add_missing_document_columns():
@@ -638,6 +655,33 @@ class Store:
             )
             self._table("documents").merge_insert("doc_key").when_matched_update_all().execute(src)
             self._log("set_metadata")
+
+    # -- editor chats (table `editor_chats`, outside the corpus tables and the store log)
+
+    def put_chat(self, chat_id: str, folder: str, title: str, messages_json: str, updated: float) -> None:
+        """Insert or replace one chat, keyed by chat_id."""
+        tbl = _arrow_rows(
+            EDITOR_CHATS_TABLE,
+            [{"chat_id": chat_id, "folder": folder, "title": title, "messages_json": messages_json, "updated": updated}],
+        )
+        with self.writing():
+            self._table(EDITOR_CHATS_TABLE).merge_insert("chat_id").when_matched_update_all().when_not_matched_insert_all().execute(tbl)
+
+    def get_chat(self, chat_id: str) -> dict | None:
+        rows = self._rows(EDITOR_CHATS_TABLE, f"chat_id = {sql_str(chat_id)}")
+        return rows[0] if rows else None
+
+    def list_chats(self, folder: str) -> list[dict]:
+        """`chat_id`, `title`, `updated` of the chats of one folder, newest first (messages are not read)."""
+        rows = self._rows(EDITOR_CHATS_TABLE, f"folder = {sql_str(folder)}", ["chat_id", "title", "updated"])
+        return sorted(rows, key=lambda r: r["updated"], reverse=True)
+
+    def delete_chat(self, chat_id: str) -> bool:
+        with self.writing():
+            if not self._rows(EDITOR_CHATS_TABLE, f"chat_id = {sql_str(chat_id)}", ["chat_id"]):
+                return False
+            self._table(EDITOR_CHATS_TABLE).delete(f"chat_id = {sql_str(chat_id)}")
+            return True
 
     def bib_entries(self, collection: str | None = None) -> list[dict]:
         where = f"collection = {sql_str(collection)}" if collection is not None else None
@@ -1005,6 +1049,6 @@ class Store:
     def optimize(self) -> None:
         """Compact all tables and prune untagged versions older than 30 days."""
         with self.writing():
-            for t in (*DATA_TABLES, LOG_TABLE):
+            for t in (*DATA_TABLES, LOG_TABLE, EDITOR_CHATS_TABLE):
                 self._table(t).optimize(cleanup_older_than=RETENTION)
             self._log("optimize")
