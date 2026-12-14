@@ -251,6 +251,40 @@ export async function createAgentHost({
     return { abs, rel: inside ? r.split(path.sep).join('/') : abs, inside };
   }
 
+  // resolvePath, with the name as the disk spells it (a case-insensitive disk accepts MAIN.TEX for main.tex; the
+  // checkpoints know only main.tex). For a path that does not exist yet, its deepest existing folder is resolved.
+  function realPath(p) {
+    const r = resolvePath(p);
+    if (!r.inside) return r;
+    let probe = r.abs;
+    const tail = [];
+    for (;;) {
+      try {
+        const real = path.join(fs.realpathSync.native(probe), ...tail);
+        const rel = path.relative(folderReal, real);
+        if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return r;
+        return { abs: real, rel: rel.split(path.sep).join('/'), inside: true };
+      } catch {
+        if (path.dirname(probe) === probe) return r;
+        tail.unshift(path.basename(probe));
+        probe = path.dirname(probe);
+      }
+    }
+  }
+
+  // Before an agent tool writes an existing file that .gitignore keeps out of the checkpoints: track it from its
+  // current state, so the edit's diff and Undo (per edit and per turn) have a base. The turn's own start snapshot
+  // does not hold the file, so it is undone to this snapshot (turn.bases), like an author's save.
+  async function trackIgnored(chat, p) {
+    const turn = chat.turn;
+    if (!turn || buffers.get(resolvePath(p).rel) !== undefined) return;
+    const { abs, rel, inside } = realPath(p);
+    if (!inside || !fs.existsSync(abs) || !(await checkpoints.isIgnored(rel))) return;
+    const snap = await checkpoints.snapshot(`track ${rel} (ignored by .gitignore) before an agent edit (turn ${turn.turnId})`, { force: [rel] });
+    turn.prevSnap[rel] = snap;
+    turn.bases = { ...(turn.bases ?? {}), [rel]: turn.bases?.[rel] ?? snap };
+  }
+
   function currentOf(p) {
     const { abs, rel } = resolvePath(p);
     const buf = buffers.get(rel);
@@ -273,6 +307,7 @@ export async function createAgentHost({
     chat.pendingEdits = [];
     let r;
     try {
+      if ((EDIT_TOOLS.has(name) || name.startsWith('docx_')) && typeof args.path === 'string') await trackIgnored(chat, args.path);
       r = await tool.execute(callId, args);
     } catch (e) {
       r = { content: [{ type: 'text', text: `Error: ${e?.message ?? e}` }], details: {} };
@@ -305,18 +340,24 @@ export async function createAgentHost({
 
   async function recordEdit(chat, { path: p, target }, before) {
     const turn = chat.turn;
-    const { abs, rel, inside } = resolvePath(p);
+    const { abs, rel, inside } = target === 'disk' ? realPath(p) : resolvePath(p);
     const editId = `e-${crypto.randomUUID()}`;
     const afterText = target === 'buffer' ? buffers.get(rel) : fs.readFileSync(abs, 'utf8');
     let rec;
+    let d = null;
     if (target === 'disk' && inside) {
-      const snap = await checkpoints.snapshot(`edit ${editId} (turn ${turn.turnId})`);
+      // Forced: a new file in a .gitignore'd folder is checkpointed too (trackIgnored covers existing ones).
+      const snap = await checkpoints.snapshot(`edit ${editId} (turn ${turn.turnId})`, { force: [rel] });
       const from = turn.prevSnap[rel] ?? turn.before;
-      const d = (await checkpoints.diff(from, snap)).find((x) => x.path === rel) ?? { added: 0, removed: 0, patch: '' };
+      d = (await checkpoints.diff(from, snap)).find((x) => x.path === rel) ?? null;
       turn.prevSnap[rel] = snap;
-      rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'checkpoint', from, to: snap, patch: d.patch, added: d.added, removed: d.removed };
-    } else {
-      // Buffers and paths outside the folder are not in the folder checkpoints: diff the text itself.
+      if (d || !before || before.text === afterText) {
+        d = d ?? { added: 0, removed: 0, patch: '' };
+        rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'checkpoint', from, to: snap, patch: d.patch, added: d.added, removed: d.removed };
+      }
+    }
+    if (!rec) {
+      // Buffers, paths outside the folder, and a disk file the checkpoints did not catch: diff the text itself.
       const beforeText = before?.text ?? '';
       const patch = textPatch(rel, beforeText, afterText);
       rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'text', before: beforeText, after: afterText, existed: before?.text !== null && before?.text !== undefined, patch, ...countPatch(patch) };
@@ -662,7 +703,11 @@ export async function createAgentHost({
       const chat = await getChat(chatId);
       const e = await findEdit(chat, editId);
       if (!e) throw new Error(`no edit ${editId} in chat ${chatId}`);
-      if (e.kind === 'checkpoint') return checkpoints.undo(e.from, e.to, [e.path]);
+      if (e.kind === 'checkpoint') {
+        const r = await checkpoints.undo(e.from, e.to, [e.path]);
+        if (!r.missing?.length) return r;
+        return { ...r, ok: false, error: `Nothing was undone: ${r.missing.join(', ')} ${r.missing.length === 1 ? 'is' : 'are'} not in this edit's checkpoints and differ${r.missing.length === 1 ? 's' : ''} from the state before the edit.` };
+      }
       return undoText(e);
     },
 

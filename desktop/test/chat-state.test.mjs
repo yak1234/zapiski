@@ -222,3 +222,14 @@ test('chat-state: the panel default model is the runtime default', async () => {
   const runtime = await import('../src/agent/runtime.mjs');
   assert.equal(DEFAULT_MODEL, runtime.DEFAULT_MODEL);
 });
+
+test('chat-state: an undo result with an error message (nothing restored) is shown as an undo error, not as undone', () => {
+  let s = fold(createChatState('c1'), [
+    { type: 'user', text: 'go', mode: 'send' },
+    { type: 'edit', chatId: 'c1', turnId: 'T1', editId: 'e1', path: 'notes/a.tex', target: 'disk', patch: '', added: 0, removed: 0 },
+  ]);
+  s = chatReducer(s, { type: 'undo_edit_result', editId: 'e1', result: { ok: false, conflicts: [], missing: ['notes/a.tex'], error: 'Nothing was undone: notes/a.tex is not in this edit\'s checkpoints.' } });
+  const e = s.items.find((i) => i.id === 'e1');
+  assert.equal(e.undone, false);
+  assert.match(e.undoError, /Nothing was undone: notes\/a\.tex/);
+});

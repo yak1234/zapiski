@@ -284,3 +284,49 @@ test('deleting the last file of a nested repo snapshots and undo restores it', a
   assert.equal(r.ok, true);
   assert.equal(rd(f, 'paper/only.tex').toString(), 'o\r\n');
 });
+
+test('snapshot force-tracks given paths even when .gitignore ignores them; isIgnored tells', async () => {
+  const f = makeFolder();
+  wr(f, '.gitignore', 'notes/\n');
+  wr(f, 'notes/a.tex', 'original\n');
+  const cp = new Checkpoints(f);
+  assert.equal(await cp.isIgnored('notes/a.tex'), true);
+  assert.equal(await cp.isIgnored('.gitignore'), false);
+  const s1 = await cp.snapshot('b', { force: ['notes/a.tex'] });
+  assert.equal(await cp.isIgnored('notes/a.tex'), false, 'tracked in the shadow index now');
+  wr(f, 'notes/a.tex', 'changed\n');
+  const s2 = await cp.snapshot('a');
+  assert.deepEqual((await cp.diff(s1, s2)).map((d) => d.path), ['notes/a.tex']);
+  const r = await cp.undo(s1, s2, ['notes/a.tex']);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(rd(f, 'notes/a.tex').toString(), 'original\n');
+});
+
+test('undo of a path not in the checkpoints that differs from before is not ok (missing), never a silent no-op', async () => {
+  const f = makeFolder();
+  wr(f, '.gitignore', 'notes/\n');
+  wr(f, 'notes/a.tex', 'original\n');
+  const cp = new Checkpoints(f);
+  const s1 = await cp.snapshot('b');
+  wr(f, 'notes/a.tex', 'changed\n');
+  const s2 = await cp.snapshot('a');
+  const r = await cp.undo(s1, s2, ['notes/a.tex']);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.missing, ['notes/a.tex']);
+  assert.equal(rd(f, 'notes/a.tex').toString(), 'changed\n');
+});
+
+test('undo returns redoTo: undoing from undoId to redoTo re-applies the change', async () => {
+  const f = makeFolder();
+  wr(f, 'a.tex', 'one\ntwo\n');
+  const cp = new Checkpoints(f);
+  const before = await cp.snapshot('b');
+  wr(f, 'a.tex', 'one\nAGENT\n');
+  const after = await cp.snapshot('a');
+  const u = await cp.undo(before, after);
+  assert.ok(u.redoTo);
+  assert.equal(rd(f, 'a.tex').toString(), 'one\ntwo\n');
+  const r = await cp.undo(u.undoId, u.redoTo);
+  assert.equal(r.ok, true);
+  assert.equal(rd(f, 'a.tex').toString(), 'one\nAGENT\n');
+});

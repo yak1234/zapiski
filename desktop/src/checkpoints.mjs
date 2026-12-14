@@ -79,11 +79,22 @@ export class Checkpoints {
     return run;
   }
 
-  snapshot(label) {
-    return this._serial(() => this._snapshot(label));
+  // force: folder-relative paths added even when .gitignore ignores them (files the agent or the author writes in a
+  // turn). Once in the shadow index they stay tracked, so later snapshots (`add -A`) keep following them.
+  snapshot(label, { force = [] } = {}) {
+    return this._serial(() => this._snapshot(label, force));
   }
 
-  async _snapshot(label) {
+  // True when .gitignore (or the nested-repo excludes) ignores rel and the shadow index does not track it yet.
+  isIgnored(rel) {
+    return this._serial(async () => {
+      // Through stdin: check-ignore does not take --literal-pathspecs.
+      const { code, stdout } = await this._run([`--git-dir=${this.gitDir}`, `--work-tree=${this.folder}`, 'check-ignore', '-z', '--stdin'], { shadow: true, input: `${rel}\0`, allowExit: [1] });
+      return code === 0 && stdout.length > 0;
+    });
+  }
+
+  async _snapshot(label, force = []) {
     const nested = await this._nestedRepos();
     const esc = (r) => '/' + r.replace(/[\\*?[\]!#]/g, '\\$&').replace(/^ /, '\\ ');
     fs.writeFileSync(path.join(this.gitDir, 'info', 'exclude'), ['.git', ...nested.map(esc)].join('\n') + '\n');
@@ -101,6 +112,7 @@ export class Checkpoints {
       }
     }
     if (files.length) await this._git(['update-index', '--add', '-z', '--stdin'], { input: files.join('\0') + '\0' });
+    if (force.length) await this._git(['update-index', '--add', '--remove', '-z', '--stdin'], { input: force.join('\0') + '\0' });
     await this._git(['commit', '-q', '--allow-empty', '--no-verify', '--no-gpg-sign', '-m', String(label)]);
     const { stdout } = await this._git(['rev-parse', 'HEAD']);
     return stdout.trim();
@@ -164,11 +176,22 @@ export class Checkpoints {
     return this._serial(async () => {
       const undoId = await this._snapshot(`before undo of ${beforeId.slice(0, 12)}..${afterId.slice(0, 12)}`);
       let changed = await this._changed(beforeId, afterId);
+      const conflicts = [];
+      // Asked-for paths with no change between the two checkpoints: nothing to restore. When such a file differs
+      // from its state at beforeId (e.g. .gitignore kept it out of the checkpoints), the undo did not happen.
+      const missing = [];
       if (paths) {
         const want = new Set(paths);
+        const inDiff = new Set(changed);
         changed = changed.filter((p) => want.has(p));
+        for (const p of paths) {
+          if (inDiff.has(p)) continue;
+          const before = await this._blob(beforeId, p);
+          const current = this._current(path.join(this.folder, p));
+          const same = before === null || current === null ? before === current : before.link === current.link && before.data.equals(current.data);
+          if (!same) missing.push(p);
+        }
       }
-      const conflicts = [];
       for (const p of changed) {
         const abs = path.join(this.folder, p);
         const before = await this._blob(beforeId, p);
@@ -193,7 +216,9 @@ export class Checkpoints {
         if (merged === null) conflicts.push(p);
         else this._write(abs, { link: false, data: merged });
       }
-      return { ok: conflicts.length === 0, conflicts, undoId };
+      // The state right after the undo: undo(undoId, redoTo) reverses this undo (an undo is itself undoable).
+      const redoTo = await this._snapshot(`after undo of ${beforeId.slice(0, 12)}..${afterId.slice(0, 12)}`);
+      return { ok: conflicts.length === 0 && missing.length === 0, conflicts, missing, undoId, redoTo };
     });
   }
 

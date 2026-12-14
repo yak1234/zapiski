@@ -524,6 +524,7 @@ test('a failing after-turn snapshot is an error event and the chat stays usable'
     snapshot: (label) => (failOnce && String(label).startsWith('after turn') ? (failOnce = false, Promise.reject(new Error('disk full'))) : real.snapshot(label)),
     diff: (...a) => real.diff(...a),
     undo: (...a) => real.undo(...a),
+    isIgnored: (rel) => real.isIgnored(rel),
   };
   const f = fauxModels();
   f.faux.setResponses([fauxAssistantMessage('first'), fauxAssistantMessage('second')]);
@@ -545,7 +546,7 @@ test('stop() while the turn is still starting cancels it before the model is cal
   let first = true;
   const gated = {
     snapshot: async (label) => { if (first && String(label).startsWith('before turn')) { first = false; reached.resolve(); await slow.promise; } return real.snapshot(label); },
-    diff: (...a) => real.diff(...a), undo: (...a) => real.undo(...a),
+    diff: (...a) => real.diff(...a), undo: (...a) => real.undo(...a), isIgnored: (rel) => real.isIgnored(rel),
   };
   const f = fauxModels();
   f.faux.setResponses([fauxAssistantMessage('should not run'), fauxAssistantMessage('later')]);
@@ -617,3 +618,62 @@ for (const how of ['undoEdit', 'undoTurn']) {
     await h.dispose();
   });
 }
+
+// Review finding: a path .gitignore ignores was invisible to the checkpoints, so Undo reported ok and restored nothing.
+for (const how of ['undoEdit', 'undoTurn']) {
+  test(`a file under a .gitignore'd folder: write, then ${how} restores it`, async () => {
+    const folder = makeFolder();
+    fs.writeFileSync(path.join(folder, '.gitignore'), 'notes/\n');
+    fs.mkdirSync(path.join(folder, 'notes'));
+    fs.writeFileSync(path.join(folder, 'notes', 'a.tex'), 'original notes\n');
+    const { h, events, faux } = await host(folder);
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('write', { path: 'notes/a.tex', content: 'overwritten\n' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('write', { path: 'notes/new.tex', content: 'brand new\n' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage('done'),
+    ]);
+    const turn = await h.send(`chat-ign-${how}`, { text: 'overwrite the notes', context: ctx() });
+    assert.equal(fs.readFileSync(path.join(folder, 'notes', 'a.tex'), 'utf8'), 'overwritten\n');
+    const edits = events.filter((e) => e.type === 'edit');
+    assert.equal(edits.length, 2);
+    assert.match(edits[0].patch, /^-original notes$/m);
+    assert.match(edits[0].patch, /^\+overwritten$/m);
+    assert.deepEqual(events.find((e) => e.type === 'turn_end').summary.files.sort(), ['notes/a.tex', 'notes/new.tex']);
+    if (how === 'undoEdit') {
+      for (const e of [...edits].reverse()) {
+        const r = await h.undoEdit(`chat-ign-${how}`, e.editId);
+        assert.equal(r.ok, true, JSON.stringify(r));
+      }
+    } else {
+      const r = await h.undoTurn(`chat-ign-${how}`, turn.turnId);
+      assert.equal(r.ok, true, JSON.stringify(r));
+    }
+    assert.equal(fs.readFileSync(path.join(folder, 'notes', 'a.tex'), 'utf8'), 'original notes\n');
+    assert.equal(fs.existsSync(path.join(folder, 'notes', 'new.tex')), false, 'the created file is removed again');
+    await h.dispose();
+  });
+}
+
+const caseInsensitive = (() => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-case-'));
+  fs.writeFileSync(path.join(d, 'a'), '');
+  return fs.existsSync(path.join(d, 'A'));
+})();
+
+test('an edit naming the file in another letter case (case-insensitive disk) is recorded under its real name and undoes', { skip: !caseInsensitive && 'case-sensitive file system' }, async () => {
+  const folder = makeFolder();
+  const original = fs.readFileSync(path.join(folder, 'main.tex'), 'utf8');
+  const { h, events, faux } = await host(folder);
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'MAIN.TEX', oldText: 'Hello\n', newText: 'Bonjour\n' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('ok'),
+  ]);
+  await h.send('chat-case', { text: 'translate', context: ctx() });
+  const edit = events.find((e) => e.type === 'edit');
+  assert.equal(edit.path, 'main.tex');
+  assert.match(edit.patch, /^\+Bonjour$/m);
+  const r = await h.undoEdit('chat-case', edit.editId);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(fs.readFileSync(path.join(folder, 'main.tex'), 'utf8'), original);
+  await h.dispose();
+});

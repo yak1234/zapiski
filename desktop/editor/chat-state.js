@@ -102,6 +102,7 @@ const withRunning = (s) => {
 
 function undoResult(it, ev) {
   if (ev.error !== undefined) return { ...it, undoError: String(ev.error) };
+  if (typeof ev.result?.error === 'string' && ev.result.ok === false) return { ...it, undoError: ev.result.error, undoConflicts: null };
   const conflicts = ev.result?.conflicts ?? [];
   const ok = ev.result?.ok !== false && conflicts.length === 0;
   return { ...it, undone: ok || it.undone, undoConflicts: ok ? null : conflicts, undoError: null };
