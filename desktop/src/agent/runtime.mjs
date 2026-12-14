@@ -1,0 +1,624 @@
+// Editor agent runtime on Pi Durable: one Harness per opened folder, one durable conversation per chat.
+//
+// Journal: Pi Durable's SQLite storage (node:sqlite, present in Electron 45's Node 24) at
+// cacheDir('agent', folder)/journal.sqlite. A turn is one user input and the run that answers it. Each turn takes a
+// checkpoint before and after; each edit takes one too, and its diff is computed against the previous snapshot of that
+// path. Turn bookkeeping (before snapshot, edits, queued follow-ups) lives in a Pi Durable document of the
+// conversation, committed together with the input, so a turn interrupted by a quit or crash resumes from the journal.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import { createModels } from '@earendil-works/pi-ai/models';
+import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
+import { ConversationIdle, GenerationTask, Harness, LiveDoc, createRegistry, defineDoc, defineExtension, hook, section } from '@earendil-works/pi-durable';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { applyPatch, createTwoFilesPatch, parsePatch, reversePatch } from 'diff';
+import { Checkpoints } from '../checkpoints.mjs';
+import { cacheDir } from '../paths.mjs';
+import { lockFromContext } from './edit-lock.mjs';
+import { createGuard } from './guard.mjs';
+import { buildModeTools } from './modes.mjs';
+import { systemPrompt, userContent } from './prompts.mjs';
+import { checkCiteKeysInFile } from './tools-editor.mjs';
+
+export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
+export const DEFAULT_CONTEXT_CHARS = 300000;
+export const KEY_VARIABLE = 'OPENROUTER_API_KEY';
+
+const ctx = BACKGROUND_CONTEXT;
+const EDIT_TOOLS = new Set(['edit', 'write', 'insert_quote']);
+const NO_LIMIT = { maxBytes: Infinity, maxLines: Infinity }; // tool results are never cut (project rule)
+
+const ChatsDoc = defineDoc({
+  kind: 'zapiski.chats', version: 1, scope: 'session',
+  initial: () => ({ chats: {} }), checkpointWhen: () => true,
+});
+const ChatDoc = defineDoc({
+  kind: 'zapiski.chat', version: 1, scope: 'conversation', history: 'latest', fork: 'initial',
+  initial: () => ({ chatId: null, active: null, turns: {}, followUps: [] }), checkpointWhen: () => true,
+});
+
+const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
+const textOfContent = (content) => (Array.isArray(content) ? content.filter((c) => c && c.type === 'text').map((c) => c.text).join('') : typeof content === 'string' ? content : '');
+const resultText = (r) => textOfContent(r?.content);
+
+/** Lines removed in unified patches (hunk bodies only, so a removed line starting with "--" is still counted). */
+export function removedLinesOf(patch) {
+  const out = [];
+  let inHunk = false;
+  for (const line of String(patch ?? '').split('\n')) {
+    if (line.startsWith('diff --git ') || line.startsWith('Index: ') || line.startsWith('=====')) { inHunk = false; continue; }
+    if (line.startsWith('@@')) { inHunk = true; continue; }
+    if (!inHunk) continue;
+    if (line.startsWith('-')) out.push(line.slice(1));
+  }
+  return out;
+}
+
+function countPatch(patch) {
+  let added = 0;
+  let removed = 0;
+  for (const p of parsePatch(patch)) for (const h of p.hunks) for (const l of h.lines) {
+    if (l.startsWith('+')) added++;
+    else if (l.startsWith('-')) removed++;
+  }
+  return { added, removed };
+}
+
+function textPatch(rel, before, after) {
+  return createTwoFilesPatch(`a/${rel}`, `b/${rel}`, before, after, '', '', { context: 3 });
+}
+
+/** The guard's model call: one completion from the configured model; failures throw (the guard then blocks). */
+export function createJudge({ models, provider = 'openrouter', model = DEFAULT_MODEL, setupError = () => null }) {
+  return async (prompt) => {
+    const err = setupError();
+    if (err) throw new Error(err);
+    const m = models.getModel(provider, model);
+    if (!m) throw new Error(`Model ${model} is not available from provider ${provider}.`);
+    const msg = await models.completeSimple(m, { messages: [{ role: 'user', content: prompt, timestamp: Date.now() }] });
+    if (msg.stopReason === 'error' || msg.stopReason === 'aborted') throw new Error(`guard model call failed: ${msg.errorMessage ?? msg.stopReason}`);
+    return textOfContent(msg.content);
+  };
+}
+
+/**
+ * createAgentHost({folder, mode, model, baseUrl, ui, onEvent}) → AgentHost.
+ * ui: {openFile, buffers?: {get,set}, compiler?, getCompileArgs?}. For tests (and other providers): models (a pi-ai
+ * Models), provider (default 'openrouter'), judge (guard model call), contextChars.
+ */
+export async function createAgentHost({
+  folder, mode = 'editor', model = DEFAULT_MODEL, baseUrl, ui = {}, onEvent = () => {},
+  models: givenModels, provider = 'openrouter', judge: givenJudge, contextChars: givenChars,
+}) {
+  const folderReal = fs.realpathSync.native(folder);
+  const models = givenModels ?? (() => { const m = createModels(); m.setProvider(openrouterProvider()); return m; })();
+  const modelInfo = models.getModel(provider, model);
+  const contextChars = givenChars ?? (modelInfo?.contextWindow ? modelInfo.contextWindow * 3 : DEFAULT_CONTEXT_CHARS);
+  const buffers = ui.buffers ?? { get: () => undefined, set: () => { throw new Error('no editor buffers in this window'); } };
+  const checkpoints = new Checkpoints(folderReal);
+  const emit = (e) => { try { onEvent(e); } catch { /* a UI listener never breaks the turn */ } };
+
+  function setupError() {
+    if (provider === 'openrouter' && !process.env[KEY_VARIABLE]) {
+      return `${KEY_VARIABLE} is not set. The agent calls ${model} through OpenRouter and needs ${KEY_VARIABLE} in the environment (Doppler). No other model is tried.`;
+    }
+    if (!models.getModel(provider, model)) return `Model ${model} is not available from provider ${provider}. No other model is tried.`;
+    return null;
+  }
+
+  // The guard's DeepSeek check: one call to the configured model, same provider.
+  const judge = givenJudge ?? createJudge({ models, provider, model, setupError });
+  const guard = createGuard({ folder: folderReal, judge });
+
+  const toolDeps = (chat) => ({
+    folder: folderReal, guard, buffers, contextChars, baseUrl, ui,
+    compiler: ui.compiler ?? { compile: async () => { throw new Error('no compiler attached to this window'); } },
+    getCompileArgs: ui.getCompileArgs ?? (() => ({})),
+    onEdit: (e) => chat.pendingEdits.push(e),
+    getLock: () => chat.lock,
+    getUserMessage: () => chat.userMessage,
+    processes: chat.processes,
+  });
+
+  // Declarations for the registry come from one build of the mode's tools; each chat gets its own instances.
+  const prototype = buildModeTools(mode, toolDeps({ pendingEdits: [], lock: null, userMessage: '', processes: new Set() }));
+  const chats = new Map(); // chatId → chat
+  const byConv = new Map(); // conversationId → chat
+  let disposed = false;
+
+  const registered = prototype.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+    outputLimits: NO_LIMIT,
+    async execute(args, api) {
+      const chat = await chatForConversation(api.conversationId);
+      return runTool(chat, t.name, args ?? {}, api.callId);
+    },
+  }));
+
+  const extension = defineExtension({
+    name: `zapiski-${mode}`,
+    tools: registered,
+    sections: [section('zapiski', () => systemPrompt({ folder: folderReal, mode }), { tag: false })],
+    hooks: [hook(GenerationTask, {
+      afterResponse: async (message, api) => {
+        const chat = byConv.get(api.conversationId);
+        if (!chat) return;
+        const live = await api.snapshot(LiveDoc, api.conversationId, ctx);
+        const key = `${live?.run?.taskId ?? api.taskId}:${live?.generation?.attempt ?? 0}`;
+        flushText(chat, key, textOfContent(message.content));
+        chat.doneKeys.add(key);
+      },
+    })],
+  });
+  const registry = createRegistry();
+  registry.install(extension);
+
+  const journal = path.join(cacheDir('agent', folderReal), 'journal.sqlite');
+  const harness = await Harness.open(await openNodeSqliteStorage(journal), {
+    models, registry,
+    identity: { attribution: { name: 'Zapiski' } },
+    settings: { toolExecution: 'sequential', progress: { partialIntervalMs: 50 }, afterFailedRun: 'keep' },
+  }, ctx);
+
+  // ---- chats ------------------------------------------------------------------------------------------------
+
+  function flushText(chat, key, text) {
+    const prev = chat.emitted.get(key) ?? '';
+    if (text.length > prev.length && text.startsWith(prev)) {
+      chat.emitted.set(key, text);
+      emit({ type: 'text', chatId: chat.chatId, delta: text.slice(prev.length) });
+    }
+  }
+
+  async function makeChat(chatId, conv) {
+    const state = (await harness.snapshot(ChatDoc, conv.id, ctx)) ?? {};
+    const chat = {
+      chatId, conv, convId: conv.id, processes: new Set(), pendingEdits: [],
+      turn: state.active ? clone(state.active) : null,
+      lock: null, userMessage: '', emitted: new Map(), doneKeys: new Set(), running: null, watch: null,
+    };
+    if (chat.turn) {
+      chat.lock = lockFromContext(lockContext(chat.turn.context));
+      chat.userMessage = chat.turn.userMessage;
+    }
+    chat.tools = new Map(buildModeTools(mode, toolDeps(chat)).map((t) => [t.name, t]));
+    chats.set(chatId, chat);
+    byConv.set(conv.id, chat);
+    chat.watch = await conv.watch(ctx);
+    chat.watch.start(async (call) => {
+      if (call.kind !== 'value') return;
+      const live = call.value.docs['pi.live'];
+      const g = live?.generation;
+      if (!g?.message) return;
+      const key = `${live?.run?.taskId}:${g.attempt ?? 0}`;
+      if (chat.doneKeys.has(key)) return;
+      flushText(chat, key, textOfContent(g.message.content));
+    });
+    return chat;
+  }
+
+  async function getChat(chatId) {
+    if (chats.has(chatId)) return chats.get(chatId);
+    const map = (await harness.snapshot(ChatsDoc, ctx))?.chats ?? {};
+    let conv = map[chatId] !== undefined ? await harness.conversation(map[chatId], ctx) : undefined;
+    if (!conv) {
+      conv = await harness.createConversation({
+        ownership: { kind: 'ownerless' },
+        agent: { model: { provider, modelId: model }, cwd: folderReal },
+        init: async (tx, id) => {
+          (await tx.doc(ChatDoc, id)).chatId = chatId;
+          (await tx.doc(ChatsDoc)).chats[chatId] = id;
+        },
+      }, ctx);
+    }
+    if (chats.has(chatId)) return chats.get(chatId); // another call attached meanwhile
+    return makeChat(chatId, conv);
+  }
+
+  async function chatForConversation(convId) {
+    if (byConv.has(convId)) return byConv.get(convId);
+    const state = await harness.snapshot(ChatDoc, convId, ctx);
+    if (!state?.chatId) throw new Error(`conversation ${convId} has no chat`);
+    return getChat(state.chatId);
+  }
+
+  // ---- paths and buffers ------------------------------------------------------------------------------------
+
+  function resolvePath(p) {
+    const expanded = p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p;
+    const abs = path.resolve(folderReal, expanded);
+    const r = path.relative(folderReal, abs);
+    const inside = r === '' || (!r.startsWith('..' + path.sep) && r !== '..' && !path.isAbsolute(r));
+    return { abs, rel: inside ? r.split(path.sep).join('/') : abs, inside };
+  }
+
+  function currentOf(p) {
+    const { abs, rel } = resolvePath(p);
+    const buf = buffers.get(rel);
+    if (buf !== undefined) return { text: buf, target: 'buffer' };
+    try { return { text: fs.readFileSync(abs, 'utf8'), target: 'disk' }; } catch { return { text: null, target: 'disk' }; }
+  }
+
+  function lockContext(c) {
+    if (!c) return null;
+    const active = c.activeFile ? resolvePath(c.activeFile).rel : undefined;
+    return { path: active, selection: c.selection, selectionLines: c.selectionLines };
+  }
+
+  // ---- tools --------------------------------------------------------------------------------------------------
+
+  async function runTool(chat, name, args, callId) {
+    const tool = chat.tools.get(name);
+    emit({ type: 'tool_start', chatId: chat.chatId, toolId: callId, name, input: args });
+    const before = EDIT_TOOLS.has(name) && typeof args.path === 'string' ? currentOf(args.path) : undefined;
+    chat.pendingEdits = [];
+    let r;
+    try {
+      r = await tool.execute(callId, args);
+    } catch (e) {
+      r = { content: [{ type: 'text', text: `Error: ${e?.message ?? e}` }], details: {} };
+    }
+    let out = resultText(r);
+    if (out.startsWith('Blocked: ')) emit({ type: 'blocked', chatId: chat.chatId, reason: out.slice('Blocked: '.length) });
+    const edits = chat.pendingEdits;
+    chat.pendingEdits = [];
+    for (const e of edits) {
+      const rec = await recordEdit(chat, e, before);
+      if (rec.citeWarning) out += `\n${rec.citeWarning}`;
+    }
+    emit({ type: 'tool_end', chatId: chat.chatId, toolId: callId, name, input: args, output: out });
+    let details = {};
+    try { details = clone(r.details ?? {}) ?? {}; } catch { details = {}; }
+    return { output: [{ type: 'text', text: out }], details };
+  }
+
+  async function recordEdit(chat, { path: p, target }, before) {
+    const turn = chat.turn;
+    const { abs, rel, inside } = resolvePath(p);
+    const editId = `e-${crypto.randomUUID()}`;
+    const afterText = target === 'buffer' ? buffers.get(rel) : fs.readFileSync(abs, 'utf8');
+    let rec;
+    if (target === 'disk' && inside) {
+      const snap = await checkpoints.snapshot(`edit ${editId} (turn ${turn.turnId})`);
+      const from = turn.prevSnap[rel] ?? turn.before;
+      const d = (await checkpoints.diff(from, snap)).find((x) => x.path === rel) ?? { added: 0, removed: 0, patch: '' };
+      turn.prevSnap[rel] = snap;
+      rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'checkpoint', from, to: snap, patch: d.patch, added: d.added, removed: d.removed };
+    } else {
+      // Buffers and paths outside the folder are not in the folder checkpoints: diff the text itself.
+      const beforeText = before?.text ?? '';
+      const patch = textPatch(rel, beforeText, afterText);
+      rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'text', before: beforeText, after: afterText, existed: before?.text !== null && before?.text !== undefined, patch, ...countPatch(patch) };
+    }
+    rec.citeWarning = await checkCiteKeysInFile(folderReal, rel, afterText);
+    turn.edits.push(rec);
+    const event = { chatId: chat.chatId, turnId: turn.turnId, editId, path: rel, target, patch: rec.patch, added: rec.added, removed: rec.removed, citeWarning: rec.citeWarning };
+    await harness.commit(async (tx) => {
+      await chat.conv.admit(tx, { type: 'write', entry: { kind: 'zapiski.edit', data: clone(event) } });
+      (await tx.doc(ChatDoc, chat.convId)).active = clone(turn);
+    }, ctx);
+    emit({ type: 'edit', ...event });
+    return rec;
+  }
+
+  // ---- turns --------------------------------------------------------------------------------------------------
+
+  async function startTurn(chat, text, context) {
+    const err = setupError();
+    if (err) {
+      emit({ type: 'error', chatId: chat.chatId, message: err });
+      return { turnId: null, error: err };
+    }
+    chat.starting = true; // until chat.turn is set: a send meanwhile queues as a follow-up
+    try {
+      return await beginTurn(chat, text, context);
+    } finally {
+      chat.starting = false;
+    }
+  }
+
+  async function beginTurn(chat, text, context) {
+    const turnId = `t-${crypto.randomUUID()}`;
+    const c = clone(context ?? {}) ?? {};
+    if (c.activeFile) c.activeFile = resolvePath(c.activeFile).rel;
+    const turnBefore = await checkpoints.snapshot(`before turn ${turnId}`);
+    const turn = { turnId, before: turnBefore, userMessage: text, context: c, prevSnap: {}, edits: [], submissionId: null };
+    const draft = {
+      type: 'input', content: userContent(text, c), requestId: turnId,
+      entry: { kind: 'zapiski.user', data: { text, context: c, turnId } },
+    };
+    turn.submissionId = await harness.commit(async (tx) => {
+      const id = await chat.conv.admit(tx, draft);
+      (await tx.doc(ChatDoc, chat.convId)).active = clone({ ...turn, submissionId: id });
+      return id;
+    }, ctx);
+    chat.turn = turn;
+    chat.lock = lockFromContext(lockContext(c));
+    chat.userMessage = text;
+    chat.starting = false;
+    return runTurn(chat);
+  }
+
+  function runTurn(chat) {
+    const turnId = chat.turn.turnId;
+    const p = (async () => {
+      let settled;
+      try {
+        const sub = await harness.submission(chat.turn.submissionId, ctx);
+        if (!sub) throw new Error(`submission ${chat.turn.submissionId} of turn ${turnId} is missing from the journal`);
+        settled = await sub.wait(ctx);
+      } catch (e) {
+        if (disposed) return { turnId, interrupted: true };
+        emit({ type: 'error', chatId: chat.chatId, message: e?.message ?? String(e) });
+        settled = null;
+      }
+      if (settled && settled.status === 'unanswered' && settled.reason !== 'aborted') {
+        const detail = settled.detail === undefined ? '' : `: ${typeof settled.detail === 'string' ? settled.detail : JSON.stringify(settled.detail)}`;
+        emit({ type: 'error', chatId: chat.chatId, message: `The model run ended without an answer (${settled.reason})${detail}` });
+      }
+      if (disposed) return { turnId, interrupted: true };
+      return finishTurn(chat);
+    })();
+    chat.running = p;
+    p.finally(() => { if (chat.running === p) chat.running = null; }).catch(() => {});
+    return p;
+  }
+
+  async function finishTurn(chat) {
+    const t = chat.turn;
+    const afterId = await checkpoints.snapshot(`after turn ${t.turnId}`);
+    const diffs = await checkpoints.diff(t.before, afterId);
+    const files = [];
+    let added = 0;
+    let removed = 0;
+    const removedLines = [];
+    for (const d of diffs) {
+      files.push(d.path);
+      added += d.added;
+      removed += d.removed;
+      removedLines.push(...removedLinesOf(d.patch));
+    }
+    for (const e of t.edits) {
+      if (e.kind !== 'text') continue;
+      if (!files.includes(e.path)) files.push(e.path);
+      added += e.added;
+      removed += e.removed;
+      removedLines.push(...removedLinesOf(e.patch));
+    }
+    const summary = { files, added, removed, removedLines };
+    let next = null;
+    await harness.commit(async (tx) => {
+      await chat.conv.admit(tx, { type: 'write', entry: { kind: 'zapiski.turn_end', data: clone({ turnId: t.turnId, summary }) } });
+      const d = await tx.doc(ChatDoc, chat.convId);
+      d.turns[t.turnId] = clone({ before: t.before, after: afterId, edits: t.edits });
+      d.active = null;
+      if (d.followUps.length) {
+        next = clone(d.followUps[0]);
+        d.followUps = clone(d.followUps.slice(1));
+      }
+    }, ctx);
+    chat.turn = null;
+    chat.lock = null;
+    chat.userMessage = '';
+    emit({ type: 'turn_end', chatId: chat.chatId, turnId: t.turnId, summary });
+    await saveChat(chat);
+    if (next && !disposed) {
+      // The follow-up is its own turn; this turn's caller gets this turn's result.
+      const np = startTurn(chat, next.text, next.context).catch((e) => emit({ type: 'error', chatId: chat.chatId, message: e?.message ?? String(e) }));
+      chat.running = np;
+      np.finally(() => { if (chat.running === np) chat.running = null; });
+    }
+    return { turnId: t.turnId, summary };
+  }
+
+  async function transcript(chat) {
+    const out = [];
+    let cursor;
+    do {
+      const page = await chat.conv.entries({ order: 'ascending' }, 500, cursor, ctx);
+      for (const e of page.items) {
+        const m = { id: e.id, kind: e.kind };
+        if (e.model !== undefined) m.model = e.model;
+        if (e.data !== undefined) m.data = e.data;
+        out.push(m);
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return out;
+  }
+
+  async function saveChat(chat) {
+    if (!baseUrl) {
+      emit({ type: 'error', chatId: chat.chatId, message: 'Chat not saved: no Zapiski server address (baseUrl) for this window.' });
+      return;
+    }
+    try {
+      const messages = clone(await transcript(chat));
+      const first = messages.find((m) => m.kind === 'zapiski.user');
+      const title = first ? String(first.data?.text ?? '').split('\n')[0] : '';
+      const res = await fetch(`${baseUrl}/api/editor/chats/${encodeURIComponent(chat.chatId)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ folder: folderReal, title, messages }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    } catch (e) {
+      emit({ type: 'error', chatId: chat.chatId, message: `Saving the chat to Zapiski failed: ${e?.message ?? e}` });
+    }
+  }
+
+  function killProcesses(chat) {
+    for (const pid of chat.processes) {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+
+  async function findEdit(chat, editId) {
+    const state = await harness.snapshot(ChatDoc, chat.convId, ctx);
+    const all = [...(state?.active?.edits ?? []), ...Object.values(state?.turns ?? {}).flatMap((t) => t.edits ?? [])];
+    return all.find((e) => e.editId === editId);
+  }
+
+  function undoText(e) {
+    let target = e.target;
+    const cur = () => {
+      if (target === 'buffer') {
+        const b = buffers.get(e.path);
+        if (b !== undefined) return b;
+        target = 'disk'; // the buffer was saved or closed since: its text is on disk now
+      }
+      try { return fs.readFileSync(resolvePath(e.path).abs, 'utf8'); } catch { return null; }
+    };
+    const current = cur();
+    let restored;
+    if (current === e.after) restored = e.before;
+    else if (current !== null) {
+      const res = applyPatch(current, reversePatch(parsePatch(e.patch)[0]));
+      restored = res === false ? null : res;
+    }
+    if (restored === null || restored === undefined) return { ok: false, conflicts: [e.path] };
+    if (target === 'buffer') buffers.set(e.path, restored);
+    else if (!e.existed && restored === '') fs.rmSync(resolvePath(e.path).abs, { force: true });
+    else fs.writeFileSync(resolvePath(e.path).abs, restored, 'utf8');
+    return { ok: true, conflicts: [] };
+  }
+
+  // ---- the host -----------------------------------------------------------------------------------------------
+
+  return {
+    folder: folderReal,
+    mode,
+    model,
+    contextChars,
+    toolNames: prototype.map((t) => t.name),
+
+    async send(chatId, { text, context } = {}) {
+      const chat = await getChat(chatId);
+      if (chat.turn || chat.starting) return this.followUp(chatId, text, context);
+      return startTurn(chat, text, context);
+    },
+
+    async steer(chatId, text) {
+      const chat = await getChat(chatId);
+      if (!chat.turn) return this.send(chatId, { text, context: {} });
+      chat.userMessage = `${chat.userMessage}\n\n${text}`; // the guard counts steers as the author's consent too
+      chat.turn.userMessage = chat.userMessage;
+      try {
+        await harness.commit(async (tx) => {
+          await chat.conv.admit(tx, {
+            type: 'input', content: text, whenBusy: 'steer', whenIdle: 'reject',
+            entry: { kind: 'zapiski.user', data: { text, steer: true, turnId: chat.turn.turnId } },
+          });
+          (await tx.doc(ChatDoc, chat.convId)).active = clone(chat.turn);
+        }, ctx);
+        return { steered: true, turnId: chat.turn.turnId };
+      } catch (e) {
+        if (e instanceof ConversationIdle || e?.name === 'ConversationIdle') return this.followUp(chatId, text, chat.turn?.context ?? {});
+        throw e;
+      }
+    },
+
+    async followUp(chatId, text, context = {}) {
+      const chat = await getChat(chatId);
+      if (!chat.turn && !chat.starting) return startTurn(chat, text, context);
+      await harness.commit(async (tx) => {
+        const d = await tx.doc(ChatDoc, chat.convId);
+        d.followUps = clone([...(d.followUps ?? []), { text, context }]);
+      }, ctx);
+      return { queued: true };
+    },
+
+    async stop(chatId) {
+      const chat = chats.get(chatId);
+      if (!chat) return;
+      await harness.commit(async (tx) => { (await tx.doc(ChatDoc, chat.convId)).followUps = []; }, ctx);
+      if (!chat.turn) return;
+      const aborting = chat.conv.abort(ctx);
+      killProcesses(chat);
+      await aborting;
+      killProcesses(chat);
+      if (chat.running) await chat.running.catch(() => {});
+    },
+
+    async undoEdit(chatId, editId) {
+      const chat = await getChat(chatId);
+      const e = await findEdit(chat, editId);
+      if (!e) throw new Error(`no edit ${editId} in chat ${chatId}`);
+      if (e.kind === 'checkpoint') return checkpoints.undo(e.from, e.to, [e.path]);
+      return undoText(e);
+    },
+
+    async undoTurn(chatId, turnId) {
+      const chat = await getChat(chatId);
+      const state = await harness.snapshot(ChatDoc, chat.convId, ctx);
+      const t = state?.turns?.[turnId];
+      if (!t) throw new Error(state?.active?.turnId === turnId ? `turn ${turnId} is still running` : `no turn ${turnId} in chat ${chatId}`);
+      const r = await checkpoints.undo(t.before, t.after);
+      const conflicts = [...r.conflicts];
+      for (const e of [...(t.edits ?? [])].reverse()) {
+        if (e.kind !== 'text') continue;
+        const u = undoText(e);
+        conflicts.push(...u.conflicts);
+      }
+      return { ok: conflicts.length === 0, conflicts, undoId: r.undoId };
+    },
+
+    async resumePending() {
+      const map = (await harness.snapshot(ChatsDoc, ctx))?.chats ?? {};
+      const pending = [];
+      const queued = []; // a quit between a turn's end and its queued follow-up's start
+      for (const [chatId, convId] of Object.entries(map)) {
+        const state = await harness.snapshot(ChatDoc, convId, ctx);
+        if (chats.get(chatId)?.running) continue;
+        if (state?.active?.submissionId !== undefined && state.active.submissionId !== null) pending.push(chatId);
+        else if (state?.followUps?.length) queued.push(chatId);
+      }
+      if (!pending.length && !queued.length) return [];
+      const err = setupError();
+      if (err) {
+        for (const chatId of [...pending, ...queued]) emit({ type: 'error', chatId, message: err });
+        return [];
+      }
+      for (const chatId of pending) runTurn(await getChat(chatId));
+      harness.resume();
+      for (const chatId of queued) {
+        const chat = await getChat(chatId);
+        let next = null;
+        await harness.commit(async (tx) => {
+          const d = await tx.doc(ChatDoc, chat.convId);
+          if (d.followUps.length) { next = clone(d.followUps[0]); d.followUps = clone(d.followUps.slice(1)); }
+        }, ctx);
+        if (next) {
+          const np = startTurn(chat, next.text, next.context).catch((e) => emit({ type: 'error', chatId, message: e?.message ?? String(e) }));
+          chat.running = np;
+          np.finally(() => { if (chat.running === np) chat.running = null; });
+        }
+      }
+      return [...pending, ...queued];
+    },
+
+    /** Resolves when no chat has a turn running (follow-ups included). */
+    async idle() {
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 0));
+        const running = [...chats.values()].map((c) => c.running).filter(Boolean);
+        if (!running.length) return;
+        await Promise.allSettled(running);
+      }
+    },
+
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const chat of chats.values()) killProcesses(chat);
+      for (const chat of chats.values()) await chat.watch?.stop().catch(() => {});
+      await harness.close(ctx);
+      for (const chat of chats.values()) killProcesses(chat);
+    },
+  };
+}

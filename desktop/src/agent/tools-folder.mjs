@@ -17,7 +17,8 @@ function countLines(s) {
   return s.endsWith('\n') ? n - 1 : n;
 }
 
-export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock = () => null, contextChars, getUserMessage = () => '' }) {
+// processes: optional Set; running bash process-group ids are kept in it so the host can kill them on stop/quit.
+export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock = () => null, contextChars, getUserMessage = () => '', processes }) {
   const abs = (p) => path.resolve(folder, p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
   const rel = (p) => {
     const r = path.relative(folder, abs(p));
@@ -147,6 +148,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
       const limit = timeoutMs ?? DEFAULT_TIMEOUT_MS;
       return new Promise((resolve) => {
         const child = spawn('/bin/bash', ['-c', command], { cwd: folder, detached: true });
+        if (processes && child.pid) processes.add(child.pid);
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');
         let out = '';
@@ -159,6 +161,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
           if (done) return;
           done = true;
           clearTimeout(timer);
+          if (processes) processes.delete(child.pid);
           let r = '';
           if (out) r += `stdout:\n${out}${out.endsWith('\n') ? '' : '\n'}`;
           if (err) r += `stderr:\n${err}${err.endsWith('\n') ? '' : '\n'}`;
@@ -173,6 +176,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
         }, limit);
         child.on('error', (e) => {
           clearTimeout(timer);
+          if (processes) processes.delete(child.pid);
           resolve(text(`Error: ${e.message}`));
         });
         child.on('close', (code, signal) => finish(code, signal));
