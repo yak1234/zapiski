@@ -56,9 +56,13 @@ test('agent replaces paragraph 2 of a .docx in offline ONLYOFFICE; saved file ha
       const s = globalThis.__zapiskiE2E.session(f);
       const { docxTools } = await globalThis.__zapiskiE2E.import(toolsUrl);
       const edits = [];
-      const tools = docxTools({ bridge: s.docxBridge, guard: { check: async () => ({ allow: true }) }, onEdit: (e) => edits.push(e) });
+      const authorSaves = [];
+      const tools = docxTools({
+        bridge: s.docxBridge, guard: { check: async () => ({ allow: true }) }, onEdit: (e) => edits.push(e),
+        onAuthorSave: async (p) => { authorSaves.push(p); },
+      });
       const r = await tools.find((t) => t.name === n).execute('e2e', a);
-      return { text: r.content[0].text, edits };
+      return { text: r.content[0].text, edits, authorSaves };
     }, { folder, toolsUrl: TOOLS_URL, name, args });
 
     // docx_read opens the file in a tab (it was not open) and lists the paragraphs.
@@ -102,12 +106,54 @@ test('agent replaces paragraph 2 of a .docx in offline ONLYOFFICE; saved file ha
     fs.writeFileSync(docx, edited);
     await expect.poll(async () => (await run('docx_read', { path: 'paper.docx' })).text.includes(NEW_TEXT), { timeout: 60000 }).toBe(true);
 
+    // The author types in ONLYOFFICE: text entered through the editor's own API (asc_AddText, at the cursor, as an
+    // undoable edit; key events cannot reach a hidden window's ONLYOFFICE input). The tab must turn dirty every time,
+    // also after a save: with autosave on, each round of typing is saved.
+    const type = (t) => app.evaluate(async ({ BrowserWindow }, text) => {
+      const wc = BrowserWindow.getAllWindows()[0].webContents;
+      const f = wc.mainFrame.framesInSubtree.find((x) => x.url.includes('/apps/documenteditor/main/index'));
+      return f.executeJavaScript(`(() => { window.editor.asc_AddText(${JSON.stringify(text)}); return window.editor.isDocumentModified(); })()`);
+    }, t);
+    const tabDirty = () => win.evaluate(() => !!document.querySelector('.tab.on.dirty'));
+    await win.evaluate(() => { const c = document.querySelector('#autosave'); c.checked = true; c.dispatchEvent(new Event('change')); });
+    await type('TYPEDONE ');
+    await expect.poll(() => pandocParas(docx)[0], { timeout: 30000 }).toBe(`TYPEDONE ${PARAS[0]}`);
+    await expect.poll(tabDirty, { timeout: 10000 }).toBe(false);
+    await type('TYPEDTWO ');
+    await expect.poll(tabDirty, { timeout: 10000 }).toBe(true);
+    await expect.poll(() => pandocParas(docx)[0], { timeout: 30000 }).toBe(`TYPEDONE TYPEDTWO ${PARAS[0]}`);
+    await expect.poll(tabDirty, { timeout: 10000 }).toBe(false);
+
+    // Autosave off, unsaved typing, then an agent edit: the author's text is saved first as its own write.
+    await win.evaluate(() => { const c = document.querySelector('#autosave'); c.checked = false; c.dispatchEvent(new Event('change')); });
+    await expect.poll(() => win.evaluate(() => window.zapiskiEditor.settings.get().then((x) => x.autosave)), { timeout: 10000 }).toBe(false);
+    await type('AUTHOR ');
+    await expect.poll(tabDirty, { timeout: 10000 }).toBe(true);
+    expect(pandocParas(docx)[0]).toBe(`TYPEDONE TYPEDTWO ${PARAS[0]}`); // not saved yet
+    const r4 = await run('docx_replace_paragraph', { path: 'paper.docx', index: 4, oldText: PARAS[3], newText: 'Agent fourth.' });
+    expect(r4.text).toMatch(/^Replaced paragraph 4/);
+    expect(r4.authorSaves).toEqual(['paper.docx']);
+    expect(pandocParas(docx)).toEqual([`TYPEDONE TYPEDTWO AUTHOR ${PARAS[0]}`, NEW_TEXT, PARAS[2], 'Agent fourth.']);
+    expect(await tabDirty()).toBe(false);
+
     if (process.env.ZAPISKI_E2E_SHOT) {
       await new Promise((res) => setTimeout(res, 1500));
       const png = await app.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString('base64'));
       fs.mkdirSync(path.dirname(process.env.ZAPISKI_E2E_SHOT), { recursive: true });
       fs.writeFileSync(process.env.ZAPISKI_E2E_SHOT, Buffer.from(png, 'base64'));
     }
+
+    // A paragraph with a footnote reference: docx_read says so, and replacing it is refused (it would delete the note).
+    fs.writeFileSync(path.join(tmp, 'notes.md'), 'Plain first.\n\nSecond with a note.[^1]\n\n[^1]: The note text.\n');
+    const notes = path.join(folder, 'notes.docx');
+    execFileSync('pandoc', [path.join(tmp, 'notes.md'), '-o', notes]);
+    const notesBefore = fs.readFileSync(notes);
+    const nread = await run('docx_read', { path: 'notes.docx' });
+    expect(nread.text).toMatch(/^\[2\] \([^)]*\) \[contains: footnote reference\] Second with a note\.$/m);
+    expect(nread.text).toMatch(/^\[1\] \([^)]*\) Plain first\.$/m);
+    const nrep = await run('docx_replace_paragraph', { path: 'notes.docx', index: 2, oldText: 'Second with a note.', newText: 'Gone.' });
+    expect(nrep.text).toMatch(/^Not replaced: paragraph 2 of notes\.docx contains footnote reference\./);
+    expect(fs.readFileSync(notes).equals(notesBefore)).toBe(true);
 
     expect(await app.evaluate(() => globalThis.__remote)).toEqual([]);
     expect(stderr.join('')).not.toMatch(/Blocked a network request from ONLYOFFICE/);

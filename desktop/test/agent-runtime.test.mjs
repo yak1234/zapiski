@@ -567,3 +567,53 @@ test('the guard model is DeepSeek whatever the agent model is', () => {
   assert.equal(GUARD_MODEL, 'deepseek/deepseek-v4.1-flash-1017');
   assert.equal(DEFAULT_MODEL, GUARD_MODEL);
 });
+
+// A .docx tab with unsaved author changes: the window saves them first as the author's own write, the host
+// checkpoints that, and the agent's edit (and its Undo, per edit or per turn) covers only the agent's change.
+function fakeDocxWindow(folder, file) {
+  const abs = path.join(folder, file);
+  const w = { dirty: true, authorBytes: Buffer.from('ORIGINAL + AUTHOR UNSAVED'), calls: [] };
+  w.docx = {
+    async readParagraphs() { return [{ index: 1, text: 'p1', style: 'Normal', contains: [] }]; },
+    async saveAuthorChanges() {
+      w.calls.push('saveAuthorChanges');
+      if (!w.dirty) return { saved: false };
+      fs.writeFileSync(abs, w.authorBytes);
+      w.dirty = false;
+      return { saved: true };
+    },
+    async replaceParagraph() { w.calls.push('replace'); fs.writeFileSync(abs, Buffer.concat([w.authorBytes, Buffer.from(' + AGENT')])); return { ok: true }; },
+    async insertAfter() { return { ok: true, index: 2 }; },
+    async addComment() { return { ok: true }; },
+  };
+  return w;
+}
+
+for (const how of ['undoEdit', 'undoTurn']) {
+  test(`docx: an agent edit on a dirty tab keeps the author's unsaved changes out of the agent's Undo (${how})`, async () => {
+    const folder = makeFolder();
+    const file = path.join(folder, 'paper.docx');
+    fs.writeFileSync(file, 'ORIGINAL');
+    const f = fauxModels();
+    const win = fakeDocxWindow(folder, 'paper.docx');
+    const events = [];
+    const h = await createAgentHost({
+      folder, mode: 'editor', model: 'scripted', baseUrl, ui: { openFile: async () => {}, docx: win.docx },
+      onEvent: (e) => events.push(e), models: f.models, provider: f.faux.provider.id,
+      judge: async () => '{"allow": true, "reason": "fine"}',
+    });
+    f.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('docx_replace_paragraph', { path: 'paper.docx', index: 1, oldText: 'p1', newText: 'new' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage('done'),
+    ]);
+    const turn = await h.send(`chat-docx-${how}`, { text: 'rewrite paragraph 1 of paper.docx', context: ctx({ activeFile: 'paper.docx' }) });
+    assert.deepEqual(win.calls, ['saveAuthorChanges', 'replace']);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'ORIGINAL + AUTHOR UNSAVED + AGENT');
+    const edit = events.find((e) => e.type === 'edit');
+    assert.ok(edit, JSON.stringify(events.filter((e) => e.type === 'error' || e.type === 'tool_end')));
+    const r = how === 'undoEdit' ? await h.undoEdit(`chat-docx-${how}`, edit.editId) : await h.undoTurn(`chat-docx-${how}`, turn.turnId);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(fs.readFileSync(file, 'utf8'), 'ORIGINAL + AUTHOR UNSAVED', 'the author\'s save survives the undo');
+    await h.dispose();
+  });
+}

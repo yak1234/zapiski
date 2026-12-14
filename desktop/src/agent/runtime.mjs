@@ -127,6 +127,7 @@ export async function createAgentHost({
     getLock: () => chat.lock,
     getUserMessage: () => chat.userMessage,
     processes: chat.processes,
+    onAuthorSave: (p) => authorSave(chat, p),
   });
 
   // Declarations for the registry come from one build of the mode's tools; each chat gets its own instances.
@@ -290,6 +291,18 @@ export async function createAgentHost({
     return { output: [{ type: 'text', text: out }], details };
   }
 
+  // The author's own save of a file during a turn (a .docx tab with unsaved changes, saved before an agent edit):
+  // checkpointed now, so that file's agent edits diff and undo from here, not from the turn's start.
+  async function authorSave(chat, p) {
+    const turn = chat.turn;
+    if (!turn) return;
+    const { rel, inside } = resolvePath(p);
+    if (!inside) return;
+    const snap = await checkpoints.snapshot(`author's save of ${rel} before an agent edit (turn ${turn.turnId})`);
+    turn.prevSnap[rel] = snap;
+    turn.bases = { ...(turn.bases ?? {}), [rel]: snap };
+  }
+
   async function recordEdit(chat, { path: p, target }, before) {
     const turn = chat.turn;
     const { abs, rel, inside } = resolvePath(p);
@@ -420,7 +433,7 @@ export async function createAgentHost({
     try {
       await harness.commit(async (tx) => {
         const d = await tx.doc(ChatDoc, chat.convId);
-        d.turns[t.turnId] = clone({ before: t.before, after: null, edits: t.edits, failed: message });
+        d.turns[t.turnId] = clone({ before: t.before, after: null, edits: t.edits, failed: message, bases: t.bases ?? {} });
         d.active = null;
       }, ctx);
     } catch (e) {
@@ -434,7 +447,7 @@ export async function createAgentHost({
     if (c.activeFile) c.activeFile = resolvePath(c.activeFile).rel;
     const turnBefore = await checkpoints.snapshot(`before turn ${turnId}`);
     if (chat.stopRequested) return { turnId: null, cancelled: true };
-    const turn = { turnId, before: turnBefore, userMessage: text, context: c, prevSnap: {}, edits: [], submissionId: null };
+    const turn = { turnId, before: turnBefore, userMessage: text, context: c, prevSnap: {}, bases: {}, edits: [], submissionId: null };
     const draft = {
       type: 'input', content: userContent(text, c), requestId: turnId,
       entry: { kind: 'zapiski.user', data: { text, context: c, turnId } },
@@ -504,7 +517,7 @@ export async function createAgentHost({
     await harness.commit(async (tx) => {
       await chat.conv.admit(tx, { type: 'write', entry: { kind: 'zapiski.turn_end', data: clone({ turnId: t.turnId, summary }) } });
       const d = await tx.doc(ChatDoc, chat.convId);
-      d.turns[t.turnId] = clone({ before: t.before, after: afterId, edits: t.edits });
+      d.turns[t.turnId] = clone({ before: t.before, after: afterId, edits: t.edits, bases: t.bases ?? {} });
       d.active = null;
     }, ctx);
     chat.turn = null;
@@ -659,7 +672,18 @@ export async function createAgentHost({
       const t = state?.turns?.[turnId];
       if (!t) throw new Error(state?.active?.turnId === turnId ? `turn ${turnId} is still running` : `no turn ${turnId} in chat ${chatId}`);
       if (!t.after) throw new Error(`turn ${turnId} did not finish (${t.failed}); undo its edits one by one`);
-      const r = await checkpoints.undo(t.before, t.after);
+      // Files the author saved during the turn are undone to that save (t.bases), the rest to the turn's start.
+      const bases = t.bases ?? {};
+      let r;
+      if (!Object.keys(bases).length) r = await checkpoints.undo(t.before, t.after);
+      else {
+        const rest = (await checkpoints.diff(t.before, t.after)).map((d) => d.path).filter((p) => !(p in bases));
+        r = rest.length ? await checkpoints.undo(t.before, t.after, rest) : { conflicts: [], undoId: null };
+        for (const [rel, base] of Object.entries(bases)) {
+          const u = await checkpoints.undo(base, t.after, [rel]);
+          r = { conflicts: [...r.conflicts, ...u.conflicts], undoId: r.undoId ?? u.undoId };
+        }
+      }
       const conflicts = [...r.conflicts];
       for (const e of [...(t.edits ?? [])].reverse()) {
         if (e.kind !== 'text') continue;

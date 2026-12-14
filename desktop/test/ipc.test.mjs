@@ -396,3 +396,19 @@ test('autosave setting: boolean, off unless set', () => {
   settings.setSettings(folder, { autosave: false });
   assert.equal(settings.getSettings(folder).autosave, false);
 });
+
+test('docx bridge: requests go to the window as kind docx; an unanswered one times out naming the command', async () => {
+  const { s, sent } = makeSession({ docxTimeoutMs: 50 });
+  const p = s.docxBridge.replaceParagraph('paper.docx', 2, 'new', 'old');
+  const req = sent.find(([ch]) => ch === 'editor:request')[1];
+  assert.equal(req.kind, 'docx');
+  assert.deepEqual(req.payload, { op: 'replaceParagraph', path: 'paper.docx', index: 2, text: 'new', expected: 'old' });
+  await assert.rejects(p, /did not answer docx replaceParagraph for paper\.docx within 0\.05 s/);
+  s.reply(req.id, { ok: true, value: { ok: true } }); // a late answer is ignored
+  const q = s.docxBridge.saveAuthorChanges('paper.docx');
+  const req2 = sent.filter(([ch]) => ch === 'editor:request')[1][1];
+  s.reply(req2.id, { ok: true, value: { saved: true } });
+  assert.deepEqual(await q, { saved: true });
+  assert.throws(() => s.docxBridge.readParagraphs('../outside.docx'));
+  await s.dispose();
+});

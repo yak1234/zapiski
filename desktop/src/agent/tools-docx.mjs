@@ -8,14 +8,21 @@ import { OUTSIDE } from './edit-lock.mjs';
 
 const text = (value, details = {}) => ({ content: [{ type: 'text', text: value }], details });
 const isDocx = (p) => typeof p === 'string' && p.toLowerCase().endsWith('.docx');
-const line = (p) => `[${p.index}] (${p.style || 'no style'}) ${p.text}`;
+// One paragraph per line: a backslash shows as \\ and a line break inside the paragraph as \n, so a paragraph can
+// never look like two. Paragraphs holding more than plain text say what (they cannot be replaced, only added to).
+export const escapeText = (t) => t.replace(/\\/g, '\\\\').replace(/\r\n|\r|\n/g, '\\n');
+const line = (p) => `[${p.index}] (${p.style || 'no style'}) ${p.contains?.length ? `[contains: ${p.contains.join(', ')}] ` : ''}${escapeText(p.text)}`;
 
 /**
  * docxTools({bridge, guard, onEdit?, getLock?, getUserMessage?, contextChars?}) → Tool[].
- * bridge: {readParagraphs(path) → [{index, text, style}], replaceParagraph(path, index, text, expected) → {ok, stale?,
- * current?, error?}, insertAfter(path, index, text) → {ok, index?, error?}, addComment(path, index, text) → {ok, error?}}.
+ * bridge: {readParagraphs(path) → [{index, text, style, contains}], saveAuthorChanges(path) → {saved},
+ * replaceParagraph(path, index, text, expected) → {ok, stale?, current?, complex?, contains?, error?},
+ * insertAfter(path, index, text) → {ok, index?, error?}, addComment(path, index, text) → {ok, error?}}.
+ * onAuthorSave(path): the host checkpoints the author's own save, taken before an agent edit.
  */
-export function docxTools({ bridge, guard, onEdit = () => {}, getLock = () => null, getUserMessage = () => '', contextChars }) {
+export function docxTools({
+  bridge, guard, onEdit = () => {}, onAuthorSave = async () => {}, getLock = () => null, getUserMessage = () => '', contextChars,
+}) {
   async function refusal(tool, args) {
     if (!isDocx(args.path)) return `Error: ${args.path} is not a .docx file; use read/edit for text files.`;
     if (!Number.isInteger(args.index) || args.index < 1) return `Error: index must be a paragraph number from docx_read (1 or more), got ${JSON.stringify(args.index)}.`;
@@ -24,17 +31,26 @@ export function docxTools({ bridge, guard, onEdit = () => {}, getLock = () => nu
     return r.allow ? null : `Blocked: ${r.reason}`;
   }
 
+  // The author's unsaved changes in that tab are saved first, as their own write with its own checkpoint, so the
+  // agent's edit (and its Undo) covers only the agent's change.
+  async function saveAuthorChanges(p) {
+    const r = await bridge.saveAuthorChanges(p);
+    if (r?.saved) await onAuthorSave(p);
+  }
+
   async function paragraphs(p) {
     if (!bridge) throw new Error('no ONLYOFFICE editor attached to this window');
     return bridge.readParagraphs(p);
   }
 
+  const notPlain = (p, index, contains) => `Not replaced: paragraph ${index} of ${p} contains ${contains.join(', ')}. ` +
+    'Replacing its text would delete that. Change it by hand in the editor, or add a comment (docx_add_comment) or a new paragraph (docx_insert_after).';
   const failed = (r) => `Error: ${r?.error ?? 'the ONLYOFFICE editor gave no result'}`;
 
   const docx_read = {
     name: 'docx_read',
     label: 'Read Word file',
-    description: 'Read the paragraphs of a .docx file as "[index] (style) text", one per line, whole. Indices (from 1) are what the other docx_ tools take. Opens the file in the editor window if needed. Optional fromIndex/toIndex read a range.',
+    description: 'Read the paragraphs of a .docx file as "[index] (style) text", one per line, whole. Inside a paragraph a line break shows as \\n and a backslash as \\\\. A paragraph that holds more than plain text shows "[contains: ...]" (footnote reference, field, hyperlink, image, equation, comment anchor, ...) before its text; such a paragraph cannot be replaced. Indices (from 1) are what the other docx_ tools take. Opens the file in the editor window if needed. Optional fromIndex/toIndex read a range.',
     parameters: Type.Object({
       path: Type.String({ description: 'Path of the .docx file relative to the folder' }),
       fromIndex: Type.Optional(Type.Number({ description: 'First paragraph (from 1)' })),
@@ -68,7 +84,7 @@ export function docxTools({ bridge, guard, onEdit = () => {}, getLock = () => nu
   const docx_replace_paragraph = {
     name: 'docx_replace_paragraph',
     label: 'Replace Word paragraph',
-    description: "Replace the whole text of one paragraph of a .docx file. oldText must be the paragraph's current text exactly (copy it from docx_read); if it differs, nothing is changed and the current text is returned. newText is one paragraph (no line breaks; use docx_insert_after for new paragraphs). The paragraph keeps its style and the first run's character formatting. The file is saved.",
+    description: "Replace the whole text of one paragraph of a .docx file. oldText must be the paragraph's current text exactly (copy it from docx_read, as shown or with real line breaks); if it differs, nothing is changed and the current text is returned. Refused for a paragraph marked [contains: ...]: replacing it would delete those things. newText is one paragraph (no line breaks; use docx_insert_after for new paragraphs). The paragraph keeps its style and the first run's character formatting. The file is saved.",
     parameters: Type.Object({ path: Type.String(), index: Type.Number(), oldText: Type.String(), newText: Type.String() }),
     async execute(_id, { path: p, index, oldText, newText }) {
       if (typeof newText === 'string' && /[\r\n]/.test(newText)) {
@@ -80,9 +96,14 @@ export function docxTools({ bridge, guard, onEdit = () => {}, getLock = () => nu
         const all = await paragraphs(p);
         const cur = all.find((x) => x.index === index);
         if (!cur) return text(`Error: no paragraph ${index}; ${p} has ${all.length} paragraphs.`);
-        if (cur.text !== oldText) return text(`Not replaced: paragraph ${index} of ${p} no longer has that text. Its current text is:\n${cur.text}`);
-        const r = await bridge.replaceParagraph(p, index, newText, oldText);
-        if (r?.stale) return text(`Not replaced: paragraph ${index} of ${p} changed meanwhile. Its current text is:\n${r.current}`);
+        if (cur.text !== oldText && escapeText(cur.text) !== oldText) {
+          return text(`Not replaced: paragraph ${index} of ${p} no longer has that text. Its current text is:\n${escapeText(cur.text)}`);
+        }
+        if (cur.contains?.length) return text(notPlain(p, index, cur.contains));
+        await saveAuthorChanges(p);
+        const r = await bridge.replaceParagraph(p, index, newText, cur.text);
+        if (r?.stale) return text(`Not replaced: paragraph ${index} of ${p} changed meanwhile. Its current text is:\n${escapeText(r.current)}`);
+        if (r?.complex) return text(notPlain(p, index, r.contains ?? []));
         if (!r?.ok) return text(failed(r));
       } catch (e) {
         return text(`Error: ${e?.message ?? e}`);
@@ -98,10 +119,14 @@ export function docxTools({ bridge, guard, onEdit = () => {}, getLock = () => nu
     description: 'Insert a new paragraph after paragraph index of a .docx file, in the same style. The paragraphs after it move down by one. The file is saved.',
     parameters: Type.Object({ path: Type.String(), index: Type.Number(), text: Type.String() }),
     async execute(_id, { path: p, index, text: t }) {
+      if (typeof t === 'string' && /[\r\n]/.test(t)) {
+        return text('Error: text has a line break. Insert one paragraph per call (call docx_insert_after again for the next one).');
+      }
       const r0 = await refusal('docx_insert_after', { path: p, index, text: t });
       if (r0) return text(r0);
       let r;
       try {
+        await saveAuthorChanges(p);
         r = await bridge.insertAfter(p, index, t);
       } catch (e) {
         return text(`Error: ${e?.message ?? e}`);
@@ -122,6 +147,7 @@ export function docxTools({ bridge, guard, onEdit = () => {}, getLock = () => nu
       if (r0) return text(r0);
       let r;
       try {
+        await saveAuthorChanges(p);
         r = await bridge.addComment(p, index, t);
       } catch (e) {
         return text(`Error: ${e?.message ?? e}`);

@@ -32,7 +32,7 @@ export function buildModeTools(mode, deps) {
   }
   if (m.docxTools) {
     tools.push(...m.docxTools({
-      bridge: deps.ui?.docx, guard: deps.guard, onEdit: deps.onEdit, getLock: deps.getLock,
+      bridge: deps.ui?.docx, guard: deps.guard, onEdit: deps.onEdit, onAuthorSave: deps.onAuthorSave, getLock: deps.getLock,
       getUserMessage: deps.getUserMessage, contextChars: deps.contextChars,
     }));
   }

@@ -6,6 +6,8 @@
 export const HOST_URL = 'zapiski-oo://onlyoffice/host/host.html';
 const HOST_ORIGIN = 'zapiski-oo://onlyoffice';
 const READY_TIMEOUT_MS = 180000;
+const SAVE_TIMEOUT_MS = 150000; // the host page gives ONLYOFFICE 120 s to export
+const COMMAND_TIMEOUT_MS = 90000; // the host page gives the plugin 60 s
 
 /**
  * createDocxView({container, title, onState(modified), onError(message), onSaveShortcut()}) → view.
@@ -51,11 +53,18 @@ export function createDocxView({ container, title, onState = () => {}, onError =
   window.addEventListener('message', onMessage);
   frame.src = HOST_URL; // after the listener: the host says 'loaded' once
 
-  function request(msg) {
+  function request(msg, timeoutMs, what) {
     if (destroyed) return Promise.reject(new Error(`${title} is closed`));
     const id = nextId++;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (!pending.delete(id)) return;
+        reject(new Error(`ONLYOFFICE did not answer ${what} for ${title} within ${timeoutMs / 1000} s`));
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
       post({ ...msg, id });
     });
   }
@@ -79,12 +88,12 @@ export function createDocxView({ container, title, onState = () => {}, onError =
     get error() { return error; },
     async save() {
       await view.ready;
-      const buf = await request({ zd: 'save' });
+      const buf = await request({ zd: 'save' }, SAVE_TIMEOUT_MS, 'save');
       return new Uint8Array(buf);
     },
     async command(name, args) {
       await view.ready;
-      return request({ zd: 'command', name, args });
+      return request({ zd: 'command', name, args }, COMMAND_TIMEOUT_MS, name);
     },
     show(on) { frame.hidden = !on; },
     destroy() {

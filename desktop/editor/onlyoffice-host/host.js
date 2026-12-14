@@ -16,6 +16,7 @@
   var API_JS = ORIGIN + '/vendor/web-apps/apps/api/documents/api.js';
   var SAVE_TIMEOUT_MS = 120000;
   var PLUGIN_TIMEOUT_MS = 120000;
+  var COMMAND_TIMEOUT_MS = 60000;
 
   var docEditor = null;
   var blobUrl = null;
@@ -120,10 +121,32 @@
   function command(id, name, args) {
     return withPlugin().then(function (w) {
       return new Promise(function (resolve, reject) {
-        pluginReplies[id] = { resolve: resolve, reject: reject };
+        var timer = setTimeout(function () {
+          delete pluginReplies[id];
+          reject(new Error('the Zapiski plugin did not answer ' + name + ' within ' + COMMAND_TIMEOUT_MS / 1000 + ' s'));
+        }, COMMAND_TIMEOUT_MS);
+        pluginReplies[id] = {
+          resolve: function (v) { clearTimeout(timer); resolve(v); },
+          reject: function (e) { clearTimeout(timer); reject(e); },
+        };
         w.postMessage({ zdp: 'command', id: id, name: name, args: args }, ORIGIN);
       });
     });
+  }
+
+  // After a save, ONLYOFFICE still counts the document as modified (downloadAs does not clear it), so later edits
+  // would never report a change again. Mark the current state as saved: the undo history's saved point
+  // (AscCommon.History.Reset_SavedIndex) and the editor's modified flag (editor.SetUnchangedDocument, which also
+  // sends onDocumentStateChange(false)); the next edit reports modified again.
+  function markSaved() {
+    var f = editorFrame();
+    var w = f && f.contentWindow;
+    if (!w || !w.AscCommon || !w.AscCommon.History || typeof w.AscCommon.History.Reset_SavedIndex !== 'function'
+        || !w.editor || typeof w.editor.SetUnchangedDocument !== 'function') {
+      throw new Error('saved, but ONLYOFFICE has no History.Reset_SavedIndex / editor.SetUnchangedDocument to mark the document as saved');
+    }
+    w.AscCommon.History.Reset_SavedIndex();
+    w.editor.SetUnchangedDocument();
   }
 
   function open(bytes, title) {
@@ -178,7 +201,10 @@
         open(d.bytes, String(d.title || 'document.docx')).catch(function (err) { fail(errText(err)); });
       } else if (d.zd === 'save') {
         save().then(
-          function (buf) { toPage({ zd: 'reply', id: d.id, ok: true, value: buf }, [buf]); },
+          function (buf) {
+            try { markSaved(); } catch (err) { toPage({ zd: 'error', message: errText(err) }); }
+            toPage({ zd: 'reply', id: d.id, ok: true, value: buf }, [buf]);
+          },
           function (err) { toPage({ zd: 'reply', id: d.id, ok: false, error: errText(err) }); }
         );
       } else if (d.zd === 'command') {

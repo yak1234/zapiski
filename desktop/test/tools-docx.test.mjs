@@ -15,13 +15,15 @@ import {
 // ---- fake bridge: an in-memory document of paragraphs ------------------------------------------------------------
 
 function fakeBridge(paras) {
-  const doc = paras.map((text) => ({ text, style: 'Normal' }));
+  const doc = paras.map((text) => ({ text, style: 'Normal', contains: [] }));
   const calls = [];
-  const list = () => doc.map((p, i) => ({ index: i + 1, text: p.text, style: p.style }));
+  const list = () => doc.map((p, i) => ({ index: i + 1, text: p.text, style: p.style, contains: p.contains }));
   const at = (index) => doc[index - 1];
   return {
     doc, calls,
+    dirty: false,
     async readParagraphs(p) { calls.push(['readParagraphs', p]); return list(); },
+    async saveAuthorChanges(p) { calls.push(['saveAuthorChanges', p]); const saved = this.dirty; this.dirty = false; return { saved }; },
     async replaceParagraph(p, index, text, expected) {
       calls.push(['replaceParagraph', p, index, text, expected]);
       if (!at(index)) return { ok: false, error: `no paragraph ${index}` };
@@ -47,12 +49,16 @@ function fakeBridge(paras) {
 function setup({ paras = ['Title', 'Second paragraph.', 'Third.'], guard, lock = null, contextChars } = {}) {
   const bridge = fakeBridge(paras);
   const edits = [];
+  const authorSaves = [];
   const checks = [];
   const g = guard ?? { check: async (c) => { checks.push(c); return { allow: true, reason: 'ok' }; } };
-  const tools = docxTools({ bridge, guard: g, onEdit: (e) => edits.push(e), getLock: () => lock, getUserMessage: () => 'fix it', contextChars });
+  const tools = docxTools({
+    bridge, guard: g, onEdit: (e) => edits.push(e), getLock: () => lock, getUserMessage: () => 'fix it', contextChars,
+    onAuthorSave: async (p) => { authorSaves.push(p); bridge.calls.push(['onAuthorSave', p]); },
+  });
   const t = Object.fromEntries(tools.map((x) => [x.name, x]));
   const run = async (name, args) => (await t[name].execute('id', args)).content[0].text;
-  return { bridge, edits, checks, t, run };
+  return { bridge, edits, checks, t, run, authorSaves };
 }
 
 test('docx tools: names, labels, parameters', () => {
@@ -150,6 +156,51 @@ test('a bridge failure is shown verbatim', async () => {
   assert.equal(await run('docx_read', { path: 'paper.docx' }), 'Error: ONLYOFFICE: x2t failed with code 89');
 });
 
+test('docx_read marks paragraphs that hold more than plain text; replace refuses them, naming what they hold', async () => {
+  const { run, bridge, edits } = setup();
+  bridge.doc[1].contains = ['footnote reference', 'field'];
+  const out = await run('docx_read', { path: 'paper.docx' });
+  assert.match(out, /^\[2\] \(Normal\) \[contains: footnote reference, field\] Second paragraph\.$/m);
+  assert.match(out, /^\[3\] \(Normal\) Third\.$/m);
+  const r = await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: 'Second paragraph.', newText: 'X' });
+  assert.match(r, /^Not replaced/);
+  assert.match(r, /footnote reference, field/);
+  assert.equal(bridge.doc[1].text, 'Second paragraph.');
+  assert.ok(!bridge.calls.some((c) => c[0] === 'replaceParagraph'));
+  assert.equal(edits.length, 0);
+  // Inserting after it or commenting on it is still fine.
+  assert.match(await run('docx_insert_after', { path: 'paper.docx', index: 2, text: 'New.' }), /^Inserted/);
+});
+
+test('docx_read escapes line breaks and backslashes inside a paragraph; replace takes oldText raw or escaped', async () => {
+  const { run, bridge } = setup({ paras: ['one\nline two', 'back\\slash', 'x'] });
+  const out = await run('docx_read', { path: 'paper.docx' });
+  assert.deepEqual(out.split('\n'), ['[1] (Normal) one\\nline two', '[2] (Normal) back\\\\slash', '[3] (Normal) x']);
+  assert.match(await run('docx_replace_paragraph', { path: 'paper.docx', index: 1, oldText: 'one\\nline two', newText: 'joined' }), /^Replaced/);
+  assert.deepEqual(bridge.calls.find((c) => c[0] === 'replaceParagraph'), ['replaceParagraph', 'paper.docx', 1, 'joined', 'one\nline two']);
+  assert.match(await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: 'back\\slash', newText: 'b' }), /^Replaced/);
+});
+
+test('docx_insert_after refuses line breaks', async () => {
+  const { run, bridge, edits } = setup();
+  assert.match(await run('docx_insert_after', { path: 'paper.docx', index: 1, text: 'a\nb' }), /line break/);
+  assert.equal(bridge.doc.length, 3);
+  assert.equal(edits.length, 0);
+});
+
+test('unsaved author changes are saved and checkpointed before the agent edit, as a separate write', async () => {
+  const { run, bridge, authorSaves } = setup();
+  bridge.dirty = true;
+  assert.match(await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: 'Second paragraph.', newText: 'New.' }), /^Replaced/);
+  const order = bridge.calls.map((c) => c[0]);
+  assert.ok(order.indexOf('saveAuthorChanges') < order.indexOf('onAuthorSave'));
+  assert.ok(order.indexOf('onAuthorSave') < order.indexOf('replaceParagraph'));
+  assert.deepEqual(authorSaves, ['paper.docx']);
+  // A clean tab: nothing to save, no extra checkpoint.
+  assert.match(await run('docx_add_comment', { path: 'paper.docx', index: 1, text: 'c' }), /^Added/);
+  assert.deepEqual(authorSaves, ['paper.docx']);
+});
+
 test('editor mode includes the docx tools, ask mode does not', () => {
   const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-docx-mode-')));
   const deps = {
@@ -169,6 +220,9 @@ function fakeApi(texts) {
   const para = (text, styleName = 'Normal') => {
     const p = {
       text, styleName, comments: [],
+      // ONLYOFFICE internals: a run (0x27) of text items (0x01) and the paragraph end (0x04), unless a test adds more.
+      content: [{ Type: 0x27, GetReviewType: () => 0, Content: [{ Type: 0x01 }, { Type: 0x02 }, { Type: 0x04 }] }],
+      private_GetImpl: () => ({ Content: p.content }),
       GetText: (opts) => { p.lastOpts = opts; return `${p.text}\r\n`; }, // ONLYOFFICE appends the paragraph separator
       GetStyle: () => style(p.styleName),
       SetStyle: (s) => { p.styleName = s.GetName(); return true; },
@@ -209,11 +263,31 @@ test('readParagraphs: 1-based indices, text without numbering, style names', () 
   const { Api, list } = fakeApi(['Title', 'Body one', 'Body two']);
   const r = runCommand(buildCommand('readParagraphs', {}), Api);
   assert.deepEqual(r, [
-    { index: 1, text: 'Title', style: 'Heading 1' },
-    { index: 2, text: 'Body one', style: 'Normal' },
-    { index: 3, text: 'Body two', style: 'Normal' },
+    { index: 1, text: 'Title', style: 'Heading 1', contains: [] },
+    { index: 2, text: 'Body one', style: 'Normal', contains: [] },
+    { index: 3, text: 'Body two', style: 'Normal', contains: [] },
   ]);
   assert.equal(list[0].lastOpts.Numbering, false);
+});
+
+test('readParagraphs names what a paragraph holds besides plain text runs', () => {
+  const { Api, list } = fakeApi(['Title', 'Body one', 'Body two']);
+  list[1].content = [
+    { Type: 0x27, GetReviewType: () => 0, Content: [{ Type: 0x01 }, { Type: 0x39 }, { Type: 0x45 }, { Type: 0x46 }, { Type: 0x16 }] },
+    { Type: 0x30, Content: [] }, { Type: 0x29 }, { Type: 0x26 }, { Type: 0x47 }, { Type: 0x44 },
+  ];
+  list[2].content = [{ Type: 0x27, GetReviewType: () => 1, Content: [{ Type: 0x01 }, { Type: 0x15 }, { Type: 0x10 }] }, { Type: 0x99 }];
+  const r = runCommand(buildCommand('readParagraphs', {}), Api);
+  assert.deepEqual(r[0].contains, []);
+  assert.deepEqual(r[1].contains, ['footnote reference', 'field', 'image or drawing', 'hyperlink', 'comment anchor', 'equation', 'bookmark', 'content control']);
+  assert.deepEqual(r[2].contains, ['tracked change', 'other element (type 153)']);
+});
+
+test('replaceParagraph refuses a paragraph that holds more than plain text runs; nothing changes', () => {
+  const { Api, list } = fakeApi(['Title', 'Body one']);
+  list[1].content = [{ Type: 0x27, GetReviewType: () => 0, Content: [{ Type: 0x01 }, { Type: 0x39 }] }];
+  assert.deepEqual(runCommand(buildCommand('replaceParagraph', { index: 2, text: 'X', expected: 'Body one' }), Api), { ok: false, complex: true, contains: ['footnote reference'] });
+  assert.equal(list[1].text, 'Body one');
 });
 
 test('replaceParagraph: replaces when expected matches; refuses stale with the current text', () => {
@@ -279,6 +353,8 @@ test('CSP: no network origins, wasm and eval only on this origin', () => {
 test('remote requests from ONLYOFFICE frames are blocked; the app’s own are not', () => {
   assert.equal(isBlockedRequest({ url: 'https://api.onlyoffice.com/x', frameUrl: 'zapiski-oo://onlyoffice/vendor/web-apps/apps/documenteditor/main/index.html' }), true);
   assert.equal(isBlockedRequest({ url: 'wss://x/doc', referrer: 'zapiski-oo://onlyoffice/host/host.html' }), true);
+  assert.equal(isBlockedRequest({ url: 'https://x/y', referrer: 'blob:zapiski-oo://onlyoffice/5f1c' }), true);
+  assert.equal(isBlockedRequest({ url: 'https://x/y', frameUrl: 'blob:zapiski-oo://onlyoffice/5f1c' }), true);
   assert.equal(isBlockedRequest({ url: 'file:///etc/passwd', frameUrl: 'zapiski-oo://onlyoffice/host/host.html' }), true);
   assert.equal(isBlockedRequest({ url: 'blob:zapiski-oo://onlyoffice/123', frameUrl: 'zapiski-oo://onlyoffice/host/host.html' }), false);
   assert.equal(isBlockedRequest({ url: 'zapiski-oo://onlyoffice/vendor/sdkjs/word/sdk-all.js', frameUrl: 'zapiski-oo://onlyoffice/host/host.html' }), false);

@@ -4,7 +4,7 @@
 // editor page's own frame anyway), and the two talk only by postMessage with plain data. Every response from this
 // origin carries ONLYOFFICE_CSP, which allows no network: ONLYOFFICE needs eval (plugin SDK, callCommand), wasm
 // (x2t, fonts), workers and blob: URLs, and gets them only here. main.js also cancels any http(s)/ws request whose
-// frame is on this origin (isBlockedRequest).
+// frame is on this origin, or a blob: document of it (isBlockedRequest).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,7 +96,8 @@ export async function serveOnlyoffice(url, roots = DEFAULT_ROOTS) {
  * devtools:, chrome-extension:) and comes from an ONLYOFFICE frame (frameUrl or referrer on our origin).
  */
 export function isBlockedRequest({ url, frameUrl = '', referrer = '' }) {
-  const fromOO = String(frameUrl).startsWith(`${ONLYOFFICE_SCHEME}:`) || String(referrer).startsWith(`${ONLYOFFICE_SCHEME}:`);
+  const ours = (u) => String(u).startsWith(`${ONLYOFFICE_SCHEME}:`) || String(u).startsWith(`blob:${ONLYOFFICE_SCHEME}:`);
+  const fromOO = ours(frameUrl) || ours(referrer);
   if (!fromOO) return false;
   return !/^(zapiski-oo|blob|data|devtools|chrome-extension):/i.test(String(url));
 }

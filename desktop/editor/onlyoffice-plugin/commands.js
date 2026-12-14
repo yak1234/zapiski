@@ -1,15 +1,52 @@
 // Commands the Zapiski plugin runs inside the ONLYOFFICE editor with Asc.plugin.callCommand. callCommand sends a
 // function to the editor as source text and runs it there with the Office JavaScript API (Api) and a copy of
 // Asc.scope, so each function below is self-contained: it uses only Api, Asc.scope and literals. Arguments go in
-// through Asc.scope and results come back as plain data (numbers, strings, arrays and objects of them).
+// through Asc.scope and results come back as plain data (numbers, strings, arrays and objects of them). The one
+// shared helper, contentsOf, is put into each command's source text by compose() below.
 // Paragraph indices are 1-based positions in Api.GetDocument().GetAllParagraphs() (body, tables, notes included,
 // in document order). ApiParagraph.GetText ends each paragraph with its separator "\r\n"; that one separator is
-// dropped, so the text is the paragraph's own (line breaks inside it are "\n"). Loaded as an ES module by plugin.js in the editor and by the tests in Node.
+// dropped, so the text is the paragraph's own (line breaks inside it are "\n").
+// replaceParagraph uses ApiParagraph.SetText, which keeps only text: it refuses a paragraph that holds anything but
+// plain text runs (footnote references, fields such as citations, hyperlinks, images, equations, comment anchors,
+// bookmarks, content controls, tracked changes...), and readParagraphs names those things for each paragraph.
+// Loaded as an ES module by plugin.js in the editor and by the tests in Node.
 
 export const COMMANDS = ['readParagraphs', 'replaceParagraph', 'insertAfter', 'addComment'];
 export const COMMENT_AUTHOR = 'Zapiski agent';
 
-/* global Api, Asc */
+/* global Api, Asc, contentsOf */
+
+// What a paragraph holds besides plain text, by ONLYOFFICE's internal item types (sdkjs word: para_* constants;
+// numbers, since the constants are not globals where callCommand runs). [] for plain text runs only.
+function contentsOfImpl(p) {
+  var impl = p.private_GetImpl ? p.private_GetImpl() : null;
+  if (!impl || !impl.Content) return ['unknown content (ONLYOFFICE gave no paragraph internals)'];
+  var RUN_OK = { 1: 1, 2: 1, 3: 1, 4: 1, 16: 1, 21: 1 }; // text, space, text properties, paragraph end, line break, tab
+  var RUN_KIND = {
+    22: 'image or drawing', 24: 'anchored object', 23: 'page number field', 67: 'page count field', 40: 'symbol',
+    57: 'footnote reference', 73: 'endnote reference', 69: 'field', 70: 'field', 38: 'equation',
+  };
+  var ITEM_KIND = {
+    48: 'hyperlink', 41: 'comment anchor', 38: 'equation', 54: 'field', 68: 'content control', 71: 'bookmark',
+    72: 'tracked move', 75: 'permission range', 76: 'permission range',
+  };
+  var seen = {};
+  var out = [];
+  function add(k) { if (!seen[k]) { seen[k] = true; out.push(k); } }
+  for (var i = 0; i < impl.Content.length; i++) {
+    var item = impl.Content[i];
+    if (item.Type === 0x27) { // run
+      if (item.GetReviewType && item.GetReviewType() !== 0) add('tracked change');
+      var c = item.Content || [];
+      for (var j = 0; j < c.length; j++) {
+        if (!RUN_OK[c[j].Type]) add(RUN_KIND[c[j].Type] || 'other inline element (type ' + c[j].Type + ')');
+      }
+    } else {
+      add(ITEM_KIND[item.Type] || 'other element (type ' + item.Type + ')');
+    }
+  }
+  return out;
+}
 
 function readParagraphs() {
   var paras = Api.GetDocument().GetAllParagraphs();
@@ -20,6 +57,7 @@ function readParagraphs() {
       index: i + 1,
       text: paras[i].GetText({ Numbering: false, Math: true, NewLineSeparator: '\n', TabSymbol: '\t' }).replace(/\r\n$/, ''),
       style: st ? st.GetName() : '',
+      contains: contentsOf(paras[i]),
     });
   }
   return out;
@@ -32,6 +70,8 @@ function replaceParagraph() {
   if (!p) return { ok: false, error: 'no paragraph ' + s.index + ' (the document has ' + paras.length + ' paragraphs)' };
   var current = p.GetText({ Numbering: false, Math: true, NewLineSeparator: '\n', TabSymbol: '\t' }).replace(/\r\n$/, '');
   if (s.expected !== null && s.expected !== undefined && current !== s.expected) return { ok: false, stale: true, current: current };
+  var contains = contentsOf(p);
+  if (contains.length) return { ok: false, complex: true, contains: contains };
   p.SetText(s.text);
   return { ok: true };
 }
@@ -58,7 +98,16 @@ function addComment() {
   return { ok: true };
 }
 
-const FNS = { readParagraphs, replaceParagraph, insertAfter, addComment };
+// The function callCommand gets: the command with contentsOf defined inside it, so its source text stands alone.
+function compose(main) {
+  // eslint-disable-next-line no-new-func
+  return new Function(`var contentsOf = ${contentsOfImpl.toString()};\nreturn (${main.toString()})();`);
+}
+
+const FNS = {
+  readParagraphs: compose(readParagraphs), replaceParagraph: compose(replaceParagraph),
+  insertAfter: compose(insertAfter), addComment: compose(addComment),
+};
 
 function checkIndex(index) {
   if (!Number.isInteger(index) || index < 1) throw new Error(`index must be a whole number from 1, got ${JSON.stringify(index)}`);

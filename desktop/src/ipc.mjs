@@ -19,6 +19,7 @@ export { resolveInside };
 export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 export const DEFAULT_ENGINE = 'pdflatex';
 export const CONVERT_TARGETS = ['md', 'tex', 'docx'];
+export const DOCX_TIMEOUT_MS = 600000;
 
 // ---- plain handlers -------------------------------------------------------------------------------------------
 
@@ -101,12 +102,13 @@ const checkInclude = (folder, opts = {}) => {
  * createEditorSession({folder, baseUrl, send}) → session with one method per bridge call.
  * send(channel, payload) pushes to the window: 'editor:agent-event', 'editor:compile', 'editor:watch',
  * 'editor:buffer-set', 'editor:request' ({id, kind, payload}; answered by session.reply(id, {ok, value?, error?})).
- * Injectable for tests: createHost, compiler, synctex, watchFn, fetchFn, convertFn.
+ * Injectable for tests: createHost, compiler, synctex, watchFn, fetchFn, convertFn, docxTimeoutMs.
  */
 export function createEditorSession({
   folder, baseUrl, send,
   createHost = async (opts) => (await import('./agent/runtime.mjs')).createAgentHost(opts),
   compiler: givenCompiler, synctex = synctexDefault, watchFn = fs.watch, fetchFn = globalThis.fetch,
+  docxTimeoutMs = DOCX_TIMEOUT_MS,
   convertFn = async (...a) => {
     let mod;
     try { mod = await import('./convert.mjs'); } catch (e) {
@@ -126,11 +128,21 @@ export function createEditorSession({
 
   const push = (ch, payload) => { if (!closed) { try { send(ch, payload); } catch { /* window gone */ } } };
 
-  function request(kind, payload) {
+  // timeoutMs: reject (naming what was asked) when the window does not answer in time; none by default.
+  function request(kind, payload, timeoutMs) {
     if (closed) return Promise.reject(new Error('the editor window is closed'));
     const id = nextId++;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      let timer = null;
+      const done = (f) => (v) => { clearTimeout(timer); f(v); };
+      pending.set(id, { resolve: done(resolve), reject: done(reject) });
+      if (timeoutMs) {
+        timer = setTimeout(() => {
+          if (!pending.delete(id)) return;
+          const what = payload?.op ? `${kind} ${payload.op} for ${payload.path}` : kind;
+          reject(new Error(`the editor window did not answer ${what} within ${timeoutMs / 1000} s`));
+        }, timeoutMs);
+      }
       push('editor:request', { id, kind, payload });
     });
   }
@@ -186,11 +198,14 @@ export function createEditorSession({
     getCompileArgs: compileArgsForAgent,
     // Word files: the window opens the .docx in an ONLYOFFICE tab if needed and runs the command through
     // Zapiski's plugin there; edits are saved to disk by the window before the reply (tools-docx.mjs).
+    // Opening a large file in ONLYOFFICE can take a while; the window's own limits (open 180 s, command 90 s,
+    // save 150 s) come first, this one catches a window that never answers.
     docx: {
-      readParagraphs: (p) => request('docx', { op: 'readParagraphs', path: resolveInside(root, p).rel }),
-      replaceParagraph: (p, index, text, expected) => request('docx', { op: 'replaceParagraph', path: resolveInside(root, p).rel, index, text, expected }),
-      insertAfter: (p, index, text) => request('docx', { op: 'insertAfter', path: resolveInside(root, p).rel, index, text }),
-      addComment: (p, index, text) => request('docx', { op: 'addComment', path: resolveInside(root, p).rel, index, text }),
+      readParagraphs: (p) => request('docx', { op: 'readParagraphs', path: resolveInside(root, p).rel }, docxTimeoutMs),
+      saveAuthorChanges: (p) => request('docx', { op: 'saveAuthorChanges', path: resolveInside(root, p).rel }, docxTimeoutMs),
+      replaceParagraph: (p, index, text, expected) => request('docx', { op: 'replaceParagraph', path: resolveInside(root, p).rel, index, text, expected }, docxTimeoutMs),
+      insertAfter: (p, index, text) => request('docx', { op: 'insertAfter', path: resolveInside(root, p).rel, index, text }, docxTimeoutMs),
+      addComment: (p, index, text) => request('docx', { op: 'addComment', path: resolveInside(root, p).rel, index, text }, docxTimeoutMs),
     },
   };
 

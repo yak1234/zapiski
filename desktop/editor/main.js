@@ -420,9 +420,19 @@ async function recheckDocx(p) {
 
 // The agent's docx tools (main → this window): open the file in a tab if needed, run the command through the
 // plugin, and save to disk after a change so the edit lands in the folder (checkpointed by the agent host).
+// saveAuthorChanges comes first for edits: it saves the author's unsaved changes as a separate write.
 const DOCX_EDITS = new Set(['replaceParagraph', 'insertAfter', 'addComment']);
 async function onDocxRequest({ op, path: p, ...args }) {
   if (!isDocx(p)) throw new Error(`${p} is not a .docx file`);
+  // Before an agent edit: the author's unsaved changes are written as their own save (the host checkpoints it),
+  // so the agent's edit and its Undo never carry them.
+  if (op === 'saveAuthorChanges') {
+    const d = docxTabs.get(p);
+    if (!d || !d.dirty) return { saved: false };
+    await d.view.ready;
+    await saveDocx(p);
+    return { saved: true };
+  }
   if (!docxTabs.has(p)) await openDocx(p);
   const d = docxTabs.get(p);
   if (!d) throw new Error(`${p} could not be opened`);
