@@ -12,6 +12,9 @@ class MetadataMissing(Exception):
     """The document has no resolved metadata yet (run `zapiski meta`)."""
 
 
+_RAW_FIELDS = {"doi", "eprint", "url"}
+
+
 def _escape(text: str) -> str:
     # Characters BibTeX/LaTeX treats specially are escaped; the text is otherwise as written.
     return re.sub(r"([{}\\&%_#$])", r"\\\1", text)
@@ -66,5 +69,6 @@ def bibtex_for(row: dict) -> tuple[str, str]:
         fields.append(("eprint", row["meta_arxiv"]))
         fields.append(("archiveprefix", "arXiv"))
     entry_type = "article" if container else "misc"
-    body = ",\n".join(f"  {name} = {{{_escape(value)}}}" for name, value in fields)
+    # Identifiers go in as they are: escaping _ % # in a DOI, arXiv id or URL breaks the link biblatex makes from it.
+    body = ",\n".join(f"  {name} = {{{value if name in _RAW_FIELDS else _escape(value)}}}" for name, value in fields)
     return key, f"@{entry_type}{{{key},\n{body}\n}}\n"
