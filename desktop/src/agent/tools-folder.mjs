@@ -2,6 +2,7 @@
 // Own implementation (not pi-coding-agent's): its read/bash tools truncate output
 // by default, and the project rule is that nothing is ever cut.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { Type } from 'typebox';
@@ -17,7 +18,7 @@ function countLines(s) {
 }
 
 export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock = () => null, contextChars, getUserMessage = () => '' }) {
-  const abs = (p) => path.resolve(folder, p);
+  const abs = (p) => path.resolve(folder, p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
   const rel = (p) => {
     const r = path.relative(folder, abs(p));
     return r.split(path.sep).join('/');
@@ -73,7 +74,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
       }
       if (contextChars !== undefined && out.length > contextChars) {
         return text(
-          `Error: ${p} ${ranged ? 'range' : ''} is too large to return: ${out.length} characters` +
+          `Error: ${p}${ranged ? ' range' : ''} is too large to return: ${out.length} characters` +
             (ranged ? '' : `, ${countLines(content)} lines`) +
             ` (file: ${content.length} characters, ${countLines(content)} lines; limit ${contextChars} characters). ` +
             'Read it by line range with fromLine and toLine.',
@@ -91,7 +92,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     async execute(_id, { path: p, content }) {
       const lock = getLock();
       if (lock) return text(fs.existsSync(abs(p)) ? OUTSIDE : NO_NEW_FILES);
-      const b = await blocked('write', { path: p });
+      const b = await blocked('write', { path: p, content });
       if (b) return text(b);
       const target = buffers.get(bufferKey(p)) !== undefined ? 'buffer' : 'disk';
       store(p, content, target);
@@ -107,7 +108,7 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     async execute(_id, { path: p, oldText, newText }) {
       const refusal = checkEdit(getLock(), rel(p), oldText);
       if (refusal) return text(refusal);
-      const b = await blocked('edit', { path: p });
+      const b = await blocked('edit', { path: p, oldText, newText });
       if (b) return text(b);
       let cur;
       try {
@@ -122,7 +123,8 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
         n = n.replace(/\r?\n/g, '\r\n');
       }
       if (!o) return text('Error: oldText is empty');
-      const count = cur.text.split(o).length - 1;
+      let count = 0;
+      for (let i = cur.text.indexOf(o); i !== -1; i = cur.text.indexOf(o, i + 1)) count++;
       if (count !== 1) return text(`Error: oldText occurs ${count} times in ${p}; it must occur exactly once. Make it longer so it is unique.`);
       const idx = cur.text.indexOf(o);
       store(p, cur.text.slice(0, idx) + n + cur.text.slice(idx + o.length), cur.target);
@@ -141,29 +143,36 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
       if (b) return text(b);
       const limit = timeoutMs ?? DEFAULT_TIMEOUT_MS;
       return new Promise((resolve) => {
-        const child = spawn('/bin/bash', ['-c', command], { cwd: folder });
+        const child = spawn('/bin/bash', ['-c', command], { cwd: folder, detached: true });
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
         let out = '';
         let err = '';
         let timedOut = false;
         child.stdout.on('data', (d) => (out += d));
         child.stderr.on('data', (d) => (err += d));
+        let done = false;
+        const finish = (code, signal) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          let r = '';
+          if (out) r += `stdout:\n${out}${out.endsWith('\n') ? '' : '\n'}`;
+          if (err) r += `stderr:\n${err}${err.endsWith('\n') ? '' : '\n'}`;
+          if (timedOut) r += `timed out after ${limit} ms (process group killed)\n`;
+          r += `exit code: ${code === null ? `signal ${signal}` : code}`;
+          resolve(text(r, { exitCode: code }));
+        };
         const timer = setTimeout(() => {
           timedOut = true;
-          child.kill('SIGKILL');
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+          finish(null, 'SIGKILL');
         }, limit);
         child.on('error', (e) => {
           clearTimeout(timer);
           resolve(text(`Error: ${e.message}`));
         });
-        child.on('close', (code, signal) => {
-          clearTimeout(timer);
-          let r = '';
-          if (out) r += `stdout:\n${out}${out.endsWith('\n') ? '' : '\n'}`;
-          if (err) r += `stderr:\n${err}${err.endsWith('\n') ? '' : '\n'}`;
-          if (timedOut) r += `timed out after ${limit} ms (process killed)\n`;
-          r += `exit code: ${code === null ? `signal ${signal}` : code}`;
-          resolve(text(r, { exitCode: code }));
-        });
+        child.on('close', (code, signal) => finish(code, signal));
       });
     },
   };

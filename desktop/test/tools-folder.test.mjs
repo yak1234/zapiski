@@ -108,7 +108,7 @@ test('guard receives tool, args and user message', async () => {
   const { checks, run } = setup();
   await run('write', { path: 'w.txt', content: 'a' });
   await run('bash', { command: 'echo hi' });
-  assert.deepEqual(checks[0], { tool: 'write', args: { path: 'w.txt' }, userMessage: 'do it' });
+  assert.deepEqual(checks[0], { tool: 'write', args: { path: 'w.txt', content: 'a' }, userMessage: 'do it' });
   assert.deepEqual(checks[1], { tool: 'bash', args: { command: 'echo hi' }, userMessage: 'do it' });
 });
 
@@ -143,4 +143,25 @@ test('grep and ls', async () => {
   assert.match(l, /sub\//);
   assert.match(l, /b\.md/);
   assert.match(await run('ls', { path: 'sub' }), /a\.tex/);
+});
+
+test('bash keeps multi-byte characters split across chunks', async () => {
+  const { run } = setup();
+  const out = await run('bash', { command: "printf x; yes ب | head -n 200000 | tr -d '\\n'" });
+  assert.equal(out, 'stdout:\nx' + 'ب'.repeat(200000) + '\nexit code: 0');
+});
+
+test('bash timeout kills grandchildren and returns promptly', async () => {
+  const { run } = setup();
+  const t0 = Date.now();
+  const out = await run('bash', { command: 'sleep 3; echo done', timeoutMs: 300 });
+  assert.match(out, /timed out after 300 ms/);
+  assert.ok(Date.now() - t0 < 1500);
+});
+
+test('overlapping matches are counted; edit guard gets old and new text', async () => {
+  const { folder, run, checks } = setup();
+  fs.writeFileSync(path.join(folder, 'o.txt'), 'aaa');
+  assert.match(await run('edit', { path: 'o.txt', oldText: 'aa', newText: 'b' }), /occurs 2 times/);
+  assert.deepEqual(checks[0].args, { path: 'o.txt', oldText: 'aa', newText: 'b' });
 });
