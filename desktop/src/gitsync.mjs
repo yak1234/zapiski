@@ -102,15 +102,27 @@ async function stageAndCommit(folder, { message, include }) {
   const rels = checkedInclude(folder, include);
   const busy = await unfinishedState(folder);
   if (busy) return { ok: false, output: busy };
-  const tracked = (await run(folder, ['ls-files', '-m', '-d', '-z', '--', '.'])).stdout.split('\0').filter(Boolean);
-  const top = (await run(folder, ['rev-parse', '--show-toplevel'])).stdout.trim();
-  const rel = (p) => path.relative(fs.realpathSync(folder), path.join(fs.realpathSync(top), p));
-  const paths = [...new Set([...tracked.map(rel), ...rels])];
+  // All paths are relative to the folder (cwd). Tracked changes = worktree vs index
+  // (ls-files -m -d) plus index vs HEAD for modified/deleted/type-changed entries
+  // (staged edits, staged `git rm`). Newly staged files (A) are not tracked changes.
+  const nz = (r) => r.stdout.split('\0').filter(Boolean);
+  const tracked = nz(await run(folder, ['ls-files', '-m', '-d', '-z', '--', '.']));
+  const hasHead = (await run(folder, ['rev-parse', '--verify', '-q', 'HEAD'])).code === 0;
+  const staged0 = hasHead
+    ? nz(await run(folder, ['diff', '--name-only', '-z', '--no-renames', '--relative', '--diff-filter=MDT', 'HEAD', '--', '.']))
+    : [];
+  const paths = [...new Set([...tracked, ...staged0, ...rels])];
   let output = '';
   if (!paths.length) return { ok: true, output };
-  const add = await run(folder, ['--literal-pathspecs', 'add', '--', ...paths]);
-  output += add.output;
-  if (add.code !== 0) return { ok: false, output };
+  // `git add` rejects a path that is gone from both worktree and index (staged `git rm`);
+  // commit with a pathspec still records that deletion.
+  const inIndex = new Set(nz(await run(folder, ['ls-files', '-z', '--', '.'])));
+  const addable = paths.filter((p) => inIndex.has(p) || fs.existsSync(path.join(folder, p)));
+  if (addable.length) {
+    const add = await run(folder, ['--literal-pathspecs', 'add', '--', ...addable]);
+    output += add.output;
+    if (add.code !== 0) return { ok: false, output };
+  }
   const staged = await run(folder, ['--literal-pathspecs', 'diff', '--cached', '--quiet', '--', ...paths]);
   if (staged.code === 1) {
     const c = await run(folder, ['--literal-pathspecs', 'commit', '-m', message || DEFAULT_COMMIT_MESSAGE, '--', ...paths]);

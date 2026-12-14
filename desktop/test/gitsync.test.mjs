@@ -131,3 +131,24 @@ test('a file named ..foo is allowed in include', async () => {
   const r = await gs.commitAndPush(a, { message: 'm', include: ['..foo'] });
   assert.equal(r.ok, true, r.output);
 });
+
+test('staged edit and staged git rm of tracked files are committed', async () => {
+  const { a, bare } = setup();
+  wr(a, 'two.tex', '2'); git(a, 'add', '-A'); git(a, 'commit', '-qm', 'two'); git(a, 'push', '-q');
+  wr(a, 'main.tex', 'staged edit\n'); git(a, 'add', 'main.tex');
+  git(a, 'rm', '-q', 'two.tex');
+  const r = await gs.commitAndPush(a, { message: 'm', include: [] });
+  assert.equal(r.ok, true, r.output);
+  assert.deepEqual(git(bare, 'ls-tree', '-r', '--name-only', 'main').split('\n').filter(Boolean), ['main.tex']);
+  assert.equal(git(bare, 'show', 'main:main.tex'), 'staged edit\n');
+});
+
+test('folder that is a repo subdirectory works', async () => {
+  const { a, bare } = setup();
+  wr(a, 'sub/p.tex', 'p'); git(a, 'add', '-A'); git(a, 'commit', '-qm', 'sub'); git(a, 'push', '-q');
+  wr(a, 'sub/p.tex', 'p2'); wr(a, 'main.tex', 'outside\n');
+  const r = await gs.commitAndPush(path.join(a, 'sub'), { message: 'm', include: [] });
+  assert.equal(r.ok, true, r.output);
+  assert.equal(git(bare, 'show', 'main:sub/p.tex'), 'p2');
+  assert.equal(git(bare, 'show', 'main:main.tex'), 'line one\nline two\nline three\n');
+});
