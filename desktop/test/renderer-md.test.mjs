@@ -34,6 +34,7 @@ async function boot(files) {
     onBufferSet: noop, onOpenFile: noop, onDocxRequest: noop,
     compile: async () => ({ ok: true, cancelled: false, pdfPath: null, pdf: null, problems: [], log: '', ms: 1, source: 'editor' }),
     onCompile: noop, onAgentEvent: noop,
+    gitStatus: async () => ({ isRepo: false, hasRemote: false, branch: null, ahead: 0, behind: 0, changed: [], untracked: [], conflicted: [] }),
     recoverySave: async () => {}, recoveryList: async () => [], recoveryClear: async () => {},
     settings: { get: async () => ({}), set: async (x) => x },
   };

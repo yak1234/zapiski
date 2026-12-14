@@ -56,6 +56,7 @@ function fakeBridge(files, { mainFiles = [{ path: 'main.tex', magic: {} }], sett
       return r;
     },
     onCompile: (cb) => { handlers.compile = cb; return () => {}; },
+    gitStatus: async () => ({ isRepo: false, hasRemote: false, branch: null, ahead: 0, behind: 0, changed: [], untracked: [], conflicted: [] }),
     onAgentEvent: () => () => {}, // the agent panel is tested in agent-panel.test.mjs
     forward: async (file, line) => { calls.forward.push([file, line]); return { page: 2, x: 72, y: 100, w: 300, h: 10 }; },
     inverse: async (page, x, y) => { calls.inverse.push([page, x, y]); return { file: 'sec/intro.tex', line: 2 }; },

@@ -7,6 +7,7 @@ import { createAgentPanel } from './agent-panel.js';
 import { bytesEqual, createDocxView } from './docx.js';
 import { BIB_EXT, LATEX_EXT, MARKDOWN_EXT, createEditor, extOf } from './codemirror.js';
 import { chooseTarget, createCompileLoop, engineFor } from './compile-loop.js';
+import { createGitBar } from './gitbar.js';
 import { createMdPreview } from './md-preview.js';
 import { createPdfView } from './pdf.js';
 import { pdfjs } from './pdfjs.js';
@@ -137,6 +138,7 @@ let mainCandidates = []; // root-level .tex files with \documentclass
 let treeEntries = []; // the folder's entries as listTree gave them
 let agentPanel = null;
 let mdPreview = null;
+let gitBar = null;
 let previewTimer = null;
 
 const bufferTimers = new Map();
@@ -569,6 +571,31 @@ function autosaveAll() {
   }
 }
 
+// Every dirty tab to disk, awaited (git needs the files as the user sees them). A tab that cannot be saved
+// (conflict bar, deleted file) stays dirty and the caller sees that.
+async function saveAllDirty() {
+  const todo = [...docxTabs].filter(([, d]) => d.dirty && !d.changedOnDisk && !d.deleted).map(([p]) => p);
+  for (const p of tabs.paths()) if (tabs.isDirty(p) && !tabs.conflict(p) && !deleted.has(p)) todo.push(p);
+  await Promise.all(todo.map((p) => save(p)));
+}
+
+function setupGit() {
+  gitBar = createGitBar({
+    container: $('#git-bar'),
+    api,
+    dirtyPaths: () => order.filter((p) => tabDirty(p)),
+    saveAll: saveAllDirty,
+    openFile: openFile,
+    notice,
+    showError,
+    status,
+    // After a pull the files changed on disk: open tabs reload through the same path as a watcher event.
+    afterGit: async () => { await loadTree(); for (const q of [...tabs.paths(), ...docxTabs.keys()]) scheduleRecheck(q); },
+  });
+  window.addEventListener('focus', () => gitBar.focus());
+  gitBar.refresh();
+}
+
 // ---- disk watcher ---------------------------------------------------------------------------------------------
 
 async function recheck(p) {
@@ -984,6 +1011,7 @@ async function start() {
     onScrollLine: (line) => { if (isMarkdown(active)) editor.scrollToLine(active, line); },
   });
   setupCompile();
+  setupGit();
   renderTabs();
   try { setupAgent(); } catch (e) { showError('The agent panel could not start', e); }
 
