@@ -17,6 +17,7 @@
     "esbuild": "^0.28.2"
   },
   "dependencies": {
-    "@retorquere/bibtex-parser": "^14.0.8"
+    "@retorquere/bibtex-parser": "^14.0.8",
+    "typebox": "^1.3.27"
   }
 }
