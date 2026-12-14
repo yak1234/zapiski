@@ -26,6 +26,9 @@ export async function checkCiteKeysInFile(folder, filePath, content, bibKeysFn =
   return `Unknown cite keys in ${filePath}: ${unknown.join(', ')}. They are not in the folder's .bib files. The edit stays; fix the keys or add the entries (bibtex_for gives BibTeX for a Zapiski document).`;
 }
 
+const TEX_ESC = { '\\': '\\textbackslash{}', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}' };
+const texEscape = (s) => s.replace(/[\\%&#_{}$~^]/g, (c) => TEX_ESC[c] ?? `\\${c}`);
+
 const fmtProblem = (p) => `${p.severity} ${p.file ?? ''}${p.line ? `:${p.line}` : ''} ${p.message}`;
 
 export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, applyEdit, bibKeysFn = bibKeys }) {
@@ -102,7 +105,7 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
       }
       const v = verifyQuote(quoteText, passage.text);
       if (!v.ok) return text(`Nothing inserted: ${v.reason}`);
-      const insertion = markdown ? `"${quoteText}" [${citeKey}]` : `\\enquote{${quoteText}}\\parencite{${citeKey}}`;
+      const insertion = markdown ? `"${quoteText}" [${citeKey}]` : `\\enquote{${texEscape(quoteText)}}\\parencite{${citeKey}}`;
       const r = await applyEdit(p, afterText, afterText + insertion);
       if (!r.details?.edited) return r;
       return text(`Inserted verified quote with citation ${citeKey} in ${p} (lines ${passage.line_start}-${passage.line_end} of ${passage.file})`, { inserted: true });

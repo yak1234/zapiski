@@ -25,7 +25,14 @@ export async function zapiskiFetch(baseUrl, route, { method = 'GET', body } = {}
 const fmtPassage = (p) =>
   `${p.label || p.title || p.docid} [#${p.docid}${p.citekey ? `, citekey ${p.citekey}` : ''}] ${p.file ?? ''} lines ${p.line_start}-${p.line_end} of ${p.total_lines}\n${p.text}`;
 
-export function zapiskiTools({ baseUrl }) {
+const countLines = (s) => (s === '' ? 0 : s.split('\n').length - (s.endsWith('\n') ? 1 : 0));
+
+export function zapiskiTools({ baseUrl, contextChars }) {
+  const tooLarge = (p, ref) =>
+    contextChars !== undefined && p.text.length > contextChars
+      ? `Error: ${ref} lines ${p.line_start}-${p.line_end} is too large to return: ${p.text.length} characters, ${countLines(p.text)} lines ` +
+        `(document: ${p.total_lines} lines; limit ${contextChars} characters). Get it by range with fromLine and lines.`
+      : null;
   const guarded = (fn) => async (id, args) => {
     try { return await fn(args); } catch (e) { return text(`Error: ${e.message}`); }
   };
@@ -52,8 +59,18 @@ export function zapiskiTools({ baseUrl }) {
       if (limit !== undefined) body.limit = limit;
       const { results } = await zapiskiFetch(baseUrl, '/api/search', { method: 'POST', body });
       if (!results.length) return text('No results', { results });
-      const out = results.map((h, i) =>
-        `[${i + 1}] ${h.label || h.title || h.docid} [#${h.docid}${h.citekey ? `, citekey ${h.citekey}` : ''}] ${h.collection}/${h.rel_path} lines ${h.line_start}-${h.line_end} score ${h.score}\n${h.snippet}`);
+      // The server's snippet is a short excerpt; the whole passage comes from /api/document.
+      const out = [];
+      for (const [i, h] of results.entries()) {
+        const ref = `#${h.docid}`;
+        const head = `[${i + 1}] ${h.label || h.title || h.docid} [${ref}${h.citekey ? `, citekey ${h.citekey}` : ''}] ${h.collection}/${h.rel_path} lines ${h.line_start}-${h.line_end} score ${h.score}`;
+        try {
+          const p = await getPassage(ref, h.line_start, h.line_end - h.line_start + 1);
+          out.push(`${head}\n${tooLarge(p, ref) ?? p.text}`);
+        } catch (e) {
+          out.push(`${head}\nError: ${e.message}`);
+        }
+      }
       return text(out.join('\n\n'), { results });
     }),
   };
@@ -65,7 +82,7 @@ export function zapiskiTools({ baseUrl }) {
     parameters: Type.Object({ ref: Type.String(), fromLine: Type.Optional(Type.Number()), lines: Type.Optional(Type.Number()) }),
     execute: guarded(async ({ ref, fromLine, lines }) => {
       const p = await getPassage(ref, fromLine, lines);
-      return text(fmtPassage(p), { passage: p });
+      return text(tooLarge(p, ref) ?? fmtPassage(p), { passage: p });
     }),
   };
 
@@ -77,7 +94,7 @@ export function zapiskiTools({ baseUrl }) {
     execute: guarded(async ({ refs }) => {
       const parts = [];
       for (const ref of refs) {
-        try { parts.push(fmtPassage(await getPassage(ref))); } catch (e) { parts.push(`Error for ${ref}: ${e.message}`); }
+        try { const p = await getPassage(ref); parts.push(tooLarge(p, ref) ?? fmtPassage(p)); } catch (e) { parts.push(`Error for ${ref}: ${e.message}`); }
       }
       return text(parts.join('\n\n====\n\n'));
     }),

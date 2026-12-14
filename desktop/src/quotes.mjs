@@ -20,17 +20,34 @@ export function verifyQuote(quoteText, passageText) {
   return { ok: true };
 }
 
-const CITE = /\\[A-Za-z]*cite[A-Za-z]*\*?\s*(?:\[[^\]]*\]\s*)*\{([^}]*)\}/g;
+const CITE_START = /\\([A-Za-z]*[Cc]ite[A-Za-z]*)\*?/g;
+const OPT = /\s*\[[^\]]*\]/y;
+const GROUP = /\s*\{([^}]*)\}/y;
 
-/** Keys used in \cite-style commands (\cite, \parencite, \textcite, \autocite, \citep, \citet, ...) that are not in `keys`. */
+/** Keys used in \cite-style commands (\cite, \Cite, \parencite, \textcite, \autocite, \citep, \citet, ...) that are not in `keys`.
+ * Multi-cite commands (\cites, \parencites, ...) are checked in every brace group; `*` (\nocite{*}) is not a key. */
 export function checkCiteKeys(text, keys) {
   const known = new Set(keys);
   const body = text.replace(/(^|[^\\])%.*$/gm, '$1');
   const unknown = [];
-  for (const m of body.matchAll(CITE)) {
-    for (const raw of m[1].split(',')) {
+  const add = (list) => {
+    for (const raw of list.split(',')) {
       const k = raw.trim();
-      if (k && !known.has(k) && !unknown.includes(k)) unknown.push(k);
+      if (k && k !== '*' && !known.has(k) && !unknown.includes(k)) unknown.push(k);
+    }
+  };
+  for (const m of body.matchAll(CITE_START)) {
+    const multi = m[1].endsWith('cites') || m[1].endsWith('Cites');
+    let pos = m.index + m[0].length;
+    for (;;) {
+      OPT.lastIndex = pos;
+      while (OPT.test(body)) { pos = OPT.lastIndex; }
+      GROUP.lastIndex = pos;
+      const g = GROUP.exec(body);
+      if (!g) break;
+      add(g[1]);
+      pos = GROUP.lastIndex;
+      if (!multi) break;
     }
   }
   return unknown;

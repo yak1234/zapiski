@@ -38,3 +38,9 @@ test('checkCiteKeys ignores comments and other commands', () => {
   assert.deepEqual(checkCiteKeys('% \\cite{zzz}\n\\ref{q}', ['a']), []);
   assert.deepEqual(checkCiteKeys('ok \\cite{a}', ['a']), []);
 });
+
+test('checkCiteKeys: capitalised commands, \\nocite{*}, multi-cite groups', () => {
+  assert.deepEqual(checkCiteKeys('\\Cite{u1} \\Citeauthor{a} \\nocite{*}', ['a']), ['u1']);
+  assert.deepEqual(checkCiteKeys('\\parencites[p.~1]{a}[2]{u2}{u3,a}', ['a']), ['u2', 'u3']);
+  assert.deepEqual(checkCiteKeys('\\cite{a}{not a key}', ['a']), []);
+});

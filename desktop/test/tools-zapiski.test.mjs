@@ -20,7 +20,7 @@ const server = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
     const u = new URL(req.url, 'http://x');
     const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
-    if (u.pathname === '/api/search') return send(200, { results: [{ docid: 'abc123', collection: 'lit', rel_path: 'a.md', title: 'A book', citekey: 'smith2020', snippet: PASSAGE.text, line_start: 10, line_end: 12, score: 0.9 }] });
+    if (u.pathname === '/api/search') return send(200, { results: [{ docid: 'abc123', collection: 'lit', rel_path: 'a.md', title: 'A book', citekey: 'smith2020', snippet: '10: ...ained by force.\n11: The \u201cquestion\u201d remained open. First line of the passage, quite lo...', line_start: 10, line_end: 12, score: 0.9 }] });
     if (u.pathname === '/api/document') return u.searchParams.get('ref') === 'missing' ? send(404, { error: 'No document matches missing' }) : send(200, PASSAGE);
     if (u.pathname === '/api/collections') return send(200, [{ name: 'lit', docs: 3 }]);
     if (u.pathname === '/api/collections/lit/documents') return send(200, [{ docid: 'abc123', title: 'A book' }]);
@@ -40,6 +40,8 @@ test('search passes the collection filter, maps mode, returns passages whole', a
   assert.equal(requests[0].body.limit, 5);
   assert.equal(requests[0].body.mode, 'hybrid');
   assert.ok(r.content[0].text.includes(PASSAGE.text), 'passage whole');
+  assert.ok(!r.content[0].text.includes('10: ...ained'), 'server snippet not used');
+  assert.match(requests[1].url, /\/api\/document\?.*ref=%23abc123.*from=10.*count=3/);
   requests.length = 0;
   await search.execute('i', { query: 'x', mode: 'search' });
   assert.equal(requests[0].body.mode, 'keyword');
@@ -145,4 +147,23 @@ test('checkCiteKeysInFile reports unknown keys, or the bib error', async () => {
   assert.match(bad, /nope/);
   assert.match(bad, /nada/);
   assert.equal(await checkCiteKeysInFile(folder, 'notes.md', 'x \\cite{nope}'), null);
+});
+
+test('contextChars: get, multi_get and search error with sizes and point to line ranges', async () => {
+  const t = Object.fromEntries(zapiskiTools({ baseUrl, contextChars: 1000 }).map((x) => [x.name, x]));
+  const g = (await t.get.execute('i', { ref: '#abc123' })).content[0].text;
+  assert.match(g, new RegExp(`${PASSAGE.text.length} characters`));
+  assert.match(g, /fromLine/);
+  assert.ok(!g.includes('Colonial rule'));
+  assert.match((await t.multi_get.execute('i', { refs: ['#abc123'] })).content[0].text, /too large/);
+  const s = (await t.search.execute('i', { query: 'x' })).content[0].text;
+  assert.match(s, /too large/);
+  assert.match(s, /#abc123/);
+});
+
+test('insert_quote escapes LaTeX specials in .tex after verifying the raw text', async () => {
+  PASSAGE.text += '\nA 50% share & more_stuff.';
+  const { t, read } = editorSetup({ files: { 'main.tex': 'Anchor sentence.' } });
+  await t.insert_quote.execute('i', quoteArgs({ quoteText: 'A 50% share & more_stuff.' }));
+  assert.equal(read('main.tex'), 'Anchor sentence.\\enquote{A 50\\% share \\& more\\_stuff.}\\parencite{smith2020}');
 });
