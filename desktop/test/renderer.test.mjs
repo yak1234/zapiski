@@ -324,3 +324,28 @@ test('renderer: a failed conversion shows the error verbatim and opens nothing',
   assert.match(r.window.document.body.textContent, /notes\.tex already exists; not overwriting it\./);
   assert.deepEqual(r.$$('.tab').map((t) => t.title), []);
 });
+
+test('renderer: Restore over a tab with unsaved changes asks first; No keeps the typed text', async () => {
+  const r = await boot(FILES(), { recovery: { 'notes.md': { path: 'notes.md', text: '# Notes\nrecovered\n', savedAt: '2026-12-13T09:00:00Z' } } });
+  await wait(50);
+  r.click(r.$('[data-path="notes.md"]'));
+  await wait(50);
+  r.view().dispatch({ changes: { from: r.view().state.doc.length, insert: 'typed now\n' } });
+  await wait(20);
+  const asked = [];
+  r.window.confirm = (m) => { asked.push(m); return false; };
+  const restoreButton = () => {
+    const n = r.$$('.notice').find((x) => /notes\.md were recovered/.test(x.textContent));
+    return n && [...n.querySelectorAll('button')].find((b) => b.textContent === 'Restore');
+  };
+  r.click(restoreButton());
+  await wait(50);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /notes\.md has unsaved changes/);
+  assert.equal(r.view().state.doc.toString(), '# Notes\ntyped now\n');
+  r.window.confirm = (m) => { asked.push(m); return true; };
+  assert.ok(restoreButton(), 'the recovery notice stays after No');
+  r.click(restoreButton());
+  await wait(50);
+  assert.equal(r.view().state.doc.toString(), '# Notes\nrecovered\n');
+});

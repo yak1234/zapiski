@@ -92,7 +92,8 @@ function notice({ title, body = '', kind = 'info', actions = [] }) {
     for (const a of actions) {
       row.append(el('button', {
         type: 'button', className: 'btn small' + (a.primary ? ' dark' : ''), textContent: a.label,
-        onclick: async () => { try { await a.run(); close(); } catch (e) { showError(`${a.label} failed`, e); } },
+        // An action that returns false was cancelled: the notice stays.
+        onclick: async () => { try { if ((await a.run()) !== false) close(); } catch (e) { showError(`${a.label} failed`, e); } },
       }));
     }
     box.append(row);
@@ -969,6 +970,8 @@ async function offerRecovery() {
 }
 
 async function restoreRecovery(r, disk) {
+  // The tab may have been edited since it opened: the recovered copy would replace that text.
+  if (tabs.has(r.path) && tabs.isDirty(r.path) && !window.confirm(`${r.path} has unsaved changes. Replace them with the recovered copy from the earlier session?`)) return false;
   if (disk === null) {
     if (!tabs.has(r.path)) {
       tabs.open(r.path, '');
