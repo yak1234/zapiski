@@ -10,6 +10,8 @@ const MAX_BUFFER = 1024 * 1024 * 1024;
 
 // Never open an editor; never prompt for credentials (fail with a message instead).
 const ENV = { ...process.env, GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0' };
+// ssh must fail with a message rather than wait for a password prompt (no TTY).
+if (!process.env.GIT_SSH_COMMAND) ENV.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
 
 function run(folder, args) {
   return new Promise((resolve) => {
@@ -37,7 +39,7 @@ function checkedInclude(folder, include = []) {
     while (!fs.existsSync(probe) && path.dirname(probe) !== probe) { tail.unshift(path.basename(probe)); probe = path.dirname(probe); }
     const real = path.join(realOrResolved(probe), ...tail);
     const rel = path.relative(root, real);
-    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
       throw new Error(`include path is outside the folder: ${p}`);
     }
     return rel;
@@ -82,21 +84,36 @@ export async function fetch(folder) {
   if (r.code !== 0) throw new Error(r.output);
 }
 
-// Stage tracked changes plus include; commit when something is staged.
+// True when a rebase/merge is in progress or unmerged paths exist.
+async function unfinishedState(folder) {
+  const unmerged = await conflictedPaths(folder);
+  if (unmerged.length) return `Unmerged paths exist, resolve or abort first: ${unmerged.join(', ')}\n`;
+  for (const name of ['rebase-merge', 'rebase-apply', 'MERGE_HEAD']) {
+    const r = await run(folder, ['rev-parse', '--git-path', name]);
+    const p = path.resolve(folder, r.stdout.trim());
+    if (r.code === 0 && fs.existsSync(p)) return `A ${name === 'MERGE_HEAD' ? 'merge' : 'rebase'} is in progress, resolve or abort it first.\n`;
+  }
+  return null;
+}
+
+// Commit tracked changes (worktree vs index) plus include, by explicit pathspec.
+// Anything else the user staged stays staged and uncommitted.
 async function stageAndCommit(folder, { message, include }) {
   const rels = checkedInclude(folder, include);
+  const busy = await unfinishedState(folder);
+  if (busy) return { ok: false, output: busy };
+  const tracked = (await run(folder, ['ls-files', '-m', '-d', '-z', '--', '.'])).stdout.split('\0').filter(Boolean);
+  const top = (await run(folder, ['rev-parse', '--show-toplevel'])).stdout.trim();
+  const rel = (p) => path.relative(fs.realpathSync(folder), path.join(fs.realpathSync(top), p));
+  const paths = [...new Set([...tracked.map(rel), ...rels])];
   let output = '';
-  const add = await run(folder, ['add', '-u', '--', '.']);
+  if (!paths.length) return { ok: true, output };
+  const add = await run(folder, ['--literal-pathspecs', 'add', '--', ...paths]);
   output += add.output;
   if (add.code !== 0) return { ok: false, output };
-  if (rels.length) {
-    const addInc = await run(folder, ['add', '--', ...rels]);
-    output += addInc.output;
-    if (addInc.code !== 0) return { ok: false, output };
-  }
-  const staged = await run(folder, ['diff', '--cached', '--quiet']);
+  const staged = await run(folder, ['--literal-pathspecs', 'diff', '--cached', '--quiet', '--', ...paths]);
   if (staged.code === 1) {
-    const c = await run(folder, ['commit', '-m', message || DEFAULT_COMMIT_MESSAGE]);
+    const c = await run(folder, ['--literal-pathspecs', 'commit', '-m', message || DEFAULT_COMMIT_MESSAGE, '--', ...paths]);
     output += c.output;
     if (c.code !== 0) return { ok: false, output };
   } else if (staged.code !== 0) {

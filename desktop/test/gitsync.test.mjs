@@ -97,3 +97,37 @@ test('clean pull brings in remote commit', async () => {
   assert.equal(r.ok, true, r.output);
   assert.ok(fs.existsSync(path.join(a, 'other.tex')));
 });
+
+test('retry during an unresolved rebase is refused and commits nothing', async () => {
+  const { a, b } = setup();
+  wr(b, 'main.tex', 'line one\nREMOTE\nline three\n'); git(b, 'commit', '-qam', 'remote'); git(b, 'push', '-q');
+  wr(a, 'main.tex', 'line one\nLOCAL\nline three\n');
+  assert.equal((await gs.commitAndPull(a, { message: 'l', include: [] })).ok, false);
+  const head = git(a, 'rev-parse', 'HEAD');
+  for (const fn of [gs.commitAndPush, gs.commitAndPull]) {
+    const r = await fn(a, { message: 'again', include: [] });
+    assert.equal(r.ok, false);
+    assert.match(r.output, /resolve or abort/);
+    assert.equal(git(a, 'rev-parse', 'HEAD'), head);
+  }
+  assert.match(fs.readFileSync(path.join(a, 'main.tex'), 'utf8'), /<<<<<<</);
+  await gs.abortPull(a);
+});
+
+test('files staged elsewhere are not committed', async () => {
+  const { a, bare } = setup();
+  wr(a, 'staged.tex', 's'); git(a, 'add', 'staged.tex');
+  wr(a, 'main.tex', 'edited\n');
+  const r = await gs.commitAndPush(a, { message: 'm', include: [] });
+  assert.equal(r.ok, true, r.output);
+  const files = git(bare, 'ls-tree', '-r', '--name-only', 'main').split('\n').filter(Boolean).sort();
+  assert.deepEqual(files, ['main.tex']);
+  assert.match(git(a, 'status', '--porcelain'), /^A  staged\.tex/);
+});
+
+test('a file named ..foo is allowed in include', async () => {
+  const { a } = setup();
+  wr(a, '..foo', 'x');
+  const r = await gs.commitAndPush(a, { message: 'm', include: ['..foo'] });
+  assert.equal(r.ok, true, r.output);
+});
