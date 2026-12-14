@@ -26,6 +26,14 @@ const serverReady = new Promise((r) => { resolveServerReady = r; });
 if (process.env.ZAPISKI_USER_DATA) app.setPath("userData", process.env.ZAPISKI_USER_DATA);
 // Hidden windows (ZAPISKI_SCREENSHOT, or ZAPISKI_HIDDEN=1 for tests): nothing appears on screen.
 const HIDDEN = !!process.env.ZAPISKI_SCREENSHOT || process.env.ZAPISKI_HIDDEN === "1";
+// Hidden runs never activate the app either: no Dock icon, no menu bar, no focus taken from what the user is doing.
+// Set before the app is ready and before any window; repeated once ready (macOS applies it to the running app).
+const stayInBackground = () => {
+  if (!HIDDEN || process.platform !== "darwin") return;
+  try { app.setActivationPolicy("accessory"); } catch { /* not yet available */ }
+  try { app.dock?.hide(); } catch { /* not yet available */ }
+};
+stayInBackground();
 
 // ONLYOFFICE (Word files) is served from its own origin, zapiski-oo://onlyoffice (src/onlyoffice.mjs; the scheme
 // name is repeated here because privileges must be registered before the app is ready, before ESM loads).
@@ -80,6 +88,7 @@ function startServer() {
 
 function createWindow() {
   win = new BrowserWindow({
+    show: !HIDDEN,
     width: 1440,
     height: 920,
     minWidth: 900,
@@ -121,7 +130,7 @@ async function openEditor(folder) {
     return;
   }
   const open = editors.get(real);
-  if (open) { if (open.win.isMinimized()) open.win.restore(); open.win.focus(); return; }
+  if (open) { if (!HIDDEN) { if (open.win.isMinimized()) open.win.restore(); open.win.focus(); } return; }
   try { recentMod.addRecent(real); } catch (err) { dialog.showErrorBox("Zapiski could not update recent folders", err.message); }
   buildMenu();
 
@@ -247,7 +256,7 @@ app.on("second-instance", (_event, argv, _cwd, additionalData) => {
   const folder = (additionalData && additionalData.editFolder) || (ipcMod && ipcMod.editFolderFromArgv(argv));
   if (folder) { openEditor(folder); return; }
   const any = BrowserWindow.getAllWindows()[0];
-  if (any) { if (any.isMinimized()) any.restore(); any.focus(); }
+  if (any && !HIDDEN) { if (any.isMinimized()) any.restore(); any.focus(); }
 });
 
 ipcMain.handle("pick-folder", async () => {
@@ -256,6 +265,7 @@ ipcMain.handle("pick-folder", async () => {
 });
 
 app.whenReady().then(async () => {
+  stayInBackground();
   if (!gotLock) return;
   try {
     // Launched from Finder the inherited PATH is minimal; git, latexmk, synctex and the agent's shell commands all
@@ -286,6 +296,7 @@ app.whenReady().then(async () => {
     globalThis.__zapiskiE2E = {
       session: (folder) => editors.get(fs.realpathSync.native(folder))?.session,
       import: (url) => import(url), // Playwright's evaluate cannot import() itself
+      serverUrl: () => serverUrl, // the local zapiski serve (a test removes the chats it saved)
     };
   }
   try {

@@ -20,6 +20,8 @@ const server = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
     const u = new URL(req.url, 'http://x');
     const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (u.pathname === '/api/search' && JSON.parse(body).query === 'hashed') return send(200, { results: [{ docid: '#abc123', collection: 'lit', rel_path: 'a.md', title: 'A book', citekey: 'smith2020', line_start: 10, line_end: 12, score: 0.9 }] });
+    if (u.pathname === '/api/document' && u.searchParams.get('ref') === '#hashed') return send(200, { ...PASSAGE, docid: '#abc123' });
     if (u.pathname === '/api/search') return send(200, { results: [{ docid: 'abc123', collection: 'lit', rel_path: 'a.md', title: 'A book', citekey: 'smith2020', snippet: '10: ...ained by force.\n11: The \u201cquestion\u201d remained open. First line of the passage, quite lo...', line_start: 10, line_end: 12, score: 0.9 }] });
     if (u.pathname === '/api/document') return u.searchParams.get('ref') === 'missing' ? send(404, { error: 'No document matches missing' }) : send(200, PASSAGE);
     if (u.pathname === '/api/collections') return send(200, [{ name: 'lit', docs: 3 }]);
@@ -45,6 +47,19 @@ test('search passes the collection filter, maps mode, returns passages whole', a
   requests.length = 0;
   await search.execute('i', { query: 'x', mode: 'search' });
   assert.equal(requests[0].body.mode, 'keyword');
+});
+
+test('docids that already start with # (as zapiski serve returns them) are not given a second #', async () => {
+  const t = Object.fromEntries(zapiskiTools({ baseUrl }).map((x) => [x.name, x]));
+  requests.length = 0;
+  const r = await t.search.execute('i', { query: 'hashed' });
+  assert.match(requests[1].url, /\/api\/document\?ref=%23abc123&/);
+  assert.ok(r.content[0].text.includes(PASSAGE.text), 'passage fetched');
+  assert.ok(r.content[0].text.includes('[#abc123, citekey smith2020]'));
+  assert.ok(!r.content[0].text.includes('##'));
+  const g = await t.get.execute('i', { ref: '#hashed' });
+  assert.ok(g.content[0].text.includes('[#abc123, citekey smith2020]'));
+  assert.ok(!g.content[0].text.includes('##'));
 });
 
 test('get, multi_get, list tools, bibtex_for', async () => {

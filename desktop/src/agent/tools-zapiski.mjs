@@ -22,8 +22,11 @@ export async function zapiskiFetch(baseUrl, route, { method = 'GET', body } = {}
   return data;
 }
 
+// zapiski serve returns docids with their leading # ("#70c7e0"); a bare one gets it added.
+const docRef = (docid) => (String(docid).startsWith('#') ? String(docid) : `#${docid}`);
+
 const fmtPassage = (p) =>
-  `${p.label || p.title || p.docid} [#${p.docid}${p.citekey ? `, citekey ${p.citekey}` : ''}] ${p.file ?? ''} lines ${p.line_start}-${p.line_end} of ${p.total_lines}\n${p.text}`;
+  `${p.label || p.title || p.docid} [${docRef(p.docid)}${p.citekey ? `, citekey ${p.citekey}` : ''}] ${p.file ?? ''} lines ${p.line_start}-${p.line_end} of ${p.total_lines}\n${p.text}`;
 
 const countLines = (s) => (s === '' ? 0 : s.split('\n').length - (s.endsWith('\n') ? 1 : 0));
 
@@ -62,7 +65,7 @@ export function zapiskiTools({ baseUrl, contextChars }) {
       // The server's snippet is a short excerpt; the whole passage comes from /api/document.
       const out = [];
       for (const [i, h] of results.entries()) {
-        const ref = `#${h.docid}`;
+        const ref = docRef(h.docid);
         const head = `[${i + 1}] ${h.label || h.title || h.docid} [${ref}${h.citekey ? `, citekey ${h.citekey}` : ''}] ${h.collection}/${h.rel_path} lines ${h.line_start}-${h.line_end} score ${h.score}`;
         try {
           const p = await getPassage(ref, h.line_start, h.line_end - h.line_start + 1);
@@ -107,7 +110,7 @@ export function zapiskiTools({ baseUrl, contextChars }) {
     parameters: Type.Object({ collection: Type.String() }),
     execute: guarded(async ({ collection }) => {
       const rows = await zapiskiFetch(baseUrl, `/api/collections/${encodeURIComponent(collection)}/documents`);
-      return text(rows.map((r) => `#${r.docid}\t${r.citekey ?? ''}\t${r.year ?? ''}\t${r.authors ?? ''}\t${r.title ?? r.label ?? ''}\t${r.rel_path ?? ''}`).join('\n') || 'No documents', { rows });
+      return text(rows.map((r) => `${docRef(r.docid)}\t${r.citekey ?? ''}\t${r.year ?? ''}\t${r.authors ?? ''}\t${r.title ?? r.label ?? ''}\t${r.rel_path ?? ''}`).join('\n') || 'No documents', { rows });
     }),
   };
 
