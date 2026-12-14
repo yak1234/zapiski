@@ -184,6 +184,14 @@ export function createEditorSession({
     },
     compiler: { compile: (args) => runCompile(args, 'agent') },
     getCompileArgs: compileArgsForAgent,
+    // Word files: the window opens the .docx in an ONLYOFFICE tab if needed and runs the command through
+    // Zapiski's plugin there; edits are saved to disk by the window before the reply (tools-docx.mjs).
+    docx: {
+      readParagraphs: (p) => request('docx', { op: 'readParagraphs', path: resolveInside(root, p).rel }),
+      replaceParagraph: (p, index, text, expected) => request('docx', { op: 'replaceParagraph', path: resolveInside(root, p).rel, index, text, expected }),
+      insertAfter: (p, index, text) => request('docx', { op: 'insertAfter', path: resolveInside(root, p).rel, index, text }),
+      addComment: (p, index, text) => request('docx', { op: 'addComment', path: resolveInside(root, p).rel, index, text }),
+    },
   };
 
   // The agent host: created now, and resumePending() finishes before any send/steer/... is accepted.
@@ -208,6 +216,7 @@ export function createEditorSession({
   return {
     folder: root,
     agentReady,
+    docxBridge: ui.docx, // for the e2e test (main.js exposes sessions only under ZAPISKI_E2E=1)
     _setLastPdf(p) { lastPdf = p; },
 
     listTree: () => listTree(root),

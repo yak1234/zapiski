@@ -1,0 +1,118 @@
+// E2E: a .docx in a temporary folder, opened in the editor window's ONLYOFFICE (offline) by the agent's docx
+// tools; docx_replace_paragraph changes paragraph 2 and the window saves; pandoc reads the file back. The window
+// is hidden (ZAPISKI_HIDDEN=1), uses its own profile (ZAPISKI_USER_DATA) and never touches the user's folders.
+// ZAPISKI_E2E_SHOT=<png> also saves a picture of the window with the document open.
+import { test, expect, _electron as electron } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const TOOLS_URL = pathToFileURL(path.join(desktop, 'src', 'agent', 'tools-docx.mjs')).href;
+
+const PARAS = [
+  'The first paragraph stays exactly as it is.',
+  'The second paragraph is the one the agent replaces.',
+  'The third paragraph also stays, with some Arabic: الصحافة الجزائرية.',
+  'The fourth and last paragraph.',
+];
+const NEW_TEXT = 'The second paragraph, as the agent rewrote it.';
+
+// Paragraphs of a .docx as pandoc reads them (plain text, one per block).
+const pandocParas = (file) => execFileSync('pandoc', [file, '-t', 'plain', '--wrap=none'], { encoding: 'utf8' })
+  .split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+
+test('agent replaces paragraph 2 of a .docx in offline ONLYOFFICE; saved file has only that change', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-e2e-docx-')));
+  const folder = path.join(tmp, 'folder');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(tmp, 'src.md'), PARAS.join('\n\n') + '\n');
+  execFileSync('pandoc', [path.join(tmp, 'src.md'), '-o', path.join(folder, 'paper.docx')]);
+  const docx = path.join(folder, 'paper.docx');
+  expect(pandocParas(docx)).toEqual(PARAS);
+
+  const app = await electron.launch({
+    args: [desktop, '--edit', folder],
+    cwd: desktop,
+    env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_E2E: '1', ZAPISKI_USER_DATA: path.join(tmp, 'profile') },
+  });
+  const stderr = [];
+  app.process().stderr.on('data', (b) => stderr.push(String(b)));
+  try {
+    // Every request that left the machine (anything but the local zapiski serve) is recorded.
+    await app.evaluate(({ session }) => {
+      globalThis.__remote = [];
+      session.defaultSession.webRequest.onCompleted((d) => {
+        if (/^(https?|wss?):/i.test(d.url) && !/^(https?|wss?):\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/i.test(d.url)) globalThis.__remote.push(d.url);
+      });
+    });
+    const win = await app.firstWindow();
+    await win.waitForSelector('#tabbar', { timeout: 60000 });
+    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().every((w) => !w.isVisible()))).toBe(true);
+
+    const run = (name, args) => app.evaluate(async (_e, { folder: f, toolsUrl, name: n, args: a }) => {
+      const s = globalThis.__zapiskiE2E.session(f);
+      const { docxTools } = await globalThis.__zapiskiE2E.import(toolsUrl);
+      const edits = [];
+      const tools = docxTools({ bridge: s.docxBridge, guard: { check: async () => ({ allow: true }) }, onEdit: (e) => edits.push(e) });
+      const r = await tools.find((t) => t.name === n).execute('e2e', a);
+      return { text: r.content[0].text, edits };
+    }, { folder, toolsUrl: TOOLS_URL, name, args });
+
+    // docx_read opens the file in a tab (it was not open) and lists the paragraphs.
+    const read = await run('docx_read', { path: 'paper.docx' });
+    expect(read.text.split('\n').map((l) => l.replace(/^\[\d+\] \([^)]*\) /, ''))).toEqual(PARAS);
+    await expect(win.locator('.tab.on .tab-name')).toHaveText('paper.docx');
+
+    // The ONLYOFFICE frames are another origin with no editor bridge, and cannot reach the page's (checked from
+    // the main process on every frame of the window: Playwright does not attach to custom-scheme frames).
+    const frames = await app.evaluate(async ({ BrowserWindow }) => {
+      const wc = BrowserWindow.getAllWindows()[0].webContents;
+      const out = [];
+      for (const f of wc.mainFrame.framesInSubtree) {
+        if (!f.url.startsWith('zapiski-oo://onlyoffice/')) continue;
+        const probe = `(() => { let p; try { p = typeof window.top.zapiskiEditor; } catch (e) { p = 'blocked'; } return { own: typeof window.zapiskiEditor, parentBridge: p }; })()`;
+        out.push({ url: f.url, r: await Promise.race([f.executeJavaScript(probe), new Promise((r) => setTimeout(() => r('timeout'), 5000))]) });
+      }
+      return out;
+    });
+    expect(frames.length).toBeGreaterThan(1); // host page, editor, plugin
+    for (const f of frames) expect(f.r, f.url).toEqual({ own: 'undefined', parentBridge: 'blocked' });
+    expect(await win.evaluate(() => typeof window.zapiskiEditor)).toBe('object');
+
+    const stale = await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: 'not the text', newText: NEW_TEXT });
+    expect(stale.text).toMatch(/^Not replaced/);
+    expect(pandocParas(docx)).toEqual(PARAS);
+
+    const before = fs.readFileSync(docx);
+    const r = await run('docx_replace_paragraph', { path: 'paper.docx', index: 2, oldText: PARAS[1], newText: NEW_TEXT });
+    expect(r.text).toMatch(/^Replaced paragraph 2 of paper\.docx/);
+    expect(r.edits).toEqual([{ path: 'paper.docx', target: 'disk' }]);
+    expect(fs.readFileSync(docx).equals(before)).toBe(false);
+
+    const after = pandocParas(docx);
+    expect(after).toEqual([PARAS[0], NEW_TEXT, PARAS[2], PARAS[3]]);
+
+    // Undo restores the file on disk (checkpoint store): the clean tab reloads it, and the agent reads it back.
+    const edited = fs.readFileSync(docx);
+    fs.writeFileSync(docx, before);
+    await expect.poll(async () => (await run('docx_read', { path: 'paper.docx' })).text.includes(PARAS[1]), { timeout: 60000 }).toBe(true);
+    fs.writeFileSync(docx, edited);
+    await expect.poll(async () => (await run('docx_read', { path: 'paper.docx' })).text.includes(NEW_TEXT), { timeout: 60000 }).toBe(true);
+
+    if (process.env.ZAPISKI_E2E_SHOT) {
+      await new Promise((res) => setTimeout(res, 1500));
+      const png = await app.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString('base64'));
+      fs.mkdirSync(path.dirname(process.env.ZAPISKI_E2E_SHOT), { recursive: true });
+      fs.writeFileSync(process.env.ZAPISKI_E2E_SHOT, Buffer.from(png, 'base64'));
+    }
+
+    expect(await app.evaluate(() => globalThis.__remote)).toEqual([]);
+    expect(stderr.join('')).not.toMatch(/Blocked a network request from ONLYOFFICE/);
+  } finally {
+    await app.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

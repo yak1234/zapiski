@@ -45,6 +45,7 @@ function fakeBridge(files, { settings: s0 = {}, chats = [], stored = {}, undo = 
     updateBuffer: async () => {},
     onBufferSet: () => () => {},
     onOpenFile: () => () => {},
+    onDocxRequest: () => () => {},
     recoverySave: async () => {},
     recoveryList: async () => [],
     recoveryClear: async () => {},

@@ -1,0 +1,25 @@
+{
+  "name": "Zapiski",
+  "nameLocale": {},
+  "guid": "asc.{6D3C8A41-2F5B-4E9A-B7C1-5A2E9D0F4B17}",
+  "version": "1.0.0",
+  "baseUrl": "",
+  "variations": [
+    {
+      "description": "Lets the Zapiski agent read and edit paragraphs through the Office JavaScript API (background, no UI).",
+      "url": "index.html",
+      "icons": [],
+      "isViewer": false,
+      "EditorsSupport": ["word"],
+      "isSystem": true,
+      "isVisual": false,
+      "isModal": false,
+      "isInsideMode": false,
+      "initDataType": "none",
+      "initData": "",
+      "isUpdateOleOnResize": false,
+      "buttons": [],
+      "events": []
+    }
+  ]
+}

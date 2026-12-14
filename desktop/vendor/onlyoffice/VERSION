@@ -1,0 +1,21 @@
+ONLYOFFICE offline build used by the Zapiski editor for .docx files.
+desktop/scripts/fetch-onlyoffice.mjs reads the pins below (lines "key: value") and refuses any file whose
+sha256 differs. Large files are not committed; `npm run build` fetches them when missing.
+
+# The editor (web-apps + sdkjs + fonts + x2t.wasm), prebuilt for running without a Document Server.
+# Wrapper/build: sweetwisdom/onlyoffice-web-local, GitHub release "release-3" (auto-built from commit
+# 075da64d993c6dc5d4920902410a71bf9782d308). Per that project's release notes the build is ONLYOFFICE rebuilt
+# from the official sources: sdkjs 72b0421 (release/v9.4.0 line), web-apps 1323afd3, engine 9.3.0.133, with an
+# offline patch (window.isOffline, in-browser x2t as WebAssembly). Licence: AGPL-3.0 (LICENSE in this folder).
+# The integration code in Zapiski follows zuoanCo/onlyoffice-local (MIT) as a reference; nothing of it is vendored.
+bundle-url: https://github.com/sweetwisdom/onlyoffice-web-local/releases/download/release-3/html.zip
+bundle-sha256: 37ac61d0402d3b68d7467b75707dbcf1bae0b6597eabe0a2db9965cff2752bca
+bundle-size: 319959124
+bundle-subdir: html/vendor
+
+# The plugin SDK (Asc.plugin, callCommand), from ONLYOFFICE/onlyoffice.github.io (AGPL-3.0), pinned commit.
+plugin-sdk-commit: ccbcd9360fd53c351b571932bc47c80312a0553a
+plugin-sdk-base: https://raw.githubusercontent.com/ONLYOFFICE/onlyoffice.github.io/ccbcd9360fd53c351b571932bc47c80312a0553a/sdkjs-plugins/v1/
+plugin-sdk-file: plugins.js ae69fdbb8133ee8ee0df509788167a6ab5d1f6b0eeae1eb8a6f8c627bf79d3c1
+plugin-sdk-file: plugins-ui.js 4896dd856c75b7efb764447295582a3c0c93769c1f3b3574ac256f6bf33f6f5a
+plugin-sdk-file: plugins.css d0fabc8d79c8c4fa677f399df7e433dea1c7f77bf33e0653c530b55367e08abd

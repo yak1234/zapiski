@@ -45,6 +45,7 @@ function fakeBridge(files, { mainFiles = [{ path: 'main.tex', magic: {} }], sett
     updateBuffer: async () => {},
     onBufferSet: () => () => {},
     onOpenFile: () => () => {},
+    onDocxRequest: () => () => {},
     recoverySave: async () => {},
     recoveryList: async () => [],
     recoveryClear: async () => {},

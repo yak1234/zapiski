@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ONLYOFFICE</title>
+  <!-- Served from zapiski-oo://onlyoffice with its own CSP (src/onlyoffice.mjs); no window.zapiskiEditor here. -->
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #f3f3f3; font: 13px -apple-system, system-ui, sans-serif; }
+    #oo-mount { position: absolute; inset: 0; }
+    #oo-status { position: absolute; left: 16px; top: 12px; color: #555; white-space: pre-wrap; }
+    #oo-status.bad { color: #a01818; }
+  </style>
+</head>
+<body>
+  <div id="oo-status">Loading ONLYOFFICE…</div>
+  <div id="oo-mount"><div id="oo-editor"></div></div>
+  <script src="host.js"></script>
+</body>
+</html>

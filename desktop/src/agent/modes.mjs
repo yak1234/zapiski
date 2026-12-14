@@ -1,16 +1,18 @@
-// A mode fixes the agent's tool set: editor = folder + Zapiski + editor tools; ask = Zapiski tools only.
+// A mode fixes the agent's tool set: editor = folder + Zapiski + editor + Word (.docx) tools; ask = Zapiski tools only.
 import { folderTools } from './tools-folder.mjs';
 import { zapiskiTools } from './tools-zapiski.mjs';
 import { editorTools } from './tools-editor.mjs';
+import { docxTools } from './tools-docx.mjs';
 
 export const MODES = {
-  editor: { folderTools, zapiskiTools, editorTools },
+  editor: { folderTools, zapiskiTools, editorTools, docxTools },
   ask: { zapiskiTools },
 };
 
 /**
  * Builds a mode's tools. deps: {folder, guard, buffers, onEdit, getLock, contextChars, getUserMessage, processes,
- * baseUrl, compiler, ui, getCompileArgs, bibKeysFn?}. The editor tools share the folder tools' applyEdit.
+ * baseUrl, compiler, ui, getCompileArgs, bibKeysFn?}. The editor tools share the folder tools' applyEdit. The docx tools
+ * reach the window's ONLYOFFICE editor through ui.docx.
  */
 export function buildModeTools(mode, deps) {
   const m = MODES[mode];
@@ -27,6 +29,12 @@ export function buildModeTools(mode, deps) {
     const opts = { folder: deps.folder, compiler: deps.compiler, ui: deps.ui, baseUrl: deps.baseUrl, getCompileArgs: deps.getCompileArgs, applyEdit };
     if (deps.bibKeysFn) opts.bibKeysFn = deps.bibKeysFn;
     tools.push(...m.editorTools(opts));
+  }
+  if (m.docxTools) {
+    tools.push(...m.docxTools({
+      bridge: deps.ui?.docx, guard: deps.guard, onEdit: deps.onEdit, getLock: deps.getLock,
+      getUserMessage: deps.getUserMessage, contextChars: deps.contextChars,
+    }));
   }
   return tools;
 }

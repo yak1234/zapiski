@@ -4,6 +4,7 @@
 // SyncTeX both ways), and the agent panel (agent-panel.js) with the editor context it sends. The Markdown preview
 // (Task 15) and git bar (Task 18) get their own empty containers here.
 import { createAgentPanel } from './agent-panel.js';
+import { bytesEqual, createDocxView } from './docx.js';
 import { BIB_EXT, LATEX_EXT, MARKDOWN_EXT, createEditor, extOf } from './codemirror.js';
 import { chooseTarget, createCompileLoop, engineFor } from './compile-loop.js';
 import { createMdPreview } from './md-preview.js';
@@ -54,6 +55,7 @@ function buildLayout(folderName) {
           <div class="tab-notice" id="tab-notice" hidden></div>
           <div class="editor-area">
             <div class="editor-host" id="editor-host"></div>
+            <div class="docx-host" id="docx-host" hidden></div>
             <div class="editor-empty" id="editor-empty">Open a file from the list on the left.</div>
           </div>
         </div>
@@ -118,6 +120,11 @@ const order = []; // open tab paths in tab-bar order
 const deleted = new Set(); // open tabs whose file disappeared from disk
 const lastSent = new Map(); // path → disk-form text main holds for the agent (absent: none)
 const lastRecovered = new Map(); // path → text last written to the recovery file
+// .docx tabs (ONLYOFFICE, editor/docx.js): path → {view, dirty, disk (bytes last read or saved), changedOnDisk}.
+// They share the tab bar (order) with the text tabs but not TabState, the buffers or the recovery copies.
+const docxTabs = new Map();
+const isDocx = (p) => !!p && extOf(p) === 'docx';
+const tabDirty = (p) => (docxTabs.has(p) ? docxTabs.get(p).dirty : tabs.isDirty(p));
 let active = null;
 let settings = {};
 let bibKeys = [];
@@ -205,7 +212,7 @@ function forgetBuffer(p) {
 function renderTabs() {
   const bar = $('#tabbar');
   bar.replaceChildren(...order.map((p) => {
-    const dirty = tabs.isDirty(p);
+    const dirty = tabDirty(p);
     const t = el('div', { className: 'tab' + (p === active ? ' on' : '') + (dirty ? ' dirty' : ''), title: p, role: 'tab' });
     t.dataset.path = p;
     t.append(el('span', { className: 'tab-name', textContent: basename(p) }));
@@ -218,9 +225,13 @@ function renderTabs() {
     t.addEventListener('auxclick', (e) => { if (e.button === 1) closeTab(p); });
     return t;
   }));
-  tree.setDirty(tabs.paths().filter((p) => tabs.isDirty(p)));
+  tree.setDirty([...tabs.paths().filter((p) => tabs.isDirty(p)), ...[...docxTabs].filter(([, d]) => d.dirty).map(([p]) => p)]);
+  const docxActive = docxTabs.has(active);
   $('#editor-empty').hidden = !!active;
-  $('#editor-host').hidden = !active;
+  $('#editor-host').hidden = !active || docxActive;
+  $('#docx-host').hidden = !docxActive;
+  for (const [p, d] of docxTabs) d.view.show(p === active);
+  if (docxActive) $('#middle').dataset.docx = '1'; else delete $('#middle').dataset.docx;
 }
 
 function renderNotice() {
@@ -233,6 +244,25 @@ function renderNotice() {
     type: 'button', className: 'btn small' + (primary ? ' dark' : ''), textContent: label,
     onclick: () => { try { run(); } catch (e) { showError(`${label} failed`, e); } },
   });
+  if (docxTabs.has(p)) {
+    const d = docxTabs.get(p);
+    if (d.deleted) {
+      bar.append(
+        el('span', { className: 'grow', textContent: `${p} was deleted on disk. The document is still open here.` }),
+        button('Save to recreate it', () => save(p), true),
+        button('Close tab', () => closeTab(p, { force: true })),
+      );
+      bar.hidden = false;
+    } else if (d.changedOnDisk) {
+      bar.append(
+        el('span', { className: 'grow', textContent: `${p} changed on disk while you had unsaved changes.` }),
+        button('Reload', () => reloadDocx(p), true),
+        button('Keep mine', () => { d.changedOnDisk = null; renderNotice(); }),
+      );
+      bar.hidden = false;
+    }
+    return;
+  }
   if (deleted.has(p)) {
     bar.append(
       el('span', { className: 'grow', textContent: `${p} was deleted on disk. The text is still here.` }),
@@ -278,8 +308,9 @@ function resolveConflict(p, how) {
 // ---- tabs -----------------------------------------------------------------------------------------------------
 
 async function openFile(p) {
-  if (tabs.has(p)) { activate(p); return; }
+  if (tabs.has(p) || docxTabs.has(p)) { activate(p); return; }
   const ext = extOf(p);
+  if (ext === 'docx') { await openDocx(p); return; }
   if (BINARY_EXT.has(ext)) {
     notice({ title: `${basename(p)} is not a text file`, body: `${p}\nThe editor window has no viewer for .${ext} files yet.` });
     return;
@@ -299,12 +330,106 @@ function openFileShowingErrors(p) {
 
 function activate(p) {
   active = p;
-  editor.show(p);
+  if (!docxTabs.has(p)) editor.show(p);
   tree.setActive(p);
   renderTabs();
   renderNotice();
   syncPreview();
-  editor.focus();
+  if (docxTabs.has(p)) { $('#cursor-pos').textContent = ''; docxTabs.get(p).view.frame.focus(); } else editor.focus();
+}
+
+// ---- Word files (ONLYOFFICE) ----------------------------------------------------------------------------------
+
+async function openDocx(p) {
+  const bytes = await api.readFileBytes(p);
+  if (tabs.has(p) || docxTabs.has(p)) { activate(p); return; } // opened meanwhile
+  const d = { dirty: false, disk: bytes, changedOnDisk: null, deleted: false, saving: null, autosaveTimer: null };
+  d.view = createDocxView({
+    container: $('#docx-host'),
+    title: basename(p),
+    onState: (modified) => {
+      if (!docxTabs.has(p) || d.dirty === modified) return;
+      d.dirty = modified;
+      renderTabs();
+      if (modified && settings.autosave) {
+        clearTimeout(d.autosaveTimer);
+        d.autosaveTimer = setTimeout(() => { if (d.dirty && !d.changedOnDisk && !d.deleted) save(p); }, AUTOSAVE_DELAY_MS);
+      }
+    },
+    onError: (m) => showError(`ONLYOFFICE: ${p}`, m),
+    onSaveShortcut: () => save(p),
+  });
+  docxTabs.set(p, d);
+  order.push(p);
+  d.view.open(bytes).catch((e) => showError(`ONLYOFFICE could not open ${p}`, e));
+  activate(p);
+}
+
+// Writes the document as ONLYOFFICE holds it to disk. One save per tab at a time.
+function saveDocx(p) {
+  const d = docxTabs.get(p);
+  if (!d) return Promise.reject(new Error(`${p} is not open`));
+  const run = async () => {
+    const bytes = await d.view.save();
+    await api.writeFileBytes(p, bytes);
+    d.disk = bytes;
+    d.dirty = false;
+    d.deleted = false;
+    d.changedOnDisk = null;
+    renderTabs();
+    renderNotice();
+    return bytes;
+  };
+  const next = (d.saving ?? Promise.resolve()).then(run, run);
+  d.saving = next.catch(() => {});
+  return next;
+}
+
+async function reloadDocx(p) {
+  const d = docxTabs.get(p);
+  if (!d) return;
+  const bytes = d.changedOnDisk ?? await api.readFileBytes(p);
+  d.disk = bytes;
+  d.changedOnDisk = null;
+  d.dirty = false;
+  renderTabs();
+  renderNotice();
+  await d.view.open(bytes);
+  status(`Reloaded ${p}`);
+}
+
+async function recheckDocx(p) {
+  const d = docxTabs.get(p);
+  if (!d) return;
+  await d.saving; // our own save's watcher event: compare after it finished
+  let bytes;
+  try {
+    bytes = await api.readFileBytes(p);
+  } catch (e) {
+    if (isMissing(e)) { d.deleted = true; renderNotice(); return; }
+    showError(`Could not re-read ${p} after it changed on disk`, e);
+    return;
+  }
+  if (!docxTabs.has(p)) return;
+  d.deleted = false;
+  if (bytesEqual(bytes, d.disk)) { renderNotice(); return; }
+  if (d.dirty) { d.changedOnDisk = bytes; renderNotice(); return; }
+  d.changedOnDisk = bytes;
+  reloadDocx(p).catch((e) => showError(`Could not reload ${p}`, e));
+}
+
+// The agent's docx tools (main → this window): open the file in a tab if needed, run the command through the
+// plugin, and save to disk after a change so the edit lands in the folder (checkpointed by the agent host).
+const DOCX_EDITS = new Set(['replaceParagraph', 'insertAfter', 'addComment']);
+async function onDocxRequest({ op, path: p, ...args }) {
+  if (!isDocx(p)) throw new Error(`${p} is not a .docx file`);
+  if (!docxTabs.has(p)) await openDocx(p);
+  const d = docxTabs.get(p);
+  if (!d) throw new Error(`${p} could not be opened`);
+  await d.view.ready;
+  const value = await d.view.command(op, args);
+  if (DOCX_EDITS.has(op) && value && value.ok) await saveDocx(p);
+  return value;
 }
 
 // ---- Markdown preview -------------------------------------------------------------------------------------------
@@ -330,6 +455,23 @@ function schedulePreview() {
 }
 
 function closeTab(p, { force = false } = {}) {
+  if (docxTabs.has(p)) {
+    const d = docxTabs.get(p);
+    if (!force && d.dirty && !window.confirm(`${p} has unsaved changes. Close it and discard them?`)) return;
+    clearTimeout(d.autosaveTimer);
+    d.view.destroy();
+    docxTabs.delete(p);
+    order.splice(order.indexOf(p), 1);
+    if (active === p) {
+      active = null;
+      const next = order.at(-1);
+      if (next) activate(next);
+      else { tree.setActive(null); syncPreview(); }
+    }
+    renderTabs();
+    renderNotice();
+    return;
+  }
   if (!tabs.has(p)) return;
   if (!force && tabs.isDirty(p) && !window.confirm(`${p} has unsaved changes. Close it and discard them?`)) return;
   tabs.close(p);
@@ -367,6 +509,20 @@ function onEditorChange(p, text) {
 // ---- saving ---------------------------------------------------------------------------------------------------
 
 async function save(p) {
+  if (p && docxTabs.has(p)) {
+    const d = docxTabs.get(p);
+    if (d.changedOnDisk) {
+      notice({ title: `${p} was not saved`, body: 'Choose an option in the bar above the document first (Reload or Keep mine), then save.', kind: 'warn' });
+      return;
+    }
+    try {
+      await saveDocx(p);
+      status(`Saved ${p}`);
+    } catch (e) {
+      showError(`Could not save ${p}`, e);
+    }
+    return;
+  }
   if (!p || !tabs.has(p)) return;
   if (!tabs.isDirty(p) && !deleted.has(p)) { status(`${basename(p)}: no changes to save`); return; }
   if (tabs.conflict(p)) {
@@ -393,6 +549,7 @@ async function save(p) {
 }
 
 function autosaveAll() {
+  for (const [p, d] of docxTabs) if (d.dirty && !d.changedOnDisk && !d.deleted) save(p);
   for (const p of tabs.paths()) {
     // A tab waiting on a conflict or deleted on disk is left for the user to decide.
     if (tabs.isDirty(p) && !tabs.conflict(p) && !deleted.has(p)) save(p);
@@ -402,6 +559,7 @@ function autosaveAll() {
 // ---- disk watcher ---------------------------------------------------------------------------------------------
 
 async function recheck(p) {
+  if (docxTabs.has(p)) { await recheckDocx(p); return; }
   if (!tabs.has(p)) return;
   let text;
   try {
@@ -432,12 +590,13 @@ function onWatch(ev) {
   if (ev.event === 'error') { showError('The folder watcher stopped working', ev.message ?? 'unknown error'); return; }
   const p = ev.path;
   if (p === null) {
-    for (const q of tabs.paths()) scheduleRecheck(q);
+    for (const q of [...tabs.paths(), ...docxTabs.keys()]) scheduleRecheck(q);
     scheduleTree();
     scheduleBib();
     return;
   }
   if (tabs.has(p)) scheduleRecheck(p);
+  if (docxTabs.has(p)) scheduleRecheck(p);
   if (BIB_EXT.includes(extOf(p))) scheduleBib();
   if (ev.event === 'rename') scheduleTree();
 }
@@ -645,6 +804,7 @@ function agentContext() {
   const c = {};
   const main = settings.mainFile ?? (mainCandidates.length === 1 ? mainCandidates[0] : null);
   if (main) c.mainFile = main;
+  if (active && docxTabs.has(active)) c.activeFile = active;
   if (active && tabs.has(active) && editor.current === active) {
     c.activeFile = active;
     const sel = editor.selection();
@@ -830,6 +990,7 @@ async function start() {
   api.watch(onWatch);
   api.onBufferSet(onBufferSet);
   api.onOpenFile(onOpenFile);
+  api.onDocxRequest(onDocxRequest);
   setInterval(recoveryTick, RECOVERY_EVERY_MS);
 
   await Promise.all([loadTree(), loadMainFile(), loadBib()]);

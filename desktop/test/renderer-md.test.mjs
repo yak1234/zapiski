@@ -31,7 +31,7 @@ async function boot(files) {
     readFile: async (p) => files[p],
     writeFile: async (p, t) => { files[p] = t; },
     watch: noop, mainFiles: async () => [], bibKeys: async () => [], updateBuffer: async () => {},
-    onBufferSet: noop, onOpenFile: noop,
+    onBufferSet: noop, onOpenFile: noop, onDocxRequest: noop,
     compile: async () => ({ ok: true, cancelled: false, pdfPath: null, pdf: null, problems: [], log: '', ms: 1, source: 'editor' }),
     onCompile: noop, onAgentEvent: noop,
     recoverySave: async () => {}, recoveryList: async () => [], recoveryClear: async () => {},

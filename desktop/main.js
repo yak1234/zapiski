@@ -1,7 +1,7 @@
 // Zapiski desktop: starts `zapiski serve` on a free local port and shows the app in a window.
 // Editor windows (File → Open Folder…, Open Recent, `--edit <folder>`) open one folder each; their main-process
 // side lives in src/ipc.mjs (ESM, loaded with import()).
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, session: electronSession, shell } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -12,6 +12,7 @@ let server = null;
 let serverUrl = null;
 let win = null;
 let ipcMod = null; // src/ipc.mjs
+let ooMod = null; // src/onlyoffice.mjs
 let recentMod = null; // src/recent.mjs
 const editors = new Map(); // folder real path → {win, session}
 const editorSessions = new Map(); // webContents id → session
@@ -19,6 +20,19 @@ const EDITOR_INDEX = path.join(__dirname, "editor", "index.html");
 const EDITOR_INDEX_URL = pathToFileURL(EDITOR_INDEX);
 let resolveServerReady;
 const serverReady = new Promise((r) => { resolveServerReady = r; });
+
+// Tests (ZAPISKI_USER_DATA): their own profile, so they never hand their folder to a running Zapiski and never
+// touch its recent list or storage. Set before the single-instance lock, which is keyed by this directory.
+if (process.env.ZAPISKI_USER_DATA) app.setPath("userData", process.env.ZAPISKI_USER_DATA);
+// Hidden windows (ZAPISKI_SCREENSHOT, or ZAPISKI_HIDDEN=1 for tests): nothing appears on screen.
+const HIDDEN = !!process.env.ZAPISKI_SCREENSHOT || process.env.ZAPISKI_HIDDEN === "1";
+
+// ONLYOFFICE (Word files) is served from its own origin, zapiski-oo://onlyoffice (src/onlyoffice.mjs; the scheme
+// name is repeated here because privileges must be registered before the app is ready, before ESM loads).
+protocol.registerSchemesAsPrivileged([{
+  scheme: "zapiski-oo",
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, codeCache: true },
+}]);
 
 // One app process: `zapiski edit` starts a second one (open -n), which hands its folder over and quits.
 const firstEditArg = (() => {
@@ -117,7 +131,7 @@ async function openEditor(folder) {
     minWidth: 900,
     minHeight: 600,
     title: `${path.basename(real)} — Zapiski`,
-    show: !process.env.ZAPISKI_SCREENSHOT,
+    show: !HIDDEN,
     titleBarStyle: "hiddenInset",
     backgroundColor: "#F4F3EF",
     webPreferences: {
@@ -125,6 +139,8 @@ async function openEditor(folder) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // A hidden window still renders (ONLYOFFICE draws with timers and animation frames).
+      backgroundThrottling: !HIDDEN,
       // --zapiski-screenshot only while ZAPISKI_SCREENSHOT runs: lets the page expose a hook to feed the agent panel events.
       additionalArguments: ["--zapiski-editor", `--zapiski-folder=${real}`, ...(process.env.ZAPISKI_SCREENSHOT ? ["--zapiski-screenshot"] : [])],
     },
@@ -248,12 +264,30 @@ app.whenReady().then(async () => {
     process.env.PATH = buildPath();
     ipcMod = await import(pathToFileURL(path.join(__dirname, "src", "ipc.mjs")).href);
     recentMod = await import(pathToFileURL(path.join(__dirname, "src", "recent.mjs")).href);
+    ooMod = await import(pathToFileURL(path.join(__dirname, "src", "onlyoffice.mjs")).href);
   } catch (err) {
     dialog.showErrorBox("Zapiski could not start", `Loading the editor modules failed:\n${err.stack || err.message}`);
     app.quit();
     return;
   }
   registerEditorIpc();
+  protocol.handle(ooMod.ONLYOFFICE_SCHEME, (req) => ooMod.serveOnlyoffice(req.url));
+  // Fully offline: any request leaving the machine from an ONLYOFFICE frame is cancelled (its CSP already allows
+  // no network; this catches anything that slips past it) and reported on stderr.
+  electronSession.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    let frameUrl = "";
+    try { frameUrl = details.frame ? details.frame.url : ""; } catch { /* frame gone */ }
+    const cancel = ooMod.isBlockedRequest({ url: details.url, frameUrl, referrer: details.referrer });
+    if (cancel) console.error(`Blocked a network request from ONLYOFFICE: ${details.url}`);
+    callback({ cancel });
+  });
+  // E2E tests only: the editor sessions by folder, so a test can call the agent's tools directly.
+  if (process.env.ZAPISKI_E2E === "1") {
+    globalThis.__zapiskiE2E = {
+      session: (folder) => editors.get(fs.realpathSync.native(folder))?.session,
+      import: (url) => import(url), // Playwright's evaluate cannot import() itself
+    };
+  }
   try {
     serverUrl = await startServer();
   } catch (err) {

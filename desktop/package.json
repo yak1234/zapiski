@@ -9,7 +9,8 @@
     "start": "electron .",
     "package": "electron-packager . Zapiski --platform=darwin --arch=arm64 --out=out --overwrite --ignore=^/out",
     "test": "node --test \"test/**/*.test.mjs\"",
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "e2e": "playwright test"
   },
   "devDependencies": {
     "@codemirror/autocomplete": "6.20.4",
@@ -22,6 +23,7 @@
     "@codemirror/view": "6.44.3",
     "@electron/packager": "^20.3.1",
     "@lezer/highlight": "1.2.5",
+    "@playwright/test": "1.65.2",
     "codemirror": "6.0.2",
     "codemirror-lang-latex": "0.6.2",
     "dompurify": "3.5.1",

@@ -16,6 +16,8 @@ Rules:
 - Some actions are blocked unless the author asked for them in this turn: git push, force operations and
   git reset --hard, writing or deleting outside the opened folder, and network access other than OpenRouter and the
   local Zapiski server. When an action is blocked, tell the author; do not try to work around it.
+- Word files (.docx) are edited only with the docx_ tools (docx_read first, then docx_replace_paragraph,
+  docx_insert_after, docx_add_comment by paragraph index); never with write, edit or bash. Each change is saved.
 - If the author selected a passage, change only that passage unless they say otherwise.`;
 
 const ASK_RULES = `You answer questions from the author's literature collections with the Zapiski tools (search, get,

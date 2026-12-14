@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' blob: data:; frame-src zapiski-oo://onlyoffice; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <!-- frame-src: .docx tabs embed ONLYOFFICE from its own origin (src/onlyoffice.mjs); nothing else may be framed. -->
   <title>Zapiski Editor</title>
   <link rel="stylesheet" href="dist/katex/katex.min.css">
   <link rel="stylesheet" href="editor.css">

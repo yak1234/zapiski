@@ -263,3 +263,10 @@ pre.diff { padding: 4px 0 !important; }
 .menu-item { display: flex; gap: 8px; align-items: baseline; padding: 4px 8px; border-radius: 6px; cursor: pointer; }
 .menu-item.on, .menu-item:hover { background: var(--accent-soft); }
 .menu-label { color: var(--muted); font-size: 12px; }
+
+/* Word (.docx) tabs: ONLYOFFICE in its own frame (zapiski-oo://), using the whole middle column. */
+.docx-host { flex: 1; min-width: 0; min-height: 0; display: flex; position: relative; }
+.docx-host[hidden] { display: none; }
+.docx-frame { flex: 1; border: 0; width: 100%; height: 100%; background: #f3f3f3; }
+.docx-frame[hidden] { display: none; }
+.middle[data-docx] .pdf-pane, .middle[data-docx] .md-preview { display: none; }

@@ -75,6 +75,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     updateBuffer: (p, text) => call("bufferUpdate", p, text),
     onBufferSet: (cb) => on("editor:buffer-set", cb),
     onOpenFile: (cb) => { requestHandlers.openFile = cb; return () => { if (requestHandlers.openFile === cb) delete requestHandlers.openFile; }; },
+    // The agent's docx tools: {op, path, ...args} → the ONLYOFFICE plugin's result (editor/main.js onDocxRequest).
+    onDocxRequest: (cb) => { requestHandlers.docx = cb; return () => { if (requestHandlers.docx === cb) delete requestHandlers.docx; }; },
 
     // Crash recovery: unsaved buffers kept under ~/.cache/zapiski/recovery/<folder hash>/ until saved.
     recoverySave: (p, text) => call("recoverySave", p, text),
