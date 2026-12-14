@@ -30,6 +30,7 @@
     "jsdom": "31.3.0",
     "katex": "0.19.1",
     "markdown-it": "15.0.3",
+    "markdown-it-footnote": "4.0.0",
     "pdfjs-dist": "6.5.438"
   },
   "dependencies": {

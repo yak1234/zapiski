@@ -4,8 +4,9 @@
 // SyncTeX both ways), and the agent panel (agent-panel.js) with the editor context it sends. The Markdown preview
 // (Task 15) and git bar (Task 18) get their own empty containers here.
 import { createAgentPanel } from './agent-panel.js';
-import { BIB_EXT, LATEX_EXT, createEditor, extOf } from './codemirror.js';
+import { BIB_EXT, LATEX_EXT, MARKDOWN_EXT, createEditor, extOf } from './codemirror.js';
 import { chooseTarget, createCompileLoop, engineFor } from './compile-loop.js';
+import { createMdPreview } from './md-preview.js';
 import { createPdfView } from './pdf.js';
 import { pdfjs } from './pdfjs.js';
 import { problemsByFile, renderProblems } from './problems.js';
@@ -54,10 +55,10 @@ function buildLayout(folderName) {
           <div class="editor-area">
             <div class="editor-host" id="editor-host"></div>
             <div class="editor-empty" id="editor-empty">Open a file from the list on the left.</div>
-            <div class="md-preview" id="md-preview" hidden></div>
           </div>
         </div>
         <div class="pdf-pane" id="pdf-pane" data-empty="PDF preview"></div>
+        <div class="md-preview" id="md-preview" hidden></div>
       </section>
       <aside class="agent-panel" id="agent-panel" data-empty="Agent"></aside>
     </div>
@@ -128,6 +129,8 @@ let fileProblems = new Map(); // file → problems of the last compile shown
 let mainCandidates = []; // root-level .tex files with \documentclass
 let treeEntries = []; // the folder's entries as listTree gave them
 let agentPanel = null;
+let mdPreview = null;
+let previewTimer = null;
 
 const bufferTimers = new Map();
 const recheckTimers = new Map();
@@ -300,7 +303,30 @@ function activate(p) {
   tree.setActive(p);
   renderTabs();
   renderNotice();
+  syncPreview();
   editor.focus();
+}
+
+// ---- Markdown preview -------------------------------------------------------------------------------------------
+// A .md tab shows the preview where the PDF sits; any other tab shows the PDF. The preview renders the whole text.
+const isMarkdown = (p) => !!p && MARKDOWN_EXT.includes(extOf(p));
+
+function syncPreview() {
+  const md = isMarkdown(active) && editor.current === active;
+  $('#md-preview').hidden = !md;
+  $('#pdf-pane').hidden = md;
+  clearTimeout(previewTimer);
+  if (!md) return;
+  mdPreview.update(editor.text(active));
+  mdPreview.scrollToLine(editor.topLine());
+}
+
+function schedulePreview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => {
+    if (!isMarkdown(active) || editor.current !== active) return;
+    mdPreview.update(editor.text(active));
+  }, 100);
 }
 
 function closeTab(p, { force = false } = {}) {
@@ -315,7 +341,7 @@ function closeTab(p, { force = false } = {}) {
     active = null;
     const next = order.at(-1);
     if (next) activate(next);
-    else { tree.setActive(null); $('#cursor-pos').textContent = ''; }
+    else { tree.setActive(null); $('#cursor-pos').textContent = ''; syncPreview(); }
   }
   renderTabs();
   renderNotice();
@@ -763,6 +789,12 @@ async function start() {
     onCursor: ({ line, col }) => { $('#cursor-pos').textContent = `Ln ${line}, Col ${col}`; },
     getBibKeys: () => bibKeys,
     onShowInPdf: showInPdf,
+    onScroll: (path, line) => { if (path === active && isMarkdown(path)) mdPreview.scrollToLine(line); },
+    onDocUpdate: (path) => { if (path === active && isMarkdown(path)) schedulePreview(); },
+  });
+  mdPreview = createMdPreview({
+    container: $('#md-preview'),
+    onScrollLine: (line) => { if (isMarkdown(active)) editor.scrollToLine(active, line); },
   });
   setupCompile();
   renderTabs();

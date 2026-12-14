@@ -200,10 +200,11 @@ export function diagnosticsFor(doc, problems) {
  * createEditor({parent, onChange(path, text), onSave(), onCursor({line, col}), getBibKeys(), onShowInPdf()}) → editor.
  * Text given to and taken from the editor uses '\n' line ends (TabState converts).
  */
-export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, onShowInPdf = () => {} }) {
+export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, onShowInPdf = () => {}, onScroll = () => {}, onDocUpdate = () => {} }) {
   const states = new Map();
   let current = null;
   let quiet = false; // set while the program (not the user) replaces a document
+  let setTop = null; // scrollTop the program last set: the scroll event it causes is not the user's
 
   const view = new EditorView({ parent, state: EditorState.create({ doc: '', extensions: LINES }) });
 
@@ -220,9 +221,17 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       syntaxHighlighting(highlight),
       theme,
       EditorView.lineWrapping,
+      EditorView.domEventHandlers({
+        scroll: () => {
+          if (setTop !== null && Math.abs(view.scrollDOM.scrollTop - setTop) <= 1) return;
+          setTop = null;
+          onScroll(current, topLineOf());
+        },
+      }),
       lintGutter(),
       flashField,
       EditorView.updateListener.of((u) => {
+        if (u.docChanged) onDocUpdate(path); // also for changes the program makes (reload, agent edit)
         if (u.docChanged && !quiet) onChange(path, u.state.doc.toString());
         if (u.selectionSet || u.docChanged) {
           const head = u.state.selection.main.head;
@@ -231,6 +240,11 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
         }
       }),
     ];
+  }
+
+  // 1-based line at the top of the visible text.
+  function topLineOf() {
+    return view.state.doc.lineAt(view.lineBlockAtHeight(view.scrollDOM.scrollTop).from).number;
   }
 
   function stash() { if (current) states.set(current, view.state); }
@@ -336,6 +350,16 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       const pos = doc.line(Math.max(1, Math.min(doc.lines, Number(line) || 1))).from;
       view.dispatch({ effects: flashEffect.of(pos) });
       setTimeout(() => { if (current === path) view.dispatch({ effects: flashEffect.of(null) }); }, FLASH_MS);
+    },
+
+    // Line (1-based) at the top of the shown tab's text, and scrolling so a line is at the top (no cursor change).
+    topLine: topLineOf,
+    scrollToLine(path, line) {
+      if (path !== current) return;
+      const doc = view.state.doc;
+      const n = Math.max(1, Math.min(doc.lines, Number(line) || 1));
+      view.scrollDOM.scrollTop = Math.round(view.lineBlockAt(doc.line(n).from).top);
+      setTop = view.scrollDOM.scrollTop;
     },
 
     focus() { view.focus(); },
