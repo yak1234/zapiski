@@ -196,3 +196,21 @@ test('revertSave after a splice restores the old disk text', () => {
   assert.equal(t.diskText('m.tex'), 'a\r\nb\n');
   assert.equal(t.isDirty('m.tex'), true);
 });
+
+test('edit stores the editor text as it is: a file with CR CR LF is clean when unchanged', () => {
+  const t = new TabState();
+  t.open('x.tex', 'a\r\r\nb\r\n');
+  assert.equal(t.text('x.tex'), 'a\r\nb\n'); // a lone CR, then a line break
+  t.edit('x.tex', 'a\r\nb\n');
+  assert.equal(t.isDirty('x.tex'), false);
+  t.edit('x.tex', 'a\r\nb!\n');
+  assert.equal(t.save('x.tex'), 'a\r\r\nb!\r\n');
+});
+
+test('editDisk takes disk-form text (a recovery copy) and gives the editor form', () => {
+  const t = new TabState();
+  t.open('a.tex', 'x\r\ny\r\n');
+  t.editDisk('a.tex', 'x\r\ny\r\nz\r\n');
+  assert.equal(t.text('a.tex'), 'x\ny\nz\n');
+  assert.equal(t.save('a.tex'), 'x\r\ny\r\nz\r\n');
+});

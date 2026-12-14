@@ -16,7 +16,12 @@ export const BIB_EXT = ['bib'];
 
 // Lines split on '\n' only: a lone '\r' in a file stays a character instead of becoming a line break that would be
 // written back as '\n' (TabState turns '\r\n' into '\n' and back).
-const LINES = EditorState.lineSeparator.of('\n');
+const LINES = [
+  EditorState.lineSeparator.of('\n'),
+  // Text the user brings in (paste and drop both go through this filter) has its line breaks made '\n', so no
+  // hidden '\r' is added; TabState then writes the file's own line ending. A lone '\r' read from the file is kept.
+  EditorView.clipboardInputFilter.of((text) => text.replace(/\r\n?/g, '\n')),
+];
 
 export function extOf(path) {
   const base = path.split('/').pop();

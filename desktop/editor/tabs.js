@@ -77,8 +77,14 @@ export class TabState {
   isDirty(path) { const t = this.get(path); return t.text !== t.disk; }
   conflict(path) { return this.get(path).conflict; }
 
+  // `text` is CodeMirror's document as it is (line breaks are '\n'; any '\r' is a character from the file).
   edit(path, text) {
-    this.get(path).text = toEditor(text);
+    this.get(path).text = text;
+  }
+
+  // Same, from disk-form text (a recovery copy): '\r\n' becomes '\n'.
+  editDisk(path, diskText) {
+    this.get(path).text = toEditor(diskText);
   }
 
   // The file changed on disk. A clean tab takes the new text; a dirty one keeps the buffer and records a conflict

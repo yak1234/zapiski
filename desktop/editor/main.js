@@ -509,7 +509,7 @@ async function restoreRecovery(r, disk) {
   } else {
     await openFile(r.path);
   }
-  tabs.edit(r.path, r.text);
+  tabs.editDisk(r.path, r.text);
   editor.setText(r.path, tabs.text(r.path));
   lastRecovered.set(r.path, r.text);
   activate(r.path);

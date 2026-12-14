@@ -223,6 +223,42 @@ test('renderer: a lone CR stays a character in CodeMirror; edit + revert is clea
   assert.deepEqual(r.calls.writeFile.at(-1), ['cr.tex', 'one\rtwo\r\nthree!\nfour\r\n']);
 });
 
+// Paste `text` at the end of the document through CodeMirror's own DOM handlers.
+function pasteAtEnd(r, text) {
+  const v = r.view();
+  v.dispatch({ selection: { anchor: v.state.doc.length } });
+  const ev = new r.window.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(ev, 'clipboardData', { value: { getData: (type) => (type === 'text/plain' ? text : '') } });
+  v.contentDOM.dispatchEvent(ev);
+}
+
+test('renderer: pasted CRLF text into a CRLF file is saved as CRLF (no CR CR LF)', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="main.tex"]'));
+  await wait(50);
+  pasteAtEnd(r, 'a\r\nb');
+  assert.ok(!r.view().state.doc.toString().includes('\r'));
+  r.window.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 's', metaKey: true }));
+  await wait(50);
+  const saved = r.calls.writeFile.at(-1)[1];
+  assert.ok(saved.endsWith('\\end{document}\r\na\r\nb'), JSON.stringify(saved));
+  assert.ok(!saved.includes('\r\r'), JSON.stringify(saved));
+});
+
+test('renderer: pasted CRLF (and lone CR) text into an LF file is saved as LF', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="notes.md"]'));
+  await wait(50);
+  pasteAtEnd(r, 'a\r\nb');
+  pasteAtEnd(r, '\r\nc\rd');
+  assert.equal(r.view().state.doc.toString(), '# Notes\na\nb\nc\nd');
+  r.window.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 's', metaKey: true }));
+  await wait(50);
+  const saved = r.calls.writeFile.at(-1)[1];
+  assert.ok(!saved.includes('\r'), JSON.stringify(saved));
+  assert.equal(saved, '# Notes\na\nb\nc\nd');
+});
+
 test('renderer: the first edit reaches main at once; later keystrokes are debounced', async () => {
   const r = await boot(FILES());
   r.click(r.$('[data-path="notes.md"]'));
