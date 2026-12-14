@@ -14,12 +14,21 @@
 // Panel actions (not from the runtime): {type:'user', text, context, mode}, {type:'settled', result} (the send call
 // returned), {type:'stopped'}, {type:'undo_edit_result', editId, result|error}, {type:'undo_turn_result', turnId,
 // result|error}, {type:'load', messages} (a chat stored by zapiski serve).
+//
+// Running bookkeeping (the runtime sends no "turn started" event, and a send can itself be queued):
+//   inFlight  calls (send, steer, follow-up) whose fate is not known yet: +1 on the panel's 'user', -1 when the call
+//             turns out queued ('queued' moves it to `queued`), when it steered, when its turn ended (turn_end or a
+//             "The turn could not finish" error), or when it settled without a turn (setup error, cancel, rejection);
+//   queued    inputs of this chat waiting in the runtime's queue; -1 when one ends (turn_end / failure with no call
+//             in flight); 0 on stop (the runtime cancels them);
+//   live      a turn's events are arriving (text, tools, edits); false at its end.
+//   running = inFlight > 0 || queued > 0 || live.
 
 /** The agent's default model; the same value as DEFAULT_MODEL in src/agent/runtime.mjs (a test checks). */
 export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 
 export function createChatState(chatId) {
-  return { chatId, items: [], running: false, awaitingEnd: false, queued: 0, seq: 0 };
+  return { chatId, items: [], running: false, inFlight: 0, queued: 0, live: false, failures: [], seq: 0 };
 }
 
 const failedOutput = (out) => typeof out === 'string' && (out.startsWith('Error:') || out.startsWith('Blocked:'));
@@ -62,11 +71,34 @@ function turnItem(turnId, summary) {
   };
 }
 
-// A turn ended (turn_end, or the send call returned without one): a queued input starts next, else the chat is idle.
-function endTurn(s) {
-  if (s.queued > 0) return { ...s, queued: s.queued - 1, running: true, awaitingEnd: true };
-  return { ...s, running: false, awaitingEnd: false };
+const FAILED_TURN = 'The turn could not finish: ';
+
+// A turn ended (turn_end or a failure): it belonged to a call in flight if there is one, else to a queued input.
+function endTurn(s, failure = null) {
+  if (s.inFlight > 0) {
+    // the call of a turn that failed settles later with the same error: remember it so it is not counted twice
+    return { ...s, live: false, inFlight: s.inFlight - 1, failures: failure === null ? s.failures : [...s.failures, failure] };
+  }
+  return { ...s, live: false, queued: Math.max(0, s.queued - 1) };
 }
+
+const settleOne = (s) => ({ ...s, inFlight: Math.max(0, s.inFlight - 1) });
+
+function settled(s, r) {
+  if (r && r.queued) return s; // 'queued' already moved it
+  if (r && r.steered) return settleOne(s);
+  if (r && r.turnId && s.items.some((it) => it.kind === 'turn' && it.id === r.turnId)) return s; // turn_end counted it
+  if (r && typeof r.error === 'string') {
+    const i = s.failures.indexOf(r.error);
+    if (i >= 0) return { ...s, failures: [...s.failures.slice(0, i), ...s.failures.slice(i + 1)] };
+  }
+  return settleOne(s); // ended with no turn: setup error, cancelled, interrupted, or the call rejected
+}
+
+const withRunning = (s) => {
+  const running = s.inFlight > 0 || s.queued > 0 || s.live;
+  return running === s.running ? s : { ...s, running };
+};
 
 function undoResult(it, ev) {
   if (ev.error !== undefined) return { ...it, undoError: String(ev.error) };
@@ -109,12 +141,19 @@ function load(chatId, messages) {
 export function chatReducer(s, ev) {
   if (!ev || typeof ev.type !== 'string') return s;
   if (ev.chatId !== undefined && ev.chatId !== null && ev.chatId !== s.chatId) return s;
+  const n = step(s, ev);
+  return n === s ? s : withRunning(n);
+}
+
+const LIVE = new Set(['text', 'tool_start', 'tool_end', 'edit', 'blocked']);
+
+function step(s0, ev) {
+  const s = LIVE.has(ev.type) && !s0.live ? { ...s0, live: true } : s0;
   switch (ev.type) {
     case 'user': {
       const mode = ev.mode ?? 'send';
-      let n = push(s, { kind: 'user', text: ev.text ?? '', context: ev.context ?? null, mode });
-      if (mode === 'send' && !s.running) n = { ...n, running: true, awaitingEnd: true };
-      return n;
+      const n = push(s, { kind: 'user', text: ev.text ?? '', context: ev.context ?? null, mode });
+      return { ...n, inFlight: n.inFlight + 1 };
     }
     case 'text':
       return ev.delta ? appendText(s, ev.delta) : s;
@@ -132,15 +171,15 @@ export function chatReducer(s, ev) {
       return endTurn({ ...s, items: [...s.items, turnItem(ev.turnId, ev.summary)] });
     case 'blocked':
       return push(s, { kind: 'blocked', reason: ev.reason ?? '' });
-    case 'error':
-      return push(s, { kind: 'error', message: String(ev.message ?? '') });
+    case 'error': {
+      const message = String(ev.message ?? '');
+      const n = push(s, { kind: 'error', message });
+      return message.startsWith(FAILED_TURN) ? endTurn(n, message.slice(FAILED_TURN.length)) : n;
+    }
     case 'queued':
-      return { ...s, queued: s.queued + 1, running: true };
+      return { ...s, queued: s.queued + 1, inFlight: Math.max(0, s.inFlight - 1) };
     case 'settled':
-      if (ev.result && ev.result.queued) return s;
-      // The turn's own turn_end came first (the usual order): a queued input may be running by now.
-      if (ev.result && ev.result.turnId && s.items.some((it) => it.kind === 'turn' && it.id === ev.result.turnId)) return s;
-      return s.awaitingEnd ? endTurn(s) : s;
+      return settled(s, ev.result);
     case 'stopped':
       return { ...s, queued: 0 };
     case 'undo_edit_result':

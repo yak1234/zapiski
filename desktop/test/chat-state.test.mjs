@@ -103,23 +103,96 @@ test('chat-state: blocked, error (verbatim), queued, steer and follow-up; events
   assert.equal(s.items[4].message, huge);
   assert.equal(s.queued, 1);
   assert.equal(s.running, true);
-  // the first turn ends; the queued follow-up starts at once
-  s = chatReducer(s, { type: 'turn_end', chatId: 'c1', turnId: 'T1', summary: { files: [], added: 0, removed: 0, removedLines: [] } });
+});
+
+const END = (turnId) => ({ type: 'turn_end', chatId: 'c1', turnId, summary: { files: [], added: 0, removed: 0, removedLines: [] } });
+
+test('chat-state: running bookkeeping — normal turn, steer and follow-up', () => {
+  let s = chatReducer(createChatState('c1'), { type: 'user', text: 'a', mode: 'send' });
   assert.equal(s.running, true);
-  assert.equal(s.queued, 0);
-  s = chatReducer(s, { type: 'turn_end', chatId: 'c1', turnId: 'T2', summary: { files: [], added: 0, removed: 0, removedLines: [] } });
+  s = fold(s, [{ type: 'text', chatId: 'c1', delta: 'x' }, END('T1')]);
   assert.equal(s.running, false);
-  // a turn that failed without a turn_end: the send call settles and the panel is idle again
-  s = fold(s, [{ type: 'user', text: 'again', mode: 'send' }, { type: 'error', chatId: 'c1', message: 'The turn could not finish: boom' }]);
+  s = chatReducer(s, { type: 'settled', result: { turnId: 'T1', summary: {} } });
+  assert.equal(s.running, false, 'the settle after turn_end changes nothing');
+
+  // steer and follow-up during a turn; the follow-up runs after it
+  s = fold(s, [
+    { type: 'user', text: 'b', mode: 'send' },
+    { type: 'user', text: 'steer', mode: 'steer' }, { type: 'settled', result: { steered: true, turnId: 'T2' } },
+    { type: 'user', text: 'then', mode: 'followUp' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } },
+  ]);
+  assert.equal(s.queued, 1);
+  s = chatReducer(s, END('T2'));
+  assert.deepEqual([s.running, s.queued], [true, 1], 'the follow-up still has to run');
+  s = chatReducer(s, END('T3'));
+  assert.deepEqual([s.running, s.queued], [false, 0]);
+});
+
+test('chat-state: a send that is itself queued is not counted twice', () => {
+  let s = fold(createChatState('c1'), [
+    { type: 'user', text: 'a', mode: 'send' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } },
+  ]);
+  assert.deepEqual([s.running, s.queued], [true, 1]);
+  s = chatReducer(s, END('T1'));
+  assert.deepEqual([s.running, s.queued], [false, 0]);
+});
+
+test('chat-state: stop with only a queued input clears running', () => {
+  let s = fold(createChatState('c1'), [
+    { type: 'user', text: 'a', mode: 'send' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } }, { type: 'stopped' },
+  ]);
+  assert.deepEqual([s.running, s.queued], [false, 0]);
+  // stop during a live turn: the turn's own (aborted) end still comes; the queued follow-up is cancelled
+  s = fold(s, [
+    { type: 'user', text: 'b', mode: 'send' }, { type: 'text', chatId: 'c1', delta: 'x' },
+    { type: 'user', text: 'c', mode: 'followUp' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } },
+    { type: 'stopped' },
+  ]);
+  assert.deepEqual([s.running, s.queued], [true, 0]);
+  s = chatReducer(s, END('T2'));
+  assert.equal(s.running, false);
+  // a queued input that had started (live, no call pending) is stopped: its end still comes
+  s = fold(s, [
+    { type: 'user', text: 'q', mode: 'send' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } },
+    { type: 'text', chatId: 'c1', delta: 'started' }, { type: 'stopped' },
+  ]);
   assert.equal(s.running, true);
-  s = chatReducer(s, { type: 'settled', result: undefined });
+  s = chatReducer(s, END('T5'));
+  assert.equal(s.running, false);
+  // a direct send cancelled by stop before it started settles as cancelled, with no turn_end
+  s = fold(s, [{ type: 'user', text: 'd', mode: 'send' }, { type: 'stopped' }, { type: 'settled', result: { turnId: null, cancelled: true } }]);
+  assert.equal(s.running, false);
+});
+
+test('chat-state: a failed turn (error, no turn_end) ends it, queued or direct, counted once', () => {
+  // queued follow-up fails when it starts
+  let s = fold(createChatState('c1'), [
+    { type: 'user', text: 'a', mode: 'send' },
+    { type: 'user', text: 'b', mode: 'followUp' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } },
+    END('T1'),
+  ]);
+  assert.deepEqual([s.running, s.queued], [true, 1]);
+  s = chatReducer(s, { type: 'error', chatId: 'c1', message: 'The turn could not finish: provider down' });
+  assert.deepEqual([s.running, s.queued], [false, 0]);
+  // direct send fails: the error event, then the settle with the same error
+  s = fold(s, [
+    { type: 'user', text: 'c', mode: 'send' }, { type: 'user', text: 'd', mode: 'followUp' }, { type: 'queued', chatId: 'c1' }, { type: 'settled', result: { queued: true } },
+    { type: 'error', chatId: 'c1', message: 'The turn could not finish: boom' },
+  ]);
+  assert.deepEqual([s.running, s.queued], [true, 1], 'the queued follow-up is next');
+  s = chatReducer(s, { type: 'settled', result: { turnId: null, error: 'boom' } });
+  assert.deepEqual([s.running, s.queued], [true, 1], 'the failure is not counted twice');
+  s = chatReducer(s, END('T9'));
+  assert.equal(s.running, false);
+  // setup error (no key): an error event and a settle with that error; no turn ran
+  s = fold(s, [{ type: 'user', text: 'e', mode: 'send' }, { type: 'error', chatId: 'c1', message: 'OPENROUTER_API_KEY is not set' }, { type: 'settled', result: { turnId: null, error: 'OPENROUTER_API_KEY is not set' } }]);
+  assert.equal(s.running, false);
+  // the call itself rejected
+  s = fold(s, [{ type: 'user', text: 'f', mode: 'send' }, { type: 'settled', result: null }]);
   assert.equal(s.running, false);
   // an error with no chat (the agent could not start) reaches the open chat
   s = chatReducer(s, { type: 'error', chatId: null, message: 'The agent could not start: OPENROUTER_API_KEY is not set' });
   assert.equal(s.items.at(-1).message, 'The agent could not start: OPENROUTER_API_KEY is not set');
-  // stop clears the queue
-  s = fold(s, [{ type: 'user', text: 'x', mode: 'send' }, { type: 'queued', chatId: 'c1' }, { type: 'stopped' }]);
-  assert.equal(s.queued, 0);
 });
 
 test('chat-state: a stored transcript loads into the same items', () => {

@@ -44,9 +44,12 @@ function toolLabel(input) {
 
 function diffView(patch) {
   const pre = el('pre', { className: 'diff mono' });
-  for (const line of String(patch ?? '').split('\n')) {
-    if (line.startsWith('===') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('Index:')) continue;
-    if (line === '' ) continue;
+  const lines = String(patch ?? '').split('\n');
+  if (lines.at(-1) === '') lines.pop(); // the patch's final line break
+  let header = true; // file header lines come only before the first hunk; after it '--- x' is a removed line
+  for (const line of lines) {
+    if (line.startsWith('@@')) header = false;
+    if (header && (line.startsWith('===') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('Index:'))) continue;
     let cls = 'ctx';
     if (line.startsWith('@@')) cls = 'hunk';
     else if (line.startsWith('+')) cls = 'add';
@@ -300,10 +303,20 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     } else if (followUp) {
       const context = contextFor(text);
       apply(id, { type: 'user', text, context, mode: 'followUp' });
-      try { await api.agentFollowUp(id, text, context); } catch (e) { apply(id, { type: 'error', chatId: id, message: msg(e) }); }
+      try {
+        apply(id, { type: 'settled', result: await api.agentFollowUp(id, text, context) });
+      } catch (e) {
+        apply(id, { type: 'error', chatId: id, message: msg(e) });
+        apply(id, { type: 'settled', result: null });
+      }
     } else {
       apply(id, { type: 'user', text, context: null, mode: 'steer' });
-      try { await api.agentSteer(id, text); } catch (e) { apply(id, { type: 'error', chatId: id, message: msg(e) }); }
+      try {
+        apply(id, { type: 'settled', result: await api.agentSteer(id, text) });
+      } catch (e) {
+        apply(id, { type: 'error', chatId: id, message: msg(e) });
+        apply(id, { type: 'settled', result: null });
+      }
     }
   }
 

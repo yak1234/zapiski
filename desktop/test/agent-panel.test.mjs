@@ -307,3 +307,23 @@ test('agent panel: the event hook for screenshots exists only in a ZAPISKI_SCREE
   hook.emit({ type: 'text', chatId: hook.chatId(), delta: 'from the hook' });
   assert.ok(shot.$('.chat-item.assistant').textContent.includes('from the hook'));
 });
+
+test('agent panel: diff keeps changed lines starting with --- or +++ (headers skipped only before the first @@)', async () => {
+  const r = await boot(FILES());
+  const patch = '===================================================================\n--- a/notes.md\n+++ b/notes.md\n@@ -1,3 +1,3 @@\n Title\n--- old rule\n+++ new rule\n End\n';
+  r.emit({ type: 'edit', chatId: r.chatId(), turnId: 'T1', editId: 'e1', path: 'notes.md', target: 'disk', patch, added: 1, removed: 1 });
+  const lines = r.$$('.chat-item.edit .diff span').map((n) => [n.className, n.textContent]);
+  assert.deepEqual(lines, [['hunk', '@@ -1,3 +1,3 @@'], ['ctx', ' Title'], ['del', '--- old rule'], ['add', '+++ new rule'], ['ctx', ' End']]);
+});
+
+test('agent panel: a send queued behind another turn leaves Stop hidden once its turn ends', async () => {
+  const r = await boot(FILES());
+  r.type('go');
+  r.key('Enter');
+  r.emit({ type: 'queued', chatId: r.chatId() });
+  r.sends.shift()({ queued: true });
+  await wait(10);
+  assert.ok(!r.$('#agent-stop').hidden);
+  r.emit({ type: 'turn_end', chatId: r.chatId(), turnId: 'T1', summary: { files: [], added: 0, removed: 0, removedLines: [] } });
+  assert.ok(r.$('#agent-stop').hidden, 'not stuck running');
+});
