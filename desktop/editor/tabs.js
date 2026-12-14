@@ -165,4 +165,10 @@ export class TabState {
     const t = this.get(path);
     return splice(t.raw, t.disk, t.text, t.eol);
   }
+
+  // Disk-form text of the buffer between editor offsets `from` and `to` (a selection as the file holds it).
+  bufferSlice(path, from, to) {
+    const raw = this.buffer(path);
+    return raw.slice(rawOffset(raw, from), rawOffset(raw, to));
+  }
 }

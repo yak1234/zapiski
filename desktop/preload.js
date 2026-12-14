@@ -36,6 +36,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
 
   contextBridge.exposeInMainWorld("zapiskiEditor", {
     folder: editorArg.slice("--zapiski-folder=".length),
+    // true only in a ZAPISKI_SCREENSHOT run (main.js): the page then exposes a debug hook for the agent panel.
+    screenshot: process.argv.includes("--zapiski-screenshot"),
 
     listTree: () => call("listTree"),
     readFile: (p) => call("readFile", p),

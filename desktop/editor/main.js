@@ -1,8 +1,9 @@
 // Editor window renderer. Sandboxed (no Node): every file, setting and agent call goes through
 // window.zapiskiEditor (preload.js). This file wires the file tree, the tabs (TabState + CodeMirror), saving,
 // the disk watcher, the agent's buffer edits, crash recovery, and the live LaTeX compile (PDF pane, Problems,
-// SyncTeX both ways). The agent panel (Task 14), Markdown preview (Task 15) and git bar (Task 18) get their own
-// empty containers here.
+// SyncTeX both ways), and the agent panel (agent-panel.js) with the editor context it sends. The Markdown preview
+// (Task 15) and git bar (Task 18) get their own empty containers here.
+import { createAgentPanel } from './agent-panel.js';
 import { BIB_EXT, LATEX_EXT, createEditor, extOf } from './codemirror.js';
 import { chooseTarget, createCompileLoop, engineFor } from './compile-loop.js';
 import { createPdfView } from './pdf.js';
@@ -125,6 +126,8 @@ let pdfView;
 let compileLoop;
 let fileProblems = new Map(); // file → problems of the last compile shown
 let mainCandidates = []; // root-level .tex files with \documentclass
+let treeEntries = []; // the folder's entries as listTree gave them
+let agentPanel = null;
 
 const bufferTimers = new Map();
 const recheckTimers = new Map();
@@ -608,11 +611,54 @@ function setupCompile() {
   api.onCompile((r) => { if (r && r.source !== 'editor') compileLoop.external(r); });
 }
 
+// ---- agent panel ----------------------------------------------------------------------------------------------
+
+// What the agent gets with each message: main file, active file, cursor, the selection whole (as the file holds
+// it, with its lines) and the last compile's result and problems.
+function agentContext() {
+  const c = {};
+  const main = settings.mainFile ?? (mainCandidates.length === 1 ? mainCandidates[0] : null);
+  if (main) c.mainFile = main;
+  if (active && tabs.has(active) && editor.current === active) {
+    c.activeFile = active;
+    const sel = editor.selection();
+    c.cursor = { line: sel.line, column: sel.column };
+    if (!sel.empty) {
+      c.selection = tabs.bufferSlice(active, sel.from, sel.to);
+      c.selectionLines = [sel.fromLine, sel.toLine];
+    }
+  }
+  const last = compileLoop?.last;
+  if (last) {
+    c.lastCompile = { ok: !!last.ok, ms: last.ms, problems: last.problems ?? [] };
+    if (last.error) c.lastCompile.error = last.error;
+    if (last.main) c.lastCompile.main = last.main;
+    if (last.engine) c.lastCompile.engine = last.engine;
+  }
+  return c;
+}
+
+function setupAgent() {
+  agentPanel = createAgentPanel({
+    container: $('#agent-panel'),
+    api,
+    getContext: agentContext,
+    getFiles: () => treeEntries.filter((e) => !e.dir).map((e) => e.path),
+    onCompile: () => compileLoop.run(),
+    onOpenFile: openFileShowingErrors,
+    notice,
+    showError,
+  });
+  // A picture of the panel for checking the UI (ZAPISKI_SCREENSHOT only): events can be fed in from outside.
+  if (api.screenshot === true) window.__zapiskiAgentDebug = { emit: (e) => agentPanel.onEvent(e), chatId: () => agentPanel.chatId };
+}
+
 // ---- tree, main file, bib keys --------------------------------------------------------------------------------
 
 async function loadTree() {
   try {
-    tree.setEntries(await api.listTree());
+    treeEntries = await api.listTree();
+    tree.setEntries(treeEntries);
   } catch (e) {
     showError('Could not list the folder', e);
   }
@@ -720,8 +766,10 @@ async function start() {
   });
   setupCompile();
   renderTabs();
+  try { setupAgent(); } catch (e) { showError('The agent panel could not start', e); }
 
   try { settings = await api.settings.get(); } catch (e) { showError('Could not read the editor settings', e); }
+  agentPanel?.setModel(settings.model);
   if (settings.split) $('#middle').dataset.split = settings.split;
   const auto = $('#autosave');
   auto.checked = settings.autosave === true;

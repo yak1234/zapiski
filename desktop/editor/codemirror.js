@@ -302,6 +302,18 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       view.focus();
     },
 
+    // Main selection of the shown tab: editor offsets, 1-based lines, and the cursor (head) line and column.
+    selection() {
+      const st = view.state;
+      const r = st.selection.main;
+      const head = st.doc.lineAt(r.head);
+      return {
+        from: r.from, to: r.to, empty: r.empty,
+        fromLine: st.doc.lineAt(r.from).number, toLine: st.doc.lineAt(r.to).number,
+        line: head.number, column: r.head - head.from + 1,
+      };
+    },
+
     // Line (1-based) of the cursor in the shown tab.
     cursorLine() {
       const st = view.state;

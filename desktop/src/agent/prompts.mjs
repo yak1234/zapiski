@@ -56,6 +56,8 @@ export function userContent(text, context = {}) {
     const lines = Array.isArray(c.selectionLines) && c.selectionLines.length === 2 ? ` (lines ${c.selectionLines[0]}-${c.selectionLines[1]})` : '';
     parts.push(`selection${lines}:\n<selection>\n${c.selection}\n</selection>`);
   }
+  // Files the author attached with @ in the panel: named here so the agent reads them (it reads them whole).
+  if (Array.isArray(c.files) && c.files.length) parts.push(`attached files: ${c.files.join(', ')}`);
   const compile = fmtCompile(c.lastCompile);
   if (compile) parts.push(`last compile: ${compile}`);
   if (!parts.length) return text;

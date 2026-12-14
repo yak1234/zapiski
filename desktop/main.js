@@ -125,7 +125,8 @@ async function openEditor(folder) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      additionalArguments: ["--zapiski-editor", `--zapiski-folder=${real}`],
+      // --zapiski-screenshot only while ZAPISKI_SCREENSHOT runs: lets the page expose a hook to feed the agent panel events.
+      additionalArguments: ["--zapiski-editor", `--zapiski-folder=${real}`, ...(process.env.ZAPISKI_SCREENSHOT ? ["--zapiski-screenshot"] : [])],
     },
   });
   const wcId = ewin.webContents.id;

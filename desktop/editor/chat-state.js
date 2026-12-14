@@ -1,0 +1,168 @@
+// Pure state of one agent chat for the editor's agent panel: agent events (src/agent/runtime.mjs) and the panel's own
+// actions folded into a list of items. No DOM. chatReducer never mutates: a changed item is a new object, an
+// unchanged one keeps its identity (the panel re-renders only items whose object changed). Nothing is shortened.
+//
+// Items:
+//   {kind:'user', id, text, context, mode: 'send'|'steer'|'followUp'}
+//   {kind:'assistant', id, text}                          streamed deltas appended
+//   {kind:'tool', id: toolId, name, input, output, status: 'running'|'done'|'failed'}
+//   {kind:'edit', id: editId, turnId, path, target, patch, added, removed, citeWarning, undone, undoConflicts, undoError}
+//   {kind:'turn', id: turnId, summary: {files, added, removed, removedLines}, undone, undoConflicts, undoError}
+//   {kind:'blocked', id, reason}
+//   {kind:'error', id, message}
+//
+// Panel actions (not from the runtime): {type:'user', text, context, mode}, {type:'settled', result} (the send call
+// returned), {type:'stopped'}, {type:'undo_edit_result', editId, result|error}, {type:'undo_turn_result', turnId,
+// result|error}, {type:'load', messages} (a chat stored by zapiski serve).
+
+/** The agent's default model; the same value as DEFAULT_MODEL in src/agent/runtime.mjs (a test checks). */
+export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
+
+export function createChatState(chatId) {
+  return { chatId, items: [], running: false, awaitingEnd: false, queued: 0, seq: 0 };
+}
+
+const failedOutput = (out) => typeof out === 'string' && (out.startsWith('Error:') || out.startsWith('Blocked:'));
+
+function push(s, item) {
+  return { ...s, seq: s.seq + 1, items: [...s.items, { id: `i${s.seq + 1}`, ...item }] };
+}
+
+function update(s, pred, fn) {
+  let hit = false;
+  const items = s.items.map((it) => {
+    if (!pred(it)) return it;
+    hit = true;
+    return fn(it);
+  });
+  return hit ? { ...s, items } : s;
+}
+
+function appendText(s, delta) {
+  const last = s.items.at(-1);
+  if (last && last.kind === 'assistant') {
+    return { ...s, items: [...s.items.slice(0, -1), { ...last, text: last.text + delta }] };
+  }
+  return push(s, { kind: 'assistant', text: delta });
+}
+
+function editItem(e) {
+  return {
+    kind: 'edit', id: e.editId, turnId: e.turnId, path: e.path, target: e.target, patch: e.patch ?? '',
+    added: e.added ?? 0, removed: e.removed ?? 0, citeWarning: e.citeWarning ?? null,
+    undone: false, undoConflicts: null, undoError: null,
+  };
+}
+
+function turnItem(turnId, summary) {
+  return {
+    kind: 'turn', id: turnId,
+    summary: { files: summary?.files ?? [], added: summary?.added ?? 0, removed: summary?.removed ?? 0, removedLines: summary?.removedLines ?? [] },
+    undone: false, undoConflicts: null, undoError: null,
+  };
+}
+
+// A turn ended (turn_end, or the send call returned without one): a queued input starts next, else the chat is idle.
+function endTurn(s) {
+  if (s.queued > 0) return { ...s, queued: s.queued - 1, running: true, awaitingEnd: true };
+  return { ...s, running: false, awaitingEnd: false };
+}
+
+function undoResult(it, ev) {
+  if (ev.error !== undefined) return { ...it, undoError: String(ev.error) };
+  const conflicts = ev.result?.conflicts ?? [];
+  const ok = ev.result?.ok !== false && conflicts.length === 0;
+  return { ...it, undone: ok || it.undone, undoConflicts: ok ? null : conflicts, undoError: null };
+}
+
+const textOf = (content) => (Array.isArray(content) ? content : [])
+  .filter((c) => c && c.type === 'text').map((c) => c.text).join('');
+
+function load(chatId, messages) {
+  let s = createChatState(chatId);
+  for (const m of messages ?? []) {
+    const d = m.data ?? {};
+    const msg = Array.isArray(m.model) ? m.model[0] : null;
+    if (m.kind === 'zapiski.user') {
+      s = push(s, { kind: 'user', text: d.text ?? '', context: d.context ?? null, mode: d.steer ? 'steer' : 'send' });
+    } else if (m.kind === 'pi.assistant' && msg) {
+      for (const c of msg.content ?? []) {
+        if (c.type === 'text' && c.text) s = appendText(s, c.text);
+        else if (c.type === 'toolCall') {
+          s = { ...s, items: [...s.items, { kind: 'tool', id: c.id, name: c.name, input: c.arguments ?? {}, output: null, status: 'done' }] };
+        }
+      }
+    } else if (m.kind === 'pi.tool-result' && msg) {
+      const out = textOf(msg.content);
+      s = update(s, (it) => it.kind === 'tool' && it.id === msg.toolCallId,
+        (it) => ({ ...it, output: out, status: msg.isError || failedOutput(out) ? 'failed' : 'done' }));
+    } else if (m.kind === 'zapiski.edit') {
+      s = { ...s, items: [...s.items, editItem(d)] };
+    } else if (m.kind === 'zapiski.turn_end') {
+      s = { ...s, items: [...s.items, turnItem(d.turnId, d.summary)] };
+    }
+  }
+  return s;
+}
+
+/** Folds one event or panel action into the chat. Events of another chat leave it unchanged. */
+export function chatReducer(s, ev) {
+  if (!ev || typeof ev.type !== 'string') return s;
+  if (ev.chatId !== undefined && ev.chatId !== null && ev.chatId !== s.chatId) return s;
+  switch (ev.type) {
+    case 'user': {
+      const mode = ev.mode ?? 'send';
+      let n = push(s, { kind: 'user', text: ev.text ?? '', context: ev.context ?? null, mode });
+      if (mode === 'send' && !s.running) n = { ...n, running: true, awaitingEnd: true };
+      return n;
+    }
+    case 'text':
+      return ev.delta ? appendText(s, ev.delta) : s;
+    case 'tool_start':
+      return { ...s, items: [...s.items, { kind: 'tool', id: ev.toolId, name: ev.name, input: ev.input ?? {}, output: null, status: 'running' }] };
+    case 'tool_end': {
+      const status = failedOutput(ev.output) ? 'failed' : 'done';
+      const n = update(s, (it) => it.kind === 'tool' && it.id === ev.toolId, (it) => ({ ...it, output: ev.output ?? '', status }));
+      if (n !== s) return n;
+      return { ...s, items: [...s.items, { kind: 'tool', id: ev.toolId, name: ev.name, input: ev.input ?? {}, output: ev.output ?? '', status }] };
+    }
+    case 'edit':
+      return { ...s, items: [...s.items, editItem(ev)] };
+    case 'turn_end':
+      return endTurn({ ...s, items: [...s.items, turnItem(ev.turnId, ev.summary)] });
+    case 'blocked':
+      return push(s, { kind: 'blocked', reason: ev.reason ?? '' });
+    case 'error':
+      return push(s, { kind: 'error', message: String(ev.message ?? '') });
+    case 'queued':
+      return { ...s, queued: s.queued + 1, running: true };
+    case 'settled':
+      if (ev.result && ev.result.queued) return s;
+      // The turn's own turn_end came first (the usual order): a queued input may be running by now.
+      if (ev.result && ev.result.turnId && s.items.some((it) => it.kind === 'turn' && it.id === ev.result.turnId)) return s;
+      return s.awaitingEnd ? endTurn(s) : s;
+    case 'stopped':
+      return { ...s, queued: 0 };
+    case 'undo_edit_result':
+      return update(s, (it) => it.kind === 'edit' && it.id === ev.editId, (it) => undoResult(it, ev));
+    case 'undo_turn_result': {
+      let n = update(s, (it) => it.kind === 'turn' && it.id === ev.turnId, (it) => undoResult(it, ev));
+      const t = n.items.find((it) => it.kind === 'turn' && it.id === ev.turnId);
+      if (t && t.undone) n = update(n, (it) => it.kind === 'edit' && it.turnId === ev.turnId && !it.undone, (it) => ({ ...it, undone: true, undoConflicts: null }));
+      return n;
+    }
+    case 'load':
+      return load(s.chatId, ev.messages);
+    default:
+      return s;
+  }
+}
+
+/** turnId of the newest finished turn not yet undone, or null. */
+export function lastUndoableTurn(s) {
+  for (let i = s.items.length - 1; i >= 0; i--) {
+    const it = s.items[i];
+    if (it.kind === 'turn' && !it.undone) return it.id;
+  }
+  return null;
+}

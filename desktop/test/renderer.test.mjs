@@ -45,6 +45,7 @@ function fakeBridge(files, { bibError = null, recovery = {} } = {}) {
     onOpenFile: (cb) => { handlers.openFile = cb; return () => {}; },
     compile: async () => ({ ok: true, cancelled: false, pdfPath: null, pdf: null, problems: [], log: '', ms: 1, source: 'editor' }),
     onCompile: () => () => {},
+    onAgentEvent: () => () => {}, // the agent panel is tested in agent-panel.test.mjs
     recoverySave: async (p, text) => { calls.recoverySave.push([p, text]); rec[p] = { path: p, text, savedAt: '2026-12-13T10:00:00Z' }; },
     recoveryList: async () => Object.values(rec),
     recoveryClear: async (p) => { calls.recoveryClear.push(p); delete rec[p]; },
