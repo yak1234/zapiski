@@ -1,0 +1,301 @@
+// Main-process side of the editor window bridge (window.zapiskiEditor). Everything here is plain async functions
+// and one session object per editor window, so it is testable without Electron; main.js only routes IPC channels
+// to a window's session. The folder comes from the main process, never from the page, and every path the page
+// sends is checked to resolve inside that folder (symlinks followed).
+import fs from 'node:fs';
+import path from 'node:path';
+import { bibKeys } from './bib.mjs';
+import * as gitsync from './gitsync.mjs';
+import { Compiler } from './latex/compile.mjs';
+import { findMainFiles, parseMagic } from './latex/project.mjs';
+import * as synctexDefault from './latex/synctex.mjs';
+import { resolveInside } from './paths.mjs';
+import { ENGINES, getSettings, setSettings } from './settings.mjs';
+
+export { resolveInside };
+
+export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
+export const DEFAULT_ENGINE = 'pdflatex';
+export const CONVERT_TARGETS = ['md', 'tex', 'docx'];
+
+// ---- plain handlers -------------------------------------------------------------------------------------------
+
+export async function listTree(folder) {
+  const root = fs.realpathSync.native(folder);
+  const out = [];
+  const walk = (dir, prefix) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      if (e.name === '.git') continue;
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) {
+        // Listed, but never walked into: its target may be outside the folder.
+        let isDir = false;
+        try { isDir = fs.statSync(path.join(dir, e.name)).isDirectory(); } catch { /* dangling */ }
+        out.push({ path: rel, dir: isDir, symlink: true });
+      } else if (e.isDirectory()) {
+        out.push({ path: rel, dir: true });
+        walk(path.join(dir, e.name), rel);
+      } else {
+        out.push({ path: rel, dir: false });
+      }
+    }
+  };
+  walk(root, '');
+  return out;
+}
+
+export async function readFile(folder, p) {
+  return fs.promises.readFile(resolveInside(folder, p).abs, 'utf8');
+}
+
+export async function writeFile(folder, p, text) {
+  if (typeof text !== 'string') throw new Error(`writeFile needs text, got ${typeof text}`);
+  const { abs } = resolveInside(folder, p);
+  await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+  await fs.promises.writeFile(abs, text, 'utf8');
+}
+
+export async function readFileBytes(folder, p) {
+  return new Uint8Array(await fs.promises.readFile(resolveInside(folder, p).abs));
+}
+
+export async function writeFileBytes(folder, p, bytes) {
+  if (!(bytes instanceof Uint8Array) && !(bytes instanceof ArrayBuffer)) throw new Error('writeFileBytes needs bytes (Uint8Array or ArrayBuffer)');
+  const { abs } = resolveInside(folder, p);
+  await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+  await fs.promises.writeFile(abs, bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes);
+}
+
+export async function mainFiles(folder) {
+  const root = fs.realpathSync.native(folder);
+  return findMainFiles(root).map((f) => ({ path: f, magic: parseMagic(fs.readFileSync(path.join(root, f), 'utf8')) }));
+}
+
+// `--edit <folder>` or `--edit=<folder>` in an argv (launch or second-instance).
+export function editFolderFromArgv(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--edit=')) return a.slice('--edit='.length) || null;
+    if (a === '--edit') return argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : null;
+  }
+  return null;
+}
+
+async function serveJson(fetchFn, url) {
+  const res = await fetchFn(url);
+  if (!res.ok) throw new Error(`zapiski serve answered HTTP ${res.status} for ${url}: ${await res.text()}`);
+  return res.json();
+}
+
+const checkInclude = (folder, opts = {}) => {
+  for (const p of opts.include ?? []) resolveInside(folder, p);
+  return opts;
+};
+
+// ---- one session per editor window ----------------------------------------------------------------------------
+
+/**
+ * createEditorSession({folder, baseUrl, send}) → session with one method per bridge call.
+ * send(channel, payload) pushes to the window: 'editor:agent-event', 'editor:compile', 'editor:watch',
+ * 'editor:buffer-set', 'editor:request' ({id, kind, payload}; answered by session.reply(id, {ok, value?, error?})).
+ * Injectable for tests: createHost, compiler, synctex, watchFn, fetchFn, convertFn.
+ */
+export function createEditorSession({
+  folder, baseUrl, send,
+  createHost = async (opts) => (await import('./agent/runtime.mjs')).createAgentHost(opts),
+  compiler: givenCompiler, synctex = synctexDefault, watchFn = fs.watch, fetchFn = globalThis.fetch,
+  convertFn = async (...a) => {
+    let mod;
+    try { mod = await import('./convert.mjs'); } catch (e) {
+      throw new Error(`Conversion is not available: desktop/src/convert.mjs could not be loaded (${e.message})`);
+    }
+    return mod.convert(...a);
+  },
+}) {
+  const root = fs.realpathSync.native(folder);
+  const compiler = givenCompiler ?? new Compiler(root);
+  const buffers = new Map(); // folder-relative path → dirty text, mirrored from the window
+  const pending = new Map(); // request id → {resolve, reject}
+  let nextId = 1;
+  let lastPdf = null;
+  let watcher = null;
+  let closed = false;
+
+  const push = (ch, payload) => { if (!closed) { try { send(ch, payload); } catch { /* window gone */ } } };
+
+  function request(kind, payload) {
+    if (closed) return Promise.reject(new Error('the editor window is closed'));
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      push('editor:request', { id, kind, payload });
+    });
+  }
+
+  function compileArgsForAgent() {
+    const s = getSettings(root);
+    let main = s.mainFile;
+    if (!main) {
+      const found = findMainFiles(root);
+      if (found.length === 1) [main] = found;
+      else if (!found.length) throw new Error(`No main file: no .tex file at the top of ${root} contains \\documentclass.`);
+      else throw new Error(`Several main files (${found.join(', ')}); choose one in the editor first.`);
+    }
+    const { abs, rel } = resolveInside(root, main);
+    const magic = parseMagic(fs.readFileSync(abs, 'utf8'));
+    return { main: rel, engine: magic.program ?? s.engine ?? DEFAULT_ENGINE, buffers: Object.fromEntries(buffers) };
+  }
+
+  async function runCompile({ main, engine, buffers: bufs = {} }) {
+    if (!ENGINES.includes(engine)) throw new Error(`unknown LaTeX engine: ${engine}`);
+    const mainRel = resolveInside(root, main).rel;
+    const checked = {};
+    for (const [k, v] of Object.entries(bufs ?? {})) {
+      if (typeof v !== 'string') throw new Error(`buffer ${k} is not text`);
+      checked[resolveInside(root, k).rel] = v;
+    }
+    const r = await compiler.compile({ main: mainRel, engine, buffers: checked });
+    if (r.pdfPath) lastPdf = r.pdfPath;
+    let pdf = null;
+    if (r.pdfPath) { try { pdf = new Uint8Array(fs.readFileSync(r.pdfPath)); } catch (e) { r.log = `${r.log ?? ''}\nCould not read the PDF ${r.pdfPath}: ${e.message}\n`; } }
+    const result = { ...r, main: mainRel, engine, pdf };
+    push('editor:compile', result);
+    return result;
+  }
+
+  const ui = {
+    async openFile({ path: p, line } = {}) {
+      const rel = resolveInside(root, p).rel;
+      await request('openFile', { path: rel, line });
+    },
+    buffers: {
+      get: (p) => {
+        try { return buffers.get(resolveInside(root, p).rel); } catch { return undefined; }
+      },
+      set: (p, text) => {
+        const rel = resolveInside(root, p).rel;
+        buffers.set(rel, text);
+        push('editor:buffer-set', { path: rel, text });
+      },
+    },
+    compiler: { compile: (args) => runCompile(args) },
+    getCompileArgs: compileArgsForAgent,
+  };
+
+  // The agent host: created now, and resumePending() finishes before any send/steer/... is accepted.
+  let host = null;
+  const agentReady = (async () => {
+    const h = await createHost({
+      folder: root, mode: 'editor', model: getSettings(root).model ?? DEFAULT_MODEL, baseUrl, ui,
+      onEvent: (e) => push('editor:agent-event', e),
+    });
+    host = h;
+    if (closed) { await h.dispose(); throw new Error('the editor window is closed'); }
+    await h.resumePending();
+    return h;
+  })();
+  agentReady.catch((e) => push('editor:agent-event', { type: 'error', chatId: null, message: `The agent could not start: ${e?.message ?? e}` }));
+
+  async function agent() {
+    if (closed) throw new Error('the editor window is closed');
+    return agentReady;
+  }
+
+  return {
+    folder: root,
+    agentReady,
+    _setLastPdf(p) { lastPdf = p; },
+
+    listTree: () => listTree(root),
+    readFile: (p) => readFile(root, p),
+    writeFile: (p, text) => writeFile(root, p, text),
+    readFileBytes: (p) => readFileBytes(root, p),
+    writeFileBytes: (p, bytes) => writeFileBytes(root, p, bytes),
+    mainFiles: () => mainFiles(root),
+    bibKeys: () => bibKeys(root),
+
+    watch() {
+      if (watcher) return;
+      watcher = watchFn(root, { recursive: true }, (event, name) => {
+        const rel = name == null ? null : String(name).split(path.sep).join('/');
+        if (rel !== null && (rel === '.git' || rel.startsWith('.git/'))) return;
+        push('editor:watch', { event, path: rel });
+      });
+      watcher.on?.('error', (e) => push('editor:watch', { event: 'error', path: null, message: e.message }));
+    },
+
+    compile: (main, engine, bufs) => runCompile({ main, engine, buffers: bufs }),
+    async forward(file, line) {
+      const rel = resolveInside(root, file).rel;
+      if (!lastPdf) throw new Error('No PDF yet: compile first.');
+      return synctex.forward({ pdfPath: lastPdf, buildSrc: compiler.buildSrc, file: rel, line });
+    },
+    async inverse(page, x, y) {
+      if (!lastPdf) throw new Error('No PDF yet: compile first.');
+      const r = await synctex.inverse({ pdfPath: lastPdf, buildSrc: compiler.buildSrc, page, x, y });
+      if (!r) return null;
+      return { file: resolveInside(root, r.file).rel, line: r.line };
+    },
+
+    gitStatus: () => gitsync.status(root),
+    gitFetch: () => gitsync.fetch(root),
+    commitAndPull: async (opts) => gitsync.commitAndPull(root, checkInclude(root, opts)),
+    abortPull: () => gitsync.abortPull(root),
+    commitAndPush: async (opts) => gitsync.commitAndPush(root, checkInclude(root, opts)),
+    defaultCommitMessage: () => gitsync.DEFAULT_COMMIT_MESSAGE,
+
+    agentSend: async (chatId, msg) => (await agent()).send(chatId, msg),
+    agentSteer: async (chatId, text) => (await agent()).steer(chatId, text),
+    agentFollowUp: async (chatId, text, context) => (await agent()).followUp(chatId, text, context),
+    agentStop: async (chatId) => (await agent()).stop(chatId),
+    agentUndoEdit: async (chatId, editId) => (await agent()).undoEdit(chatId, editId),
+    agentUndoTurn: async (chatId, turnId) => (await agent()).undoTurn(chatId, turnId),
+
+    chats: () => serveJson(fetchFn, `${baseUrl}/api/editor/chats?folder=${encodeURIComponent(root)}`),
+    loadChat: (id) => serveJson(fetchFn, `${baseUrl}/api/editor/chats/${encodeURIComponent(id)}`),
+
+    async convert(p, to) {
+      const rel = resolveInside(root, p).rel;
+      if (!CONVERT_TARGETS.includes(to)) throw new Error(`convert target must be md, tex or docx; got ${JSON.stringify(to)}`);
+      return convertFn(root, rel, to);
+    },
+
+    settingsGet: () => getSettings(root),
+    settingsSet: (patch) => setSettings(root, patch),
+
+    // The window reports its dirty buffers (text) and their removal (null) so the agent sees unsaved edits.
+    bufferUpdate(p, text) {
+      const rel = resolveInside(root, p).rel;
+      if (text === null || text === undefined) buffers.delete(rel);
+      else if (typeof text === 'string') buffers.set(rel, text);
+      else throw new Error(`buffer ${p} is not text`);
+    },
+
+    reply(id, { ok, value, error } = {}) {
+      const r = pending.get(id);
+      if (!r) return;
+      pending.delete(id);
+      if (ok) r.resolve(value); else r.reject(new Error(error ?? 'the editor window refused the request'));
+    },
+
+    async dispose() {
+      if (closed) return;
+      closed = true;
+      for (const { reject } of pending.values()) reject(new Error('the editor window is closed'));
+      pending.clear();
+      try { watcher?.close(); } catch { /* already closed */ }
+      try { compiler.cancel?.(); } catch { /* nothing running */ }
+      const h = host ?? await agentReady.catch(() => null);
+      if (h) await h.dispose();
+    },
+  };
+}
+
+// Names of the session methods the window may call (main.js registers one 'editor:<name>' channel for each).
+export const BRIDGE_METHODS = [
+  'listTree', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'watch',
+  'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
+  'defaultCommitMessage', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn',
+  'chats', 'loadChat', 'convert', 'settingsGet', 'settingsSet', 'bufferUpdate', 'reply',
+];

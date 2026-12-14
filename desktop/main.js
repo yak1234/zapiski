@@ -1,13 +1,34 @@
 // Zapiski desktop: starts `zapiski serve` on a free local port and shows the app in a window.
-const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
+// Editor windows (File → Open Folder…, Open Recent, `--edit <folder>`) open one folder each; their main-process
+// side lives in src/ipc.mjs (ESM, loaded with import()).
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 let server = null;
 let serverUrl = null;
 let win = null;
+let ipcMod = null; // src/ipc.mjs
+let recentMod = null; // src/recent.mjs
+const editors = new Map(); // folder real path → {win, session}
+const editorSessions = new Map(); // webContents id → session
+const EDITOR_INDEX = path.join(__dirname, "editor", "index.html");
+const EDITOR_INDEX_URL = pathToFileURL(EDITOR_INDEX);
+let resolveServerReady;
+const serverReady = new Promise((r) => { resolveServerReady = r; });
+
+// One app process: `zapiski edit` starts a second one (open -n), which hands its folder over and quits.
+const firstEditArg = (() => {
+  const i = process.argv.findIndex((a) => a === "--edit" || a.startsWith("--edit="));
+  if (i < 0) return null;
+  const a = process.argv[i];
+  return a.startsWith("--edit=") ? a.slice(7) || null : (process.argv[i + 1] || null);
+})();
+const gotLock = app.requestSingleInstanceLock({ editFolder: firstEditArg });
+if (!gotLock) app.quit();
 
 // GUI apps on macOS don't inherit the shell PATH, so look for zapiski in the usual places.
 function findZapiski() {
@@ -72,12 +93,145 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
 }
 
+// Web links (http/https only) open in the default browser; nothing else is opened.
+function openOutside(url) { if (/^https?:\/\//i.test(url)) shell.openExternal(url); }
+
+async function openEditor(folder) {
+  await serverReady;
+  let real;
+  try {
+    real = fs.realpathSync.native(path.resolve(folder));
+    if (!fs.statSync(real).isDirectory()) throw new Error("This is not a folder.");
+  } catch (err) {
+    dialog.showErrorBox("Zapiski could not open the folder", `${folder}\n\n${err.message}`);
+    return;
+  }
+  const open = editors.get(real);
+  if (open) { if (open.win.isMinimized()) open.win.restore(); open.win.focus(); return; }
+  try { recentMod.addRecent(real); } catch (err) { dialog.showErrorBox("Zapiski could not update recent folders", err.message); }
+  buildMenu();
+
+  const ewin = new BrowserWindow({
+    width: 1600,
+    height: 1000,
+    minWidth: 900,
+    minHeight: 600,
+    title: `${path.basename(real)} — Zapiski`,
+    titleBarStyle: "hiddenInset",
+    backgroundColor: "#F4F3EF",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      additionalArguments: ["--zapiski-editor", `--zapiski-folder=${real}`],
+    },
+  });
+  const wcId = ewin.webContents.id;
+  const session = ipcMod.createEditorSession({
+    folder: real,
+    baseUrl: serverUrl,
+    send: (channel, payload) => { if (!ewin.isDestroyed()) ewin.webContents.send(channel, payload); },
+  });
+  editors.set(real, { win: ewin, session });
+  editorSessions.set(wcId, session);
+  ewin.on("closed", () => {
+    editorSessions.delete(wcId);
+    editors.delete(real);
+    session.dispose().catch((err) => console.error(`Closing the editor for ${real}: ${err.message}`));
+  });
+
+  // The editor window only ever shows editor/index.html; every other navigation is refused.
+  const isEditorPage = (url) => {
+    try { const u = new URL(url); return u.protocol === "file:" && u.pathname === EDITOR_INDEX_URL.pathname; } catch { return false; }
+  };
+  const guard = (e, url) => { if (!isEditorPage(url)) { e.preventDefault(); openOutside(url); } };
+  ewin.webContents.on("will-navigate", guard);
+  ewin.webContents.on("will-redirect", guard);
+  ewin.webContents.on("will-attach-webview", (e) => e.preventDefault());
+  ewin.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
+  ewin.loadFile(EDITOR_INDEX, { query: { folder: real } });
+}
+
+async function pickAndOpenFolder() {
+  const res = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() || undefined, {
+    title: "Open a folder in the Zapiski editor",
+    properties: ["openDirectory"],
+  });
+  if (!res.canceled && res.filePaths[0]) await openEditor(res.filePaths[0]);
+}
+
+function buildMenu() {
+  let recentItems;
+  try {
+    const list = recentMod.readRecent();
+    recentItems = list.length
+      ? list.map((f) => ({ label: f, click: () => openEditor(f) }))
+      : [{ label: "No Recent Folders", enabled: false }];
+    recentItems.push({ type: "separator" }, {
+      label: "Clear Menu",
+      enabled: list.length > 0,
+      click: () => { recentMod.clearRecent(); buildMenu(); },
+    });
+  } catch (err) {
+    recentItems = [{ label: `Could not read recent folders: ${err.message}`, enabled: false }];
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: "appMenu" },
+    {
+      label: "File",
+      submenu: [
+        { label: "Open Folder…", accelerator: "CmdOrCtrl+O", click: () => pickAndOpenFolder() },
+        { label: "Open Recent", submenu: recentItems },
+        { type: "separator" },
+        { role: "close" },
+      ],
+    },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+  ]));
+}
+
+// window.zapiskiEditor calls: one channel per bridge method, routed to the calling window's session.
+function registerEditorIpc() {
+  for (const name of ipcMod.BRIDGE_METHODS) {
+    ipcMain.handle(`editor:${name}`, (event, ...args) => {
+      const session = editorSessions.get(event.sender.id);
+      const frameUrl = event.senderFrame ? event.senderFrame.url : "";
+      if (!session || !frameUrl.startsWith(EDITOR_INDEX_URL.href)) throw new Error("not an editor window");
+      return session[name](...args);
+    });
+  }
+}
+
+app.on("second-instance", (_event, argv, _cwd, additionalData) => {
+  const folder = (additionalData && additionalData.editFolder) || (ipcMod && ipcMod.editFolderFromArgv(argv));
+  if (folder) { openEditor(folder); return; }
+  const any = BrowserWindow.getAllWindows()[0];
+  if (any) { if (any.isMinimized()) any.restore(); any.focus(); }
+});
+
 ipcMain.handle("pick-folder", async () => {
   const res = await dialog.showOpenDialog(win, { title: "Add a folder to Zapiski", properties: ["openDirectory"] });
   return res.canceled ? null : res.filePaths[0];
 });
 
 app.whenReady().then(async () => {
+  if (!gotLock) return;
+  try {
+    // Launched from Finder the inherited PATH is minimal; git, latexmk, synctex and the agent's shell commands all
+    // use this PATH. Set before ipc.mjs loads, since gitsync takes its environment when it is imported.
+    const { buildPath } = await import(pathToFileURL(path.join(__dirname, "src", "latex", "compile.mjs")).href);
+    process.env.PATH = buildPath();
+    ipcMod = await import(pathToFileURL(path.join(__dirname, "src", "ipc.mjs")).href);
+    recentMod = await import(pathToFileURL(path.join(__dirname, "src", "recent.mjs")).href);
+  } catch (err) {
+    dialog.showErrorBox("Zapiski could not start", `Loading the editor modules failed:\n${err.stack || err.message}`);
+    app.quit();
+    return;
+  }
+  registerEditorIpc();
   try {
     serverUrl = await startServer();
   } catch (err) {
@@ -85,9 +239,13 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
-  createWindow();
+  resolveServerReady();
+  buildMenu();
+  const editFolder = ipcMod.editFolderFromArgv(process.argv);
+  if (editFolder) openEditor(editFolder);
+  else createWindow();
   // ZAPISKI_SCREENSHOT=/path.png: save a picture of the window once loaded, then quit (used to check the UI).
-  if (process.env.ZAPISKI_SCREENSHOT) {
+  if (process.env.ZAPISKI_SCREENSHOT && win) {
     win.webContents.once("did-finish-load", async () => {
       const js = process.env.ZAPISKI_SCREENSHOT_JS;
       if (js) await win.webContents.executeJavaScript(js).catch((e) => console.error(e));
@@ -101,4 +259,11 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
-app.on("before-quit", () => { if (server) server.kill("SIGTERM"); });
+app.on("before-quit", () => {
+  // Editor sessions are disposed without holding up the quit: dispose() stops the agent's running commands and
+  // latexmk synchronously before its first await; the agent journal is crash-safe and resumes on the next open.
+  for (const { session } of editors.values()) {
+    session.dispose().catch((err) => console.error(`Closing an editor session: ${err.message}`));
+  }
+  if (server) server.kill("SIGTERM");
+});
