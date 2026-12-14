@@ -1,8 +1,13 @@
 // Editor window renderer. Sandboxed (no Node): every file, setting and agent call goes through
 // window.zapiskiEditor (preload.js). This file wires the file tree, the tabs (TabState + CodeMirror), saving,
-// the disk watcher, the agent's buffer edits and crash recovery. The PDF pane (Task 13), agent panel (Task 14),
-// Markdown preview (Task 15) and git bar (Task 18) get their own empty containers here.
-import { BIB_EXT, createEditor, extOf } from './codemirror.js';
+// the disk watcher, the agent's buffer edits, crash recovery, and the live LaTeX compile (PDF pane, Problems,
+// SyncTeX both ways). The agent panel (Task 14), Markdown preview (Task 15) and git bar (Task 18) get their own
+// empty containers here.
+import { BIB_EXT, LATEX_EXT, createEditor, extOf } from './codemirror.js';
+import { chooseTarget, createCompileLoop, engineFor } from './compile-loop.js';
+import { createPdfView } from './pdf.js';
+import { pdfjs } from './pdfjs.js';
+import { problemsByFile, renderProblems } from './problems.js';
 import { TabState } from './tabs.js';
 import { FileTree } from './tree.js';
 
@@ -116,6 +121,10 @@ let settings = {};
 let bibKeys = [];
 let tree;
 let editor;
+let pdfView;
+let compileLoop;
+let fileProblems = new Map(); // file → problems of the last compile shown
+let mainCandidates = []; // root-level .tex files with \documentclass
 
 const bufferTimers = new Map();
 const recheckTimers = new Map();
@@ -273,6 +282,7 @@ async function openFile(p) {
   if (tabs.has(p)) { activate(p); return; } // opened meanwhile
   tabs.open(p, text);
   editor.open(p, tabs.text(p));
+  if (fileProblems.has(p)) editor.setProblems(p, fileProblems.get(p));
   order.push(p);
   activate(p);
 }
@@ -318,6 +328,7 @@ function onEditorChange(p, text) {
   // later keystrokes are debounced.
   if (dirty && !wasDirty) sendBuffer(p); else scheduleBuffer(p);
   if (!dirty) clearRecoveryFor(p);
+  if (isLatexSource(p)) compileLoop.edited();
   if (settings.autosave) {
     clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(autosaveAll, AUTOSAVE_DELAY_MS);
@@ -349,6 +360,7 @@ async function save(p) {
   renderTabs();
   renderNotice();
   status(`Saved ${p}`);
+  if (isLatexSource(p)) compileLoop.saved();
 }
 
 function autosaveAll() {
@@ -428,6 +440,168 @@ async function onOpenFile({ path: p, line }) {
   if (line) editor.gotoLine(p, line);
 }
 
+// ---- live compile, PDF, Problems, SyncTeX ---------------------------------------------------------------------
+
+const isLatexSource = (p) => LATEX_EXT.includes(extOf(p)) || BIB_EXT.includes(extOf(p));
+
+// Text of a file as the compile sees it: the unsaved buffer when open, else the file on disk.
+async function sourceText(p) {
+  return tabs.has(p) ? tabs.buffer(p) : api.readFile(p);
+}
+
+let picking = null; // the open main-file picker (one at a time; idle compiles wait on the same one)
+
+function pickMainFile(candidates) {
+  if (picking) return picking;
+  picking = new Promise((resolve, reject) => {
+    const box = el('div', { className: 'pdf-picker', role: 'dialog' });
+    box.append(
+      el('strong', { textContent: 'Which file is the main document?' }),
+      el('p', { textContent: 'Several .tex files at the top of this folder contain \\documentclass. The choice is saved for this folder; a % !TEX root line in the open file still wins.' }),
+    );
+    const done = (fn) => { box.remove(); picking = null; fn(); };
+    for (const c of candidates) {
+      const b = el('button', { type: 'button', className: 'btn small', textContent: c });
+      b.dataset.main = c;
+      b.addEventListener('click', () => done(() => resolve(c)));
+      box.append(b);
+    }
+    box.append(el('button', {
+      type: 'button', className: 'btn small ghost', textContent: 'Cancel',
+      onclick: () => done(() => reject(new Error('No main file chosen: the compile did not run.'))),
+    }));
+    $('#pdf-pane').append(box);
+  });
+  return picking;
+}
+
+async function chooseMainFile(candidates) {
+  const main = await pickMainFile(candidates);
+  settings = await api.settings.set({ mainFile: main });
+  tree.setMainFile(main);
+  renderMainButton();
+  return main;
+}
+
+// Main file and engine for a compile now (see chooseTarget / engineFor in compile-loop.js).
+async function compileTarget() {
+  const activeSrc = active && isLatexSource(active) ? { path: active, text: tabs.buffer(active) } : null;
+  let t = chooseTarget({ active: activeSrc, settings, candidates: [] });
+  if (!t.main) {
+    mainCandidates = (await api.mainFiles()).map((f) => f.path);
+    renderMainButton();
+    t = chooseTarget({ active: activeSrc, settings, candidates: mainCandidates });
+  }
+  if (t.error) throw new Error(t.error);
+  const main = t.pick ? await chooseMainFile(t.pick) : t.main;
+  const mainText = await sourceText(main);
+  return { main, engine: engineFor({ mainText, activeText: activeSrc?.text ?? '', settings }) };
+}
+
+async function compileNow(buffers) {
+  const { main, engine } = await compileTarget();
+  return api.compile(main, engine, buffers);
+}
+
+function showLog(r) {
+  notice({ title: r.error ? 'The compile could not run' : `Compile failed (${r.engine ?? 'latexmk'}, ${r.main ?? ''})`, body: r.error ?? r.log ?? '', kind: 'bad' });
+}
+
+function onCompileChange(r) {
+  if (!r) { pdfView.setStatus({ kind: 'busy', text: 'Compiling…' }); return; }
+  const problems = [...(r.problems ?? [])];
+  if (r.error) problems.unshift({ severity: 'error', file: '', line: null, message: r.error });
+  setProblems(problems);
+  if (r.ok) {
+    pdfView.setStatus({ kind: 'ok', text: `Compiled in ${(r.ms / 1000).toFixed(1)} s`, title: 'Click to see the latexmk output', onClick: () => notice({ title: 'latexmk output', body: r.log ?? '' }) });
+    if (r.pdf) showPdf(r.pdf);
+    else pdfView.setEmptyText('The compile succeeded but made no PDF.');
+  } else {
+    pdfView.setStatus({ kind: 'bad', text: 'Compile failed', title: 'The last good PDF stays. Click to see the whole log.', onClick: () => showLog(r) });
+    if (r.error) pdfView.setEmptyText(r.error);
+    // Nothing shown yet (window just opened): the PDF the compiler kept is the last good one.
+    else if (!pdfView.hasPdf && r.pdf) showPdf(r.pdf);
+    else if (!pdfView.hasPdf) pdfView.setEmptyText('The compile failed and there is no earlier PDF. See Problems, or click the badge for the log.');
+  }
+}
+
+function showPdf(bytes) {
+  pdfView.show(bytes).catch((e) => showError('The PDF could not be shown', e));
+}
+
+function setProblems(problems) {
+  renderProblems($('#problems-pane'), problems, { onOpen: (file, line) => jumpTo(file, line) });
+  $('#problems-pane').dataset.empty = 'No problems in the last compile.';
+  const next = problemsByFile(problems);
+  for (const p of new Set([...fileProblems.keys(), ...next.keys()])) {
+    if (tabs.has(p)) editor.setProblems(p, next.get(p) ?? []);
+  }
+  fileProblems = next;
+}
+
+async function jumpTo(file, line) {
+  try {
+    await openFile(file);
+    if (line) { editor.gotoLine(file, line); editor.flashLine(file, line); }
+  } catch (e) {
+    showError(`Could not open ${file}`, e);
+  }
+}
+
+// ⌘-click in the PDF → the source line.
+async function inverseSearch(page, x, y) {
+  try {
+    const r = await api.inverse(page, x, y);
+    if (!r) { status('SyncTeX found no source line for that spot.'); return; }
+    await jumpTo(r.file, r.line);
+  } catch (e) {
+    showError('SyncTeX could not find the source line', e);
+  }
+}
+
+// ⌘J → the PDF at the cursor line.
+async function showInPdf() {
+  if (!active) { status('Open a .tex file first.'); return; }
+  const line = editor.cursorLine();
+  try {
+    const box = await api.forward(active, line);
+    if (!box) { status(`SyncTeX found no place in the PDF for ${active} line ${line}.`); return; }
+    await pdfView.reveal(box);
+  } catch (e) {
+    showError('Show in PDF failed', e);
+  }
+}
+
+function renderMainButton() {
+  const b = $('#pdf-main');
+  if (!b) return;
+  b.hidden = mainCandidates.length < 2;
+  b.textContent = `Main: ${settings.mainFile ?? 'choose…'}`;
+}
+
+function setupCompile() {
+  pdfView = createPdfView({ container: $('#pdf-pane'), pdfjs, onInverse: inverseSearch });
+  const tools = pdfView.toolbar;
+  const button = (id, label, title, onclick) => {
+    const b = el('button', { type: 'button', className: 'btn small', textContent: label, title, onclick });
+    b.id = id;
+    tools.append(b);
+    return b;
+  };
+  button('pdf-main', 'Main: choose…', 'Choose the main .tex file of this folder', async () => {
+    try {
+      mainCandidates = (await api.mainFiles()).map((f) => f.path);
+      await chooseMainFile(mainCandidates);
+      compileLoop.run();
+    } catch (e) { showError('Could not choose the main file', e); }
+  }).hidden = true;
+  button('pdf-forward', 'Show in PDF', 'Show the cursor line in the PDF (⌘J)', showInPdf);
+  button('pdf-compile', 'Compile', 'Compile now (also on save, and after 1.5 s without typing)', () => compileLoop.run());
+  compileLoop = createCompileLoop({ compile: compileNow, buffers: () => tabs.buffers(), onChange: onCompileChange });
+  // The agent's compiles are pushed; the window's own come back as the call's result.
+  api.onCompile((r) => { if (r && r.source !== 'editor') compileLoop.external(r); });
+}
+
 // ---- tree, main file, bib keys --------------------------------------------------------------------------------
 
 async function loadTree() {
@@ -441,13 +615,15 @@ async function loadTree() {
 function scheduleTree() { clearTimeout(treeTimer); treeTimer = setTimeout(loadTree, 300); }
 
 async function loadMainFile() {
-  if (settings.mainFile) { tree.setMainFile(settings.mainFile); return; }
   try {
     const found = await api.mainFiles();
-    tree.setMainFile(found.length === 1 ? found[0].path : null);
+    mainCandidates = found.map((f) => f.path);
+    tree.setMainFile(settings.mainFile ?? (found.length === 1 ? found[0].path : null));
   } catch (e) {
+    if (settings.mainFile) tree.setMainFile(settings.mainFile);
     showError('Could not look for the main .tex file', e);
   }
+  renderMainButton();
 }
 
 async function loadBib() {
@@ -534,7 +710,9 @@ async function start() {
     onSave: () => save(active),
     onCursor: ({ line, col }) => { $('#cursor-pos').textContent = `Ln ${line}, Col ${col}`; },
     getBibKeys: () => bibKeys,
+    onShowInPdf: showInPdf,
   });
+  setupCompile();
   renderTabs();
 
   try { settings = await api.settings.get(); } catch (e) { showError('Could not read the editor settings', e); }
@@ -555,6 +733,7 @@ async function start() {
   window.addEventListener('keydown', (e) => {
     if (e.defaultPrevented) return;
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(active); }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j') { e.preventDefault(); showInPdf(); }
   });
   // Closing the window keeps unsaved changes as recovery copies, offered back on the next open.
   window.addEventListener('beforeunload', () => {

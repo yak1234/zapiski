@@ -18,3 +18,17 @@ test('extOf picks the lower-cased extension', () => {
   assert.equal(extOf('.gitignore'), '');
   assert.equal(extOf('refs.bib'), 'bib');
 });
+
+test('diagnosticsFor underlines whole lines, clamps past-the-end lines, skips problems without a line', async () => {
+  const { diagnosticsFor } = await import('../editor/codemirror.js');
+  const { Text } = await import('@codemirror/state');
+  const doc = Text.of(['\\documentclass{article}', '\\begin{document}', '\\foo', '\\end{document}']);
+  assert.deepEqual(diagnosticsFor(doc, [
+    { severity: 'error', file: 'main.tex', line: 3, message: 'Undefined control sequence.' },
+    { severity: 'warning', file: 'main.tex', line: 99, message: 'past the end' },
+    { severity: 'warning', file: 'main.tex', line: null, message: 'no line' },
+  ]), [
+    { from: 41, to: 45, severity: 'error', message: 'Undefined control sequence.', source: 'LaTeX' },
+    { from: 46, to: 60, severity: 'warning', message: 'past the end', source: 'LaTeX' },
+  ]);
+});

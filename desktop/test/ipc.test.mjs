@@ -276,8 +276,10 @@ test('compile checks main and buffer paths, broadcasts the result, and gives the
   await assert.rejects(s.compile('main.tex', 'pdflatex', { '../x.tex': 'y' }), /outside the folder/);
   const r = await s.compile('main.tex', 'pdflatex', { 'sec/a.tex': 'B\n' });
   assert.equal(r.ok, true);
+  assert.equal(r.source, 'editor');
   assert.deepEqual(compiles[0], { main: 'main.tex', engine: 'pdflatex', buffers: { 'sec/a.tex': 'B\n' } });
   assert.equal(sent.at(-1)[0], 'editor:compile');
+  assert.equal(sent.at(-1)[1].source, 'editor');
 
   // agent compile: main from settings, engine from the magic comment, buffers from the mirror
   const host = await s.agentReady;
@@ -287,6 +289,7 @@ test('compile checks main and buffer paths, broadcasts the result, and gives the
   await host.opts.ui.compiler.compile(host.opts.ui.getCompileArgs());
   assert.equal(compiles.length, 2);
   assert.equal(sent.at(-1)[0], 'editor:compile');
+  assert.equal(sent.at(-1)[1].source, 'agent', 'the window shows agent compiles; its own come back as the call result');
   await s.dispose();
 });
 

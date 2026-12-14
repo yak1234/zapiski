@@ -4,8 +4,9 @@
 import { indentWithTab } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
-import { EditorSelection, EditorState, Prec } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { lintGutter, setDiagnostics } from '@codemirror/lint';
+import { EditorSelection, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, EditorView, keymap } from '@codemirror/view';
 import { tags as t } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
 import { latex } from 'codemirror-lang-latex';
@@ -167,11 +168,39 @@ function languageFor(path, getKeys) {
   return [];
 }
 
+// A line flashed briefly after a jump (SyncTeX, Problems).
+const flashEffect = StateEffect.define();
+const flashDeco = Decoration.line({ class: 'cm-flash-line' });
+const flashField = StateField.define({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    deco = deco.map(tr.changes);
+    for (const e of tr.effects) if (e.is(flashEffect)) deco = e.value === null ? Decoration.none : Decoration.set([flashDeco.range(e.value)]);
+    return deco;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+const FLASH_MS = 1600;
+
 /**
- * createEditor({parent, onChange(path, text), onSave(), onCursor({line, col}), getBibKeys()}) → editor.
+ * Problems of one file as CodeMirror diagnostics: the whole line underlined, a gutter mark, the message on hover.
+ * problems: [{severity, line, message}]; lines outside the document are clamped, problems without a line skipped.
+ */
+export function diagnosticsFor(doc, problems) {
+  const out = [];
+  for (const p of problems) {
+    if (!p.line) continue;
+    const line = doc.line(Math.max(1, Math.min(doc.lines, p.line)));
+    out.push({ from: line.from, to: line.to, severity: p.severity === 'error' ? 'error' : 'warning', message: p.message, source: 'LaTeX' });
+  }
+  return out;
+}
+
+/**
+ * createEditor({parent, onChange(path, text), onSave(), onCursor({line, col}), getBibKeys(), onShowInPdf()}) → editor.
  * Text given to and taken from the editor uses '\n' line ends (TabState converts).
  */
-export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys }) {
+export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, onShowInPdf = () => {} }) {
   const states = new Map();
   let current = null;
   let quiet = false; // set while the program (not the user) replaces a document
@@ -181,13 +210,18 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys })
   function extensionsFor(path) {
     return [
       LINES,
-      Prec.high(keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { onSave(); return true; } }])),
+      Prec.high(keymap.of([
+        { key: 'Mod-s', preventDefault: true, run: () => { onSave(); return true; } },
+        { key: 'Mod-j', preventDefault: true, run: () => { onShowInPdf(); return true; } },
+      ])),
       basicSetup,
       keymap.of([indentWithTab]),
       languageFor(path, getBibKeys),
       syntaxHighlighting(highlight),
       theme,
       EditorView.lineWrapping,
+      lintGutter(),
+      flashField,
       EditorView.updateListener.of((u) => {
         if (u.docChanged && !quiet) onChange(path, u.state.doc.toString());
         if (u.selectionSet || u.docChanged) {
@@ -266,6 +300,30 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys })
       const pos = doc.line(n).from;
       view.dispatch({ selection: EditorSelection.cursor(pos), effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
       view.focus();
+    },
+
+    // Line (1-based) of the cursor in the shown tab.
+    cursorLine() {
+      const st = view.state;
+      return st.doc.lineAt(st.selection.main.head).number;
+    },
+
+    // Replace the compile problems shown in a tab (underline + gutter mark).
+    setProblems(path, problems) {
+      const st = path === current ? view.state : states.get(path);
+      if (!st) return;
+      const spec = setDiagnostics(st, diagnosticsFor(st.doc, problems));
+      if (path === current) view.dispatch(spec);
+      else states.set(path, st.update(spec).state);
+    },
+
+    // Highlight a line of the shown tab for a moment.
+    flashLine(path, line) {
+      if (path !== current) return;
+      const doc = view.state.doc;
+      const pos = doc.line(Math.max(1, Math.min(doc.lines, Number(line) || 1))).from;
+      view.dispatch({ effects: flashEffect.of(pos) });
+      setTimeout(() => { if (current === path) view.dispatch({ effects: flashEffect.of(null) }); }, FLASH_MS);
     },
 
     focus() { view.focus(); },

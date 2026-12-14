@@ -7,7 +7,8 @@ import path from 'node:path';
 import { bibKeys } from './bib.mjs';
 import * as gitsync from './gitsync.mjs';
 import { Compiler } from './latex/compile.mjs';
-import { findMainFiles, parseMagic } from './latex/project.mjs';
+import { parseMagic } from './latex/magic.mjs';
+import { findMainFiles } from './latex/project.mjs';
 import * as synctexDefault from './latex/synctex.mjs';
 import { resolveInside } from './paths.mjs';
 import { clearRecovery, listRecovery, saveRecovery } from './recovery.mjs';
@@ -148,7 +149,8 @@ export function createEditorSession({
     return { main: rel, engine: magic.program ?? s.engine ?? DEFAULT_ENGINE, buffers: Object.fromEntries(buffers) };
   }
 
-  async function runCompile({ main, engine, buffers: bufs = {} }) {
+  // source: 'editor' (the window asked) or 'agent'; the window shows pushed results only from the agent.
+  async function runCompile({ main, engine, buffers: bufs = {} }, source) {
     if (!ENGINES.includes(engine)) throw new Error(`unknown LaTeX engine: ${engine}`);
     const mainRel = resolveInside(root, main).rel;
     const checked = {};
@@ -160,7 +162,7 @@ export function createEditorSession({
     if (r.pdfPath) lastPdf = r.pdfPath;
     let pdf = null;
     if (r.pdfPath) { try { pdf = new Uint8Array(fs.readFileSync(r.pdfPath)); } catch (e) { r.log = `${r.log ?? ''}\nCould not read the PDF ${r.pdfPath}: ${e.message}\n`; } }
-    const result = { ...r, main: mainRel, engine, pdf };
+    const result = { ...r, main: mainRel, engine, pdf, source };
     push('editor:compile', result);
     return result;
   }
@@ -180,7 +182,7 @@ export function createEditorSession({
         push('editor:buffer-set', { path: rel, text });
       },
     },
-    compiler: { compile: (args) => runCompile(args) },
+    compiler: { compile: (args) => runCompile(args, 'agent') },
     getCompileArgs: compileArgsForAgent,
   };
 
@@ -226,7 +228,7 @@ export function createEditorSession({
       watcher.on?.('error', (e) => push('editor:watch', { event: 'error', path: null, message: e.message }));
     },
 
-    compile: (main, engine, bufs) => runCompile({ main, engine, buffers: bufs }),
+    compile: (main, engine, bufs) => runCompile({ main, engine, buffers: bufs }, 'editor'),
     async forward(file, line) {
       const rel = resolveInside(root, file).rel;
       if (!lastPdf) throw new Error('No PDF yet: compile first.');

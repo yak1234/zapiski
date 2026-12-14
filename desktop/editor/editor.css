@@ -60,7 +60,7 @@ button { font: inherit; cursor: pointer; color: inherit; }
 .middle { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .middle[data-split="horizontal"] { flex-direction: row; }
 .editor-col { flex: 1 1 55%; min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--panel); }
-.pdf-pane { flex: 1 1 45%; min-height: 0; min-width: 0; background: var(--sunk); border-top: 1px solid var(--line); overflow: auto; }
+.pdf-pane { flex: 1 1 45%; min-height: 0; min-width: 0; background: var(--sunk); border-top: 1px solid var(--line); overflow: hidden; display: flex; flex-direction: column; position: relative; }
 .middle[data-split="horizontal"] .pdf-pane { border-top: none; border-left: 1px solid var(--line); }
 
 .tabbar { display: flex; flex: none; height: 34px; background: var(--ground); border-bottom: 1px solid var(--line); overflow-x: auto; overflow-y: hidden; }
@@ -105,3 +105,51 @@ button { font: inherit; cursor: pointer; color: inherit; }
 .notice .x { border: none; background: none; color: var(--faint); font-size: 16px; line-height: 1; padding: 0 2px; }
 .notice-body { margin: 6px 0 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink2); max-height: 260px; overflow: auto; }
 .notice-actions { display: flex; gap: 8px; margin-top: 8px; }
+
+/* PDF pane: toolbar, pages (pdf.js canvas + text layer), status badge, SyncTeX flash, main-file picker. */
+.pdf-toolbar { flex: none; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: var(--ground); border-bottom: 1px solid var(--line); }
+.pdf-tools { display: flex; gap: 6px; }
+.pdf-badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line2); color: var(--muted); white-space: nowrap; }
+.pdf-badge.busy { color: var(--accent-ink); border-color: var(--accent-soft); background: var(--accent-soft); }
+.pdf-badge.ok { color: var(--ok); }
+.pdf-badge.bad { color: var(--bad); background: var(--bad-soft); border-color: var(--bad-soft); font-weight: 600; }
+.pdf-badge.clickable { cursor: pointer; }
+.pdf-scroll { flex: 1; min-height: 0; overflow: auto; position: relative; }
+.pdf-empty { color: var(--faint); font-size: 12px; padding: 24px; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; width: max-content; min-width: 100%; }
+.pdf-page { position: relative; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .18); flex: none; }
+.pdf-page canvas { display: block; }
+.pdf-page-error { position: absolute; inset: 0; padding: 16px; color: var(--bad); font-size: 12px; white-space: pre-wrap; }
+.pdf-flash { position: absolute; background: rgba(251, 200, 60, .45); outline: 2px solid rgba(214, 150, 0, .9); border-radius: 2px; pointer-events: none; z-index: 2; animation: pdf-flash 1.6s ease-out forwards; }
+@keyframes pdf-flash { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
+.pdf-picker { position: absolute; top: 44px; left: 50%; transform: translateX(-50%); width: min(420px, calc(100% - 32px)); background: var(--panel); border: 1px solid var(--line2); border-radius: 8px; padding: 12px 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, .14); display: flex; flex-direction: column; gap: 6px; z-index: 5; }
+.pdf-picker p { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
+.pdf-picker .btn { text-align: left; font-family: var(--mono); }
+.pdf-picker .btn.ghost { font-family: var(--sans); border-color: transparent; background: none; color: var(--muted); }
+
+/* pdf.js text layer (from pdfjs-dist web/pdf_viewer.css, reduced to what a plain page view needs). */
+.textLayer { position: absolute; text-align: initial; inset: 0; overflow: clip; opacity: 1; line-height: 1; -webkit-text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; caret-color: CanvasText; z-index: 0;
+  --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+.textLayer :is(span, br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; }
+.textLayer > :not(.markedContent), .textLayer .markedContent span:not(.markedContent) { z-index: 1; --font-height: 0; font-size: calc(var(--text-scale-factor) * var(--font-height)); --scale-x: 1; --rotate: 0deg; transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+.textLayer .markedContent { display: contents; }
+.textLayer span[role="img"] { user-select: none; cursor: default; }
+.textLayer ::selection { background: color-mix(in srgb, AccentColor, transparent 50%); color: transparent; }
+.textLayer br::selection { background: transparent; }
+.textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; }
+.textLayer.selecting .endOfContent { top: 0; }
+
+/* Problems */
+.problem { display: grid; grid-template-columns: 14px 1fr; column-gap: 4px; padding: 4px 8px; border-radius: 6px; font-size: 12px; }
+.problem.link { cursor: pointer; }
+.problem.link:hover { background: var(--panel); }
+.problem-icon { grid-row: span 2; font-size: 9px; line-height: 18px; }
+.problem.error .problem-icon { color: var(--bad); }
+.problem.warning .problem-icon { color: var(--warn); }
+.problem-loc { color: var(--muted); overflow-wrap: anywhere; }
+.problem-loc:empty { display: none; }
+.problem-msg { overflow-wrap: anywhere; white-space: pre-wrap; color: var(--ink); }
+
+/* Editor: SyncTeX / Problems jump flash */
+.cm-flash-line { animation: cm-flash 1.6s ease-out; }
+@keyframes cm-flash { 0%, 50% { background-color: var(--hl); } 100% { background-color: transparent; } }
