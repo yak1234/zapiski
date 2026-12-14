@@ -158,3 +158,96 @@ test('git errors surface verbatim', async () => {
   await cp.snapshot('b');
   await assert.rejects(() => cp.diff('deadbeef', 'cafebabe'), /deadbeef|bad revision|unknown revision/i);
 });
+
+function nestedRepo(f, rel, { commit }) {
+  const d = path.join(f, rel);
+  fs.mkdirSync(d, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: d });
+  if (commit) {
+    fs.writeFileSync(path.join(d, 'main.tex'), 'one\r\ntwo\r\n');
+    fs.writeFileSync(path.join(d, '.gitignore'), 'skip.aux\n');
+    execFileSync('git', ['add', '.'], { cwd: d });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'i'], { cwd: d });
+  }
+  return d;
+}
+const snap = (d) => ['HEAD', 'index'].map((n) => { try { return fs.readFileSync(path.join(d, '.git', n)).toString('hex'); } catch { return null; } });
+
+test('committed nested repo: contents are checkpointed and undoable, its .git untouched', async () => {
+  const f = makeFolder();
+  wr(f, 'top.tex', 't\n');
+  const d = nestedRepo(f, 'paper', { commit: true });
+  wr(f, 'paper/skip.aux', 'ignored\n');
+  const gitBefore = snap(d);
+  const cp = new Checkpoints(f);
+  const before = await cp.snapshot('b');
+  const orig = rd(f, 'paper/main.tex');
+  wr(f, 'paper/main.tex', 'one\r\nAGENT\r\n');
+  wr(f, 'paper/new.tex', 'n\n');
+  const after = await cp.snapshot('a');
+  const diff = await cp.diff(before, after);
+  assert.deepEqual(diff.map((x) => x.path).sort(), ['paper/main.tex', 'paper/new.tex']);
+  const r = await cp.undo(before, after);
+  assert.equal(r.ok, true);
+  assert.ok(rd(f, 'paper/main.tex').equals(orig));
+  assert.equal(fs.existsSync(path.join(f, 'paper/new.tex')), false);
+  assert.deepEqual(snap(d), gitBefore);
+});
+
+test('nested repo files deleted in a turn are restored; empty nested repo snapshots', async () => {
+  const f = makeFolder();
+  nestedRepo(f, 'paper', { commit: true });
+  const empty = nestedRepo(f, 'a/b/empty', { commit: false });
+  wr(f, 'a/b/empty/x.tex', 'x\n');
+  const gitBefore = snap(empty);
+  const cp = new Checkpoints(f);
+  const before = await cp.snapshot('b');
+  fs.rmSync(path.join(f, 'paper/main.tex'));
+  const after = await cp.snapshot('a');
+  assert.deepEqual((await cp.diff(before, after)).map((x) => x.path), ['paper/main.tex']);
+  const r = await cp.undo(before, after);
+  assert.equal(r.ok, true);
+  assert.equal(rd(f, 'paper/main.tex').toString(), 'one\r\ntwo\r\n');
+  assert.equal(rd(f, 'a/b/empty/x.tex').toString(), 'x\n');
+  assert.deepEqual(snap(empty), gitBefore);
+});
+
+test('symlinks restore as symlinks and nothing outside the folder is written', async () => {
+  const f = makeFolder();
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-out-'));
+  fs.writeFileSync(path.join(out, 'x'), 'X');
+  fs.writeFileSync(path.join(out, 'y'), 'Y');
+  fs.symlinkSync(path.join(out, 'x'), path.join(f, 'l'));
+  wr(f, 'f.tex', 'f\n');
+  const cp = new Checkpoints(f);
+  const before = await cp.snapshot('b');
+  fs.rmSync(path.join(f, 'l'));
+  fs.symlinkSync(path.join(out, 'y'), path.join(f, 'l'));
+  wr(f, 'f.tex', 'f2\n');
+  const after = await cp.snapshot('a');
+  // user replaces f.tex with a link to an outside file after the turn
+  fs.rmSync(path.join(f, 'f.tex'));
+  fs.symlinkSync(path.join(out, 'x'), path.join(f, 'f.tex'));
+  const r = await cp.undo(before, after);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.conflicts, ['f.tex']);
+  assert.equal(fs.readlinkSync(path.join(f, 'l')), path.join(out, 'x'));
+  assert.ok(fs.lstatSync(path.join(f, 'f.tex')).isSymbolicLink());
+  assert.equal(fs.readFileSync(path.join(out, 'x'), 'utf8'), 'X');
+  assert.equal(fs.readFileSync(path.join(out, 'y'), 'utf8'), 'Y');
+});
+
+test('symlinked parent directory is never written through', async () => {
+  const f = makeFolder();
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-out-'));
+  wr(f, 'd/a.tex', 'a\n');
+  const cp = new Checkpoints(f);
+  const before = await cp.snapshot('b');
+  wr(f, 'd/a.tex', 'a2\n');
+  const after = await cp.snapshot('a');
+  fs.renameSync(path.join(f, 'd'), path.join(f, 'd.moved'));
+  fs.symlinkSync(out, path.join(f, 'd'));
+  const r = await cp.undo(before, after);
+  assert.equal(r.ok, false);
+  assert.deepEqual(fs.readdirSync(out), []);
+});

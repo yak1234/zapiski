@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { cacheDir } from './paths.mjs';
 
+const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
 const MAX_BUFFER = 1024 * 1024 * 1024;
 
 export class Checkpoints {
@@ -18,29 +19,28 @@ export class Checkpoints {
   }
 
   _git(args, { input, encoding = 'utf8', allowExit } = {}) {
-    const full = [
-      '--literal-pathspecs',
-      `--git-dir=${this.gitDir}`,
-      `--work-tree=${this.folder}`,
-      ...args,
-    ];
+    return this._run(['--literal-pathspecs', `--git-dir=${this.gitDir}`, `--work-tree=${this.folder}`, ...args], { input, encoding, allowExit, shadow: true });
+  }
+
+  _run(full, { input, encoding = 'utf8', allowExit, shadow, cwd } = {}) {
+    const args = full;
     const env = {
       ...process.env,
-      GIT_DIR: this.gitDir,
-      GIT_WORK_TREE: this.folder,
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
     };
+    if (shadow) { env.GIT_DIR = this.gitDir; env.GIT_WORK_TREE = this.folder; }
+    else { delete env.GIT_DIR; delete env.GIT_WORK_TREE; delete env.GIT_INDEX_FILE; }
     return new Promise((resolve, reject) => {
-      const child = execFile('git', full, { cwd: this.folder, env, encoding: 'buffer', maxBuffer: MAX_BUFFER }, (err, stdout, stderr) => {
+      const child = execFile('git', full, { cwd: cwd || this.folder, env, encoding: 'buffer', maxBuffer: MAX_BUFFER }, (err, stdout, stderr) => {
         const code = err ? (typeof err.code === 'number' ? err.code : -1) : 0;
         if (err && !(allowExit && allowExit.includes(code))) {
           const e = new Error(`git ${args.join(' ')} failed (exit ${err.code}): ${stderr.toString('utf8') || err.message}`);
           e.stderr = stderr.toString('utf8');
           return reject(e);
         }
-        resolve({ code, stdout: encoding === 'buffer' ? stdout : stdout.toString('utf8') });
+        resolve({ code, stderr: stderr.toString('utf8'), stdout: encoding === 'buffer' ? stdout : stdout.toString('utf8') });
       });
       if (input !== undefined) child.stdin.end(input); else child.stdin.end();
     });
@@ -84,10 +84,44 @@ export class Checkpoints {
   }
 
   async _snapshot(label) {
+    const nested = await this._nestedRepos();
+    const esc = (r) => '/' + r.replace(/[\\*?[\]!#]/g, '\\$&').replace(/^ /, '\\ ');
+    fs.writeFileSync(path.join(this.gitDir, 'info', 'exclude'), ['.git', ...nested.map(esc)].join('\n') + '\n');
     await this._git(['add', '-A']);
+    const files = [];
+    for (const rel of nested) {
+      const { stdout } = await this._run(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: path.join(this.folder, rel) });
+      for (const f of stdout.split('\0').filter(Boolean)) {
+        if (f.endsWith('/')) continue; // deeper nested repo, handled on its own
+        const full = path.join(rel, f);
+        let st;
+        try { st = fs.lstatSync(path.join(this.folder, full)); } catch { continue; }
+        if (st.isDirectory()) continue; // gitlink of a deeper nested repo
+        files.push(full);
+      }
+    }
+    if (files.length) await this._git(['update-index', '--add', '-z', '--stdin'], { input: files.join('\0') + '\0' });
     await this._git(['commit', '-q', '--allow-empty', '--no-verify', '--no-gpg-sign', '-m', String(label)]);
     const { stdout } = await this._git(['rev-parse', 'HEAD']);
     return stdout.trim();
+  }
+
+  // Directories (below the root) that contain their own .git entry, outside .gitignore.
+  async _nestedRepos() {
+    const found = [];
+    const walk = (rel) => {
+      for (const e of fs.readdirSync(path.join(this.folder, rel), { withFileTypes: true })) {
+        if (!e.isDirectory() || e.name === '.git') continue;
+        const sub = path.join(rel, e.name);
+        if (fs.existsSync(path.join(this.folder, sub, '.git'))) found.push(sub);
+        walk(sub);
+      }
+    };
+    walk('');
+    if (!found.length) return [];
+    const { code, stdout } = await this._run([`--git-dir=${this.gitDir}`, `--work-tree=${this.folder}`, 'check-ignore', '-z', '--stdin'], { shadow: true, input: found.map((r) => r + '/').join('\0'), allowExit: [1] });
+    const ignored = new Set(code === 0 ? stdout.split('\0').filter(Boolean).map((r) => r.replace(/\/$/, '')) : []);
+    return found.filter((r) => !ignored.has(r));
   }
 
   async _changed(fromId, toId) {
@@ -115,8 +149,12 @@ export class Checkpoints {
   }
 
   async _blob(id, p) {
-    const { code, stdout } = await this._git(['cat-file', 'blob', `${id}:${p}`], { encoding: 'buffer', allowExit: [128] });
-    return code === 0 ? stdout : null;
+    const { stdout: tree } = await this._git(['ls-tree', '-z', id, '--', p]);
+    if (!tree) return null;
+    const mode = tree.split(' ')[0];
+    const sha = tree.split('\t')[0].split(' ')[2];
+    const { stdout } = await this._git(['cat-file', 'blob', sha], { encoding: 'buffer' });
+    return { link: mode === '120000', data: stdout };
   }
 
   undo(beforeId, afterId, paths) {
@@ -132,26 +170,52 @@ export class Checkpoints {
         const abs = path.join(this.folder, p);
         const before = await this._blob(beforeId, p);
         const after = await this._blob(afterId, p);
-        const current = fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs) : null;
-        const same = (x, y) => (x === null || y === null ? x === y : x.equals(y));
+        const current = this._current(abs);
+        const same = (x, y) => (x === null || y === null ? x === y : x.link === y.link && x.data.equals(y.data));
 
         if (same(current, before)) continue; // already in the pre-turn state
         if (same(current, after)) { // untouched since the turn
+          if (!this._insideFolder(abs)) { conflicts.push(p); continue; }
           if (before === null) fs.rmSync(abs, { force: true });
-          else { fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, before); }
+          else this._write(abs, before);
           continue;
         }
         // The user changed the file after the turn.
-        if (before === null || after === null || current === null || [before, after, current].some((b) => b.includes(0))) {
+        if (before === null || after === null || current === null || [before, after, current].some((b) => b.link || b.data.includes(0))) {
           conflicts.push(p);
           continue;
         }
-        const merged = await this._merge(current, after, before);
+        if (!this._insideFolder(abs)) { conflicts.push(p); continue; }
+        const merged = await this._merge(current.data, after.data, before.data);
         if (merged === null) conflicts.push(p);
-        else fs.writeFileSync(abs, merged);
+        else this._write(abs, { link: false, data: merged });
       }
       return { ok: conflicts.length === 0, conflicts, undoId };
     });
+  }
+
+  _current(abs) {
+    let st;
+    try { st = fs.lstatSync(abs); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; }
+    if (st.isSymbolicLink()) return { link: true, data: Buffer.from(fs.readlinkSync(abs)) };
+    if (st.isFile()) return { link: false, data: fs.readFileSync(abs) };
+    return null;
+  }
+
+  // True when the deepest existing ancestor of abs resolves inside the folder (no symlinked parent escapes).
+  _insideFolder(abs) {
+    let dir = path.dirname(abs);
+    while (!fs.existsSync(dir) && !isLink(dir)) dir = path.dirname(dir);
+    const real = fs.realpathSync(dir);
+    return real === this.folder || real.startsWith(this.folder + path.sep);
+  }
+
+  // Replace the entry at abs; never writes through an existing symlink.
+  _write(abs, entry) {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.rmSync(abs, { force: true });
+    if (entry.link) fs.symlinkSync(entry.data.toString(), abs);
+    else fs.writeFileSync(abs, entry.data);
   }
 
   // 3-way merge: ours=current, base=after, theirs=before. Null on overlap.
@@ -160,10 +224,10 @@ export class Checkpoints {
     try {
       const o = path.join(dir, 'ours'), b = path.join(dir, 'base'), t = path.join(dir, 'theirs');
       fs.writeFileSync(o, current); fs.writeFileSync(b, after); fs.writeFileSync(t, before);
-      const { code, stdout } = await this._git(['merge-file', '-p', o, b, t], { encoding: 'buffer', allowExit: Array.from({ length: 255 }, (_, i) => i + 1) });
+      const { code, stdout, stderr } = await this._git(['merge-file', '-p', o, b, t], { encoding: 'buffer', allowExit: Array.from({ length: 255 }, (_, i) => i + 1) });
       if (code === 0) return stdout;
       if (code > 0 && code < 128) return null; // number of conflicts
-      throw new Error(`git merge-file failed with exit ${code}`);
+      throw new Error(`git merge-file failed with exit ${code}: ${stderr}`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
