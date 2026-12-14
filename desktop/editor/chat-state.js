@@ -6,7 +6,7 @@
 //   {kind:'user', id, text, context, mode: 'send'|'steer'|'followUp'}
 //   {kind:'assistant', id, text}                          streamed deltas appended
 //   {kind:'tool', id: toolId, name, input, output, status: 'running'|'done'|'failed'}
-//   {kind:'edit', id: editId, turnId, path, target, patch, added, removed, citeWarning, undone, undoConflicts, undoError}
+//   {kind:'edit', id: editId, turnId, path, target, patch, added, removed, citeWarning, quoteWarning, undone, undoConflicts, undoError}
 //   {kind:'turn', id: turnId, summary: {files, added, removed, removedLines}, undone, undoConflicts, undoError}
 //   {kind:'blocked', id, reason}
 //   {kind:'error', id, message}
@@ -58,7 +58,7 @@ function appendText(s, delta) {
 function editItem(e) {
   return {
     kind: 'edit', id: e.editId, turnId: e.turnId, path: e.path, target: e.target, patch: e.patch ?? '',
-    added: e.added ?? 0, removed: e.removed ?? 0, citeWarning: e.citeWarning ?? null,
+    added: e.added ?? 0, removed: e.removed ?? 0, citeWarning: e.citeWarning ?? null, quoteWarning: e.quoteWarning ?? null,
     undone: false, undoConflicts: null, undoError: null,
   };
 }

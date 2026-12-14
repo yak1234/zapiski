@@ -2,10 +2,23 @@
 import path from 'node:path';
 import { Type } from 'typebox';
 import { bibKeys } from '../bib.mjs';
-import { checkCiteKeys, verifyQuote } from '../quotes.mjs';
+import { checkCiteKeys, newQuotes, verifyQuote } from '../quotes.mjs';
 import { zapiskiFetch } from './tools-zapiski.mjs';
 
 export { checkCiteKeys, verifyQuote };
+
+/**
+ * After each .tex/.md edit: the quoted spans the edit added (\enquote{}, ``…'', «…») must be verbatim in a passage
+ * fetched in this turn (search, get, multi_get, insert_quote). null when fine, else the message for the agent.
+ */
+export function checkNewQuotes(filePath, beforeText, afterText, passages) {
+  if (!/\.(tex|md|markdown)$/i.test(filePath)) return null;
+  const bad = newQuotes(beforeText ?? '', afterText ?? '').filter((q) => !passages.some((p) => verifyQuote(q, p).ok));
+  if (!bad.length) return null;
+  return `Unverified quote${bad.length === 1 ? '' : 's'} in ${filePath}: ${bad.map((q) => `«${q}»`).join(', ')}. ` +
+    'Not found verbatim in any passage fetched in this turn (search, get, multi_get, insert_quote). The edit stays; ' +
+    'insert source quotes with insert_quote, or take the quotation marks off text that is not a quotation.';
+}
 
 const text = (value, details = {}) => ({ content: [{ type: 'text', text: value }], details });
 
@@ -109,7 +122,7 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
       const sep = /[\s([{~]$/.test(afterText) ? '' : ' ';
       const r = await applyEdit(p, afterText, afterText + sep + insertion);
       if (!r.details?.edited) return r;
-      return text(`Inserted verified quote with citation ${citeKey} in ${p} (lines ${passage.line_start}-${passage.line_end} of ${passage.file})`, { inserted: true });
+      return text(`Inserted verified quote with citation ${citeKey} in ${p} (lines ${passage.line_start}-${passage.line_end} of ${passage.file})`, { inserted: true, passageText: passage.text });
     },
   };
 

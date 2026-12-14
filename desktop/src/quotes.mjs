@@ -20,6 +20,33 @@ export function verifyQuote(quoteText, passageText) {
   return { ok: true };
 }
 
+// LaTeX escapes undone, as insert_quote writes them (\% → %, \textbackslash{} → \, ...).
+const unescapeTex = (q) => q.replace(/\\textbackslash\{\}/g, '\\').replace(/\\textasciitilde\{\}/g, '~')
+  .replace(/\\textasciicircum\{\}/g, '^').replace(/\\([%&#_{}$])/g, '$1');
+
+/** Quoted spans in LaTeX or Markdown text: \enquote{…} (one level of braces inside), ``…'' and «…». Comments skipped. */
+export function quotesIn(text) {
+  const body = String(text ?? '').replace(/(^|[^\\])%.*$/gm, '$1');
+  const out = [];
+  for (const m of body.matchAll(/\\enquote\*?\{((?:[^{}]|\{[^{}]*\})*)\}/g)) out.push(m[1]);
+  for (const m of body.matchAll(/``([^']+?)''/g)) out.push(m[1]);
+  for (const m of body.matchAll(/«\s*([^»]+?)\s*»/g)) out.push(m[1]);
+  return out.map(unescapeTex);
+}
+
+/** Quoted spans of `after` that `before` does not have (as many times as they are new). */
+export function newQuotes(before, after) {
+  const left = new Map();
+  for (const q of quotesIn(before)) left.set(q, (left.get(q) ?? 0) + 1);
+  const out = [];
+  for (const q of quotesIn(after)) {
+    const n = left.get(q) ?? 0;
+    if (n > 0) left.set(q, n - 1);
+    else out.push(q);
+  }
+  return out;
+}
+
 const CITE_START = /\\([A-Za-z]*[Cc]ite[A-Za-z]*)\*?/g;
 const OPT = /\s*\[[^\]]*\]/y;
 const GROUP = /\s*\{([^}]*)\}/y;

@@ -165,7 +165,7 @@ test('agent panel: streamed Markdown is sanitised and renders KaTeX; tool, edit 
   assert.ok(r.$$('.chat-item.tool')[1].classList.contains('failed'));
   assert.ok(r.$('.chat-item.blocked').textContent.includes('writing outside the folder'));
 
-  r.emit({ type: 'edit', chatId: c, turnId: 'T1', editId: 'e1', path: 'main.tex', target: 'disk', patch: PATCH, added: 1, removed: 1, citeWarning: 'Cite key nobody2000 is not in any .bib file of the folder.' });
+  r.emit({ type: 'edit', chatId: c, turnId: 'T1', editId: 'e1', path: 'main.tex', target: 'disk', patch: PATCH, added: 1, removed: 1, citeWarning: 'Cite key nobody2000 is not in any .bib file of the folder.', quoteWarning: 'Unverified quote in main.tex: «made up»' });
   const edit = r.$('.chat-item.edit');
   assert.ok(edit.textContent.includes('main.tex'));
   assert.ok(edit.querySelector('.count-add').textContent.includes('+1'));
@@ -173,6 +173,7 @@ test('agent panel: streamed Markdown is sanitised and renders KaTeX; tool, edit 
   assert.equal(edit.querySelector('.diff .add').textContent, '+New line.');
   assert.equal(edit.querySelector('.diff .del').textContent, '-Old line.');
   assert.ok(edit.querySelector('.cite-warning').textContent.includes('nobody2000'));
+  assert.ok(edit.querySelector('.quote-warning').textContent.includes('made up'));
 
   r.emit({ type: 'error', chatId: c, message: 'Provider said: 429\n' + 'detail '.repeat(3000) });
   assert.equal(r.$('.chat-item.error pre').textContent, 'Provider said: 429\n' + 'detail '.repeat(3000));

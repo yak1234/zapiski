@@ -35,6 +35,11 @@ before(async () => {
         res.end(JSON.stringify({ ok: true }));
         return;
       }
+      if (req.method === 'GET' && req.url.startsWith('/api/document?')) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ docid: '#d1', file: 'press.md', label: 'Press', line_start: 1, line_end: 1, total_lines: 1, text: 'The press law of 1881 was liberal for its time.' }));
+        return;
+      }
       res.statusCode = 404;
       res.end(JSON.stringify({ error: 'not here' }));
     });
@@ -724,5 +729,37 @@ test('turnActive is true while a turn runs; noteAuthorWrite outside a turn does 
   await h.send('chat-active', { text: 'look', context: ctx() });
   assert.equal(seen, true);
   assert.equal(h.turnActive(), false);
+  await h.dispose();
+});
+
+// Review finding: quotes were checked only inside insert_quote; the spec asks for a check after each edit.
+test('an edit adding a quote not in any passage fetched this turn carries a quoteWarning; a fetched one does not', async () => {
+  const folder = makeFolder();
+  const { h, events, faux } = await host(folder);
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('get', { ref: '#d1' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('edit', { path: 'main.tex', oldText: 'Hello\n', newText: 'Hello \\enquote{The press law of 1881 was liberal} and \\enquote{words nobody wrote}.\n' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('ok'),
+  ]);
+  await h.send('chat-q', { text: 'quote', context: ctx() });
+  const edit = events.find((e) => e.type === 'edit');
+  assert.match(edit.quoteWarning, /words nobody wrote/);
+  assert.doesNotMatch(edit.quoteWarning, /press law/);
+  assert.match(events.filter((e) => e.type === 'tool_end').at(-1).output, /Unverified quote.*words nobody wrote/s);
+  await h.dispose();
+});
+
+test('a quote inserted by insert_quote passes the after-edit check (its passage counts as fetched)', async () => {
+  const folder = makeFolder();
+  fs.writeFileSync(path.join(folder, 'refs.bib'), '@book{asseraf2019,\n  title = {Electric News},\n  year = {2019}\n}\n');
+  const { h, events, faux } = await host(folder);
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('insert_quote', { path: 'main.tex', afterText: 'Hello', quoteText: 'The press law of 1881', ref: '#d1', fromLine: 1, toLine: 1, citeKey: 'asseraf2019' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('ok'),
+  ]);
+  await h.send('chat-q2', { text: 'quote', context: ctx() });
+  const edit = events.find((e) => e.type === 'edit');
+  assert.ok(edit, JSON.stringify(events.filter((e) => e.type === 'tool_end')));
+  assert.equal(edit.quoteWarning, null);
   await h.dispose();
 });

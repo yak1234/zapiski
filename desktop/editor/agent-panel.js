@@ -161,6 +161,7 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
           it.target === 'buffer' ? el('span', { className: 'target', textContent: 'unsaved text' }) : null,
           el('span', { className: 'grow' }), undo));
         if (it.citeWarning) n.append(el('pre', { className: 'cite-warning', textContent: it.citeWarning }));
+        if (it.quoteWarning) n.append(el('pre', { className: 'cite-warning quote-warning', textContent: it.quoteWarning }));
         n.append(el('details', { className: 'diff-box', open: true }, el('summary', { textContent: 'Diff' }), diffView(it.patch)));
         n.append(undoStatus(it) ?? '');
         return n;

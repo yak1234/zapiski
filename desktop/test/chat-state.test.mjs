@@ -233,3 +233,11 @@ test('chat-state: an undo result with an error message (nothing restored) is sho
   assert.equal(e.undone, false);
   assert.match(e.undoError, /Nothing was undone: notes\/a\.tex/);
 });
+
+test('chat-state: an edit keeps its quoteWarning (also from a stored transcript)', () => {
+  const ev = { type: 'edit', chatId: 'c1', turnId: 'T1', editId: 'e1', path: 'a.tex', target: 'disk', patch: '', added: 0, removed: 0, quoteWarning: 'Unverified quote in a.tex: «x»' };
+  const s = chatReducer(createChatState('c1'), ev);
+  assert.equal(s.items[0].quoteWarning, 'Unverified quote in a.tex: «x»');
+  const loaded = chatReducer(createChatState('c1'), { type: 'load', messages: [{ kind: 'zapiski.edit', data: ev }] });
+  assert.equal(loaded.items[0].quoteWarning, 'Unverified quote in a.tex: «x»');
+});

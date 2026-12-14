@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyQuote, checkCiteKeys } from '../src/quotes.mjs';
+import { verifyQuote, checkCiteKeys, quotesIn, newQuotes } from '../src/quotes.mjs';
 
 test('verbatim quote passes; non-quote fails with a reason', () => {
   assert.deepEqual(verifyQuote('the cat sat', 'Once the cat sat down.'), { ok: true });
@@ -43,4 +43,17 @@ test('checkCiteKeys: capitalised commands, \\nocite{*}, multi-cite groups', () =
   assert.deepEqual(checkCiteKeys('\\Cite{u1} \\Citeauthor{a} \\nocite{*}', ['a']), ['u1']);
   assert.deepEqual(checkCiteKeys('\\parencites[p.~1]{a}[2]{u2}{u3,a}', ['a']), ['u2', 'u3']);
   assert.deepEqual(checkCiteKeys('\\cite{a}{not a key}', ['a']), []);
+});
+
+test('quotesIn finds enquote, double-backtick and guillemet spans, LaTeX escapes undone, comments skipped', () => {
+  const t = 'A \\enquote{first {nested} quote} and ``second one\'\' and « troisième » and \\enquote*{a 50\\% share \\& more}.\n' +
+    '% \\enquote{commented out}\nNot "straight" quotes.';
+  assert.deepEqual(quotesIn(t), ['first {nested} quote', 'a 50% share & more', 'second one', 'troisième']);
+});
+
+test('newQuotes: the spans in the new text that the old text did not have (counted, so a repeat is new)', () => {
+  const before = String.raw`x \enquote{kept}`;
+  const after = String.raw`x \enquote{kept} y \enquote{added} z \enquote{kept}`;
+  assert.deepEqual(newQuotes(before, after), ['added', 'kept']);
+  assert.deepEqual(newQuotes(after, after), []);
 });

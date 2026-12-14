@@ -21,7 +21,7 @@ import { lockFromContext } from './edit-lock.mjs';
 import { createGuard } from './guard.mjs';
 import { buildModeTools } from './modes.mjs';
 import { systemPrompt, userContent } from './prompts.mjs';
-import { checkCiteKeysInFile } from './tools-editor.mjs';
+import { checkCiteKeysInFile, checkNewQuotes } from './tools-editor.mjs';
 
 export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 export const DEFAULT_CONTEXT_CHARS = 300000;
@@ -33,6 +33,7 @@ const OVERFLOW = /context|too long|too many tokens|maximum.*tokens|token limit|e
 
 const ctx = BACKGROUND_CONTEXT;
 const EDIT_TOOLS = new Set(['edit', 'write', 'insert_quote']);
+const PASSAGE_TOOLS = new Set(['search', 'get', 'multi_get']); // their results are passages quotes may come from
 const NO_LIMIT = { maxBytes: Infinity, maxLines: Infinity }; // tool results are never cut (project rule)
 
 const ChatsDoc = defineDoc({
@@ -192,7 +193,7 @@ export async function createAgentHost({
   async function makeChat(chatId, conv) {
     const state = (await harness.snapshot(ChatDoc, conv.id, ctx)) ?? {};
     const chat = {
-      chatId, conv, convId: conv.id, processes: new Set(), pendingEdits: [],
+      chatId, conv, convId: conv.id, processes: new Set(), pendingEdits: [], passages: [],
       turn: state.active ? clone(state.active) : null,
       lock: null, userMessage: '', emitted: new Map(), doneKeys: new Set(), running: null, watch: null,
     };
@@ -313,12 +314,16 @@ export async function createAgentHost({
       r = { content: [{ type: 'text', text: `Error: ${e?.message ?? e}` }], details: {} };
     }
     let out = resultText(r);
+    // Passages fetched in this turn: what the after-edit quote check accepts.
+    if (PASSAGE_TOOLS.has(name)) chat.passages.push(out);
+    if (typeof r?.details?.passageText === 'string') chat.passages.push(r.details.passageText);
     if (out.startsWith('Blocked: ')) emit({ type: 'blocked', chatId: chat.chatId, reason: out.slice('Blocked: '.length) });
     const edits = chat.pendingEdits;
     chat.pendingEdits = [];
     for (const e of edits) {
       const rec = await recordEdit(chat, e, before);
       if (rec.citeWarning) out += `\n${rec.citeWarning}`;
+      if (rec.quoteWarning) out += `\n${rec.quoteWarning}`;
     }
     emit({ type: 'tool_end', chatId: chat.chatId, toolId: callId, name, input: args, output: out });
     let details = {};
@@ -364,8 +369,9 @@ export async function createAgentHost({
       rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'text', before: beforeText, after: afterText, existed: before?.text !== null && before?.text !== undefined, patch, ...countPatch(patch) };
     }
     rec.citeWarning = await checkCiteKeysInFile(folderReal, rel, afterText);
+    rec.quoteWarning = before ? checkNewQuotes(rel, before.text ?? '', afterText, chat.passages) : null;
     turn.edits.push(rec);
-    const event = { chatId: chat.chatId, turnId: turn.turnId, editId, path: rel, target, patch: rec.patch, added: rec.added, removed: rec.removed, citeWarning: rec.citeWarning };
+    const event = { chatId: chat.chatId, turnId: turn.turnId, editId, path: rel, target, patch: rec.patch, added: rec.added, removed: rec.removed, citeWarning: rec.citeWarning, quoteWarning: rec.quoteWarning };
     await harness.commit(async (tx) => {
       await chat.conv.admit(tx, { type: 'write', entry: { kind: 'zapiski.edit', data: clone(event) } });
       (await tx.doc(ChatDoc, chat.convId)).active = clone(turn);
@@ -500,6 +506,7 @@ export async function createAgentHost({
       return id;
     }, ctx);
     chat.turn = turn;
+    chat.passages = [];
     chat.lock = lockFromContext(lockContext(c));
     chat.userMessage = text;
     if (chat.stopRequested) await abortChat(chat); // stop() came while the input was being admitted
