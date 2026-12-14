@@ -380,3 +380,17 @@ test('remote requests from ONLYOFFICE frames are blocked; the app’s own are no
   assert.equal(isBlockedRequest({ url: 'zapiski-oo://onlyoffice/vendor/sdkjs/word/sdk-all.js', frameUrl: 'zapiski-oo://onlyoffice/host/host.html' }), false);
   assert.equal(isBlockedRequest({ url: 'http://127.0.0.1:5000/api', frameUrl: 'http://127.0.0.1:5000/' }), false);
 });
+
+test('mixed character formatting: text runs whose properties differ are named, and replace refuses; same formatting is plain', () => {
+  const { Api, list } = fakeApi(['Title', 'Body one', 'Body two']);
+  const pr = (k) => ({ k, IsEqual: (o) => !!o && o.k === k });
+  const run = (k, items = [{ Type: 0x01 }, { Type: 0x02 }]) => ({ Type: 0x27, GetReviewType: () => 0, Pr: pr(k), Content: items });
+  list[1].content = [run('plain'), run('italic'), run('plain'), run('end-only', [{ Type: 0x04 }])];
+  list[2].content = [run('plain'), run('plain', [{ Type: 0x01 }, { Type: 0x15 }]), run('bold', [{ Type: 0x04 }])];
+  const r = runCommand(buildCommand('readParagraphs', {}), Api);
+  assert.deepEqual(r[1].contains, ['mixed character formatting (3 runs)']);
+  assert.deepEqual(r[2].contains, [], 'same formatting in every text run; the paragraph-end run does not count');
+  assert.deepEqual(runCommand(buildCommand('replaceParagraph', { index: 2, text: 'X', expected: 'Body one' }), Api), { ok: false, complex: true, contains: ['mixed character formatting (3 runs)'] });
+  assert.equal(list[1].text, 'Body one');
+  assert.deepEqual(runCommand(buildCommand('replaceParagraph', { index: 3, text: 'Y', expected: 'Body two' }), Api), { ok: true });
+});

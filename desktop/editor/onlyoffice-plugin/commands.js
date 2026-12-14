@@ -7,8 +7,9 @@
 // in document order). ApiParagraph.GetText ends each paragraph with its separator "\r\n"; that one separator is
 // dropped, so the text is the paragraph's own (line breaks inside it are "\n").
 // replaceParagraph uses ApiParagraph.SetText, which keeps only text: it refuses a paragraph that holds anything but
-// plain text runs (footnote references, fields such as citations, hyperlinks, images, equations, comment anchors,
-// bookmarks, content controls, tracked changes...), and readParagraphs names those things for each paragraph.
+// plain text runs of one formatting (footnote references, fields such as citations, hyperlinks, images, equations,
+// comment anchors, bookmarks, content controls, tracked changes, mixed character formatting...), and readParagraphs
+// names those things for each paragraph.
 // Loaded as an ES module by plugin.js in the editor and by the tests in Node.
 
 export const COMMANDS = ['readParagraphs', 'replaceParagraph', 'insertAfter', 'addComment'];
@@ -30,23 +31,36 @@ function contentsOfImpl(p) {
     48: 'hyperlink', 41: 'comment anchor', 38: 'equation', 54: 'field', 68: 'content control', 71: 'bookmark',
     72: 'tracked move', 75: 'permission range', 76: 'permission range',
   };
+  var TEXT_ITEM = { 1: 1, 2: 1, 16: 1, 21: 1 }; // items that are text the author sees (not the paragraph end)
   var seen = {};
   var out = [];
+  var textRuns = [];
   function add(k) { if (!seen[k]) { seen[k] = true; out.push(k); } }
   for (var i = 0; i < impl.Content.length; i++) {
     var item = impl.Content[i];
     if (item.Type === 0x27) { // run
       if (item.GetReviewType && item.GetReviewType() !== 0) add('tracked change');
       var c = item.Content || [];
+      var hasText = false;
       for (var j = 0; j < c.length; j++) {
         if (!RUN_OK[c[j].Type]) add(RUN_KIND[c[j].Type] || 'other inline element (type ' + c[j].Type + ')');
+        if (TEXT_ITEM[c[j].Type]) hasText = true;
       }
+      if (hasText) textRuns.push(item);
     } else if (item.Type === 71) { // bookmark start or end: named, so the author can find it
       var name = item.GetBookmarkName ? item.GetBookmarkName() : '';
       add('bookmark' + (name ? ' ' + name : '') + (name === '_GoBack' ? " (Word's hidden last-edit position)" : ''));
     } else {
       add(ITEM_KIND[item.Type] || 'other element (type ' + item.Type + ')');
     }
+  }
+  // SetText keeps one formatting for the whole paragraph: text runs that differ (italic title, bold word...) would
+  // be flattened. Run properties are compared with ONLYOFFICE's CTextPr.IsEqual.
+  for (var k = 1; k < textRuns.length; k++) {
+    var a = textRuns[0].Pr;
+    var b = textRuns[k].Pr;
+    if (!a || !b || typeof a.IsEqual !== 'function') { add('unknown character formatting (ONLYOFFICE gave no run properties)'); break; }
+    if (!a.IsEqual(b)) { add('mixed character formatting (' + textRuns.length + ' runs)'); break; }
   }
   return out;
 }
