@@ -460,6 +460,10 @@ export async function createAgentHost({
         if (disposed) return { turnId: chat.turn?.turnId ?? null, interrupted: true };
         const message = e?.message ?? String(e);
         emit({ type: 'error', chatId: chat.chatId, message: `The turn could not finish: ${message}` });
+        // A run still going would record into a closed turn: abort it first.
+        if (chat.turn) {
+          try { await abortChat(chat); } catch (e2) { emit({ type: 'error', chatId: chat.chatId, message: `Could not abort the run of the failed turn: ${e2?.message ?? e2}` }); }
+        }
         await closeFailedTurn(chat, message);
         return { turnId: null, error: message };
       } finally {

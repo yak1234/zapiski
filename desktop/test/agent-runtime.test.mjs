@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
+import { Harness } from '@earendil-works/pi-durable';
 import { createAgentHost, DEFAULT_MODEL, GUARD_MODEL } from '../src/agent/runtime.mjs';
 import { Checkpoints } from '../src/checkpoints.mjs';
 import { MODES } from '../src/agent/modes.mjs';
@@ -762,4 +763,39 @@ test('a quote inserted by insert_quote passes the after-edit check (its passage 
   assert.ok(edit, JSON.stringify(events.filter((e) => e.type === 'tool_end')));
   assert.equal(edit.quoteWarning, null);
   await h.dispose();
+});
+
+// Review finding: a failed turn was closed (turn = null) without aborting the run, which could still record into it.
+test('a turn that cannot finish aborts its run before the turn is closed', async () => {
+  const folder = makeFolder();
+  const real = new Checkpoints(folder);
+  const order = [];
+  const flaky = {
+    snapshot: (label, o) => (String(label).startsWith('after turn') ? (order.push('failed'), Promise.reject(new Error('disk full'))) : real.snapshot(label, o)),
+    diff: (...a) => real.diff(...a), undo: (...a) => real.undo(...a), isIgnored: (rel) => real.isIgnored(rel),
+  };
+  // Pi Durable's conversation is internal: the harness the runtime opens is wrapped to see abort().
+  const orig = Harness.open;
+  Harness.open = async (...a) => {
+    const harness = await orig(...a);
+    const create = harness.createConversation.bind(harness);
+    harness.createConversation = async (...b) => {
+      const conv = await create(...b);
+      const abort = conv.abort.bind(conv);
+      conv.abort = (...x) => { order.push('abort'); return abort(...x); };
+      return conv;
+    };
+    return harness;
+  };
+  try {
+    const f = fauxModels();
+    f.faux.setResponses([fauxAssistantMessage('first')]);
+    const { h } = await host(folder, { faux: f, checkpoints: flaky });
+    const r = await h.send('chat-abort', { text: 'one', context: ctx() });
+    assert.match(r.error, /disk full/);
+    assert.deepEqual(order, ['failed', 'abort']);
+    await h.dispose();
+  } finally {
+    Harness.open = orig;
+  }
 });
