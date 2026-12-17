@@ -30,7 +30,7 @@ export function changedSpan(oldText, newText) {
 }
 
 // processes: optional Set; running bash process-group ids are kept in it so the host can kill them on stop/quit.
-export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock = () => null, contextChars, getUserMessage = () => '', processes }) {
+export function folderTools({ folder, guard, buffers, reviewEdit, onEdit = () => {}, getLock = () => null, contextChars, getUserMessage = () => '', processes }) {
   const abs = (p) => path.resolve(folder, p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
   const rel = (p) => {
     const r = path.relative(folder, abs(p));
@@ -52,13 +52,31 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     return { text: fs.readFileSync(abs(p), 'utf8'), target: 'disk' };
   }
 
-  function store(p, content, target) {
+  function snapshot(p) {
+    try { return currentText(p); }
+    catch (err) {
+      if (err.code === 'ENOENT') return { text: null, target: 'disk' };
+      throw err;
+    }
+  }
+
+  // Never apply an approved patch to a buffer that changed while the dialog was open.
+  async function store(p, content, before) {
+    const { target } = before;
+    if (reviewEdit) {
+      const reason = await reviewEdit({ path: rel(p), before: before.text, after: content, target });
+      if (reason) return text('Blocked: ' + reason);
+      const latest = snapshot(p);
+      if (latest.target !== target || latest.text !== before.text) {
+        return text('Blocked: The file changed during review. Read it again before proposing a new edit.');
+      }
+    }
     if (target === 'buffer') buffers.set(bufferKey(p), content);
     else {
       fs.mkdirSync(path.dirname(abs(p)), { recursive: true });
       fs.writeFileSync(abs(p), content, 'utf8');
     }
-    onEdit({ path: p, target });
+    onEdit({ path: p, target }, before);
   }
 
   const read = {
@@ -107,8 +125,8 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
       if (lock) return text(fs.existsSync(abs(p)) ? OUTSIDE : NO_NEW_FILES);
       const b = await blocked('write', { path: p, content });
       if (b) return text(b);
-      const target = buffers.get(bufferKey(p)) !== undefined ? 'buffer' : 'disk';
-      store(p, content, target);
+      const failure = await store(p, content, snapshot(p));
+      if (failure) return failure;
       return text(`Wrote ${content.length} characters to ${p}`);
     },
   };
@@ -132,11 +150,27 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
       n = n.replace(/\r?\n/g, '\r\n');
     }
     if (!o) return text('Error: oldText is empty');
+    // CodeMirror offsets count CRLF as one character. Match only inside the
+    // approved range, even if the same phrase appears elsewhere in the draft.
+    const lock = getLock();
+    let start = 0, scope = cur.text;
+    if (lock?.start !== undefined) {
+      const normalized = cur.text.replace(/\r\n/g, '\n');
+      const selected = lock.text.replace(/\r\n/g, '\n');
+      if (normalized.slice(lock.start, lock.start + selected.length) !== selected) {
+        return text('Refused: the highlighted passage moved or changed. Ask the author to select it again.');
+      }
+      for (let i = 0; i < lock.start; i++) start += cur.text.startsWith('\r\n', start) ? 2 : 1;
+      let end = start;
+      for (let i = 0; i < selected.length; i++) end += cur.text.startsWith('\r\n', end) ? 2 : 1;
+      scope = cur.text.slice(start, end);
+    }
     let count = 0;
-    for (let i = cur.text.indexOf(o); i !== -1; i = cur.text.indexOf(o, i + 1)) count++;
+    for (let i = scope.indexOf(o); i !== -1; i = scope.indexOf(o, i + 1)) count++;
     if (count !== 1) return text(`Error: oldText occurs ${count} times in ${p}; it must occur exactly once. Make it longer so it is unique.`);
-    const idx = cur.text.indexOf(o);
-    store(p, cur.text.slice(0, idx) + n + cur.text.slice(idx + o.length), cur.target);
+    const idx = start + scope.indexOf(o);
+    const failure = await store(p, cur.text.slice(0, idx) + n + cur.text.slice(idx + o.length), cur);
+    if (failure) return failure;
     advanceLock(getLock(), oldText, newText);
     const c = changedSpan(oldText, newText);
     const note = c ? `. It changed existing text (not a pure insertion):\nremoved:\n${c.removed}\nput in its place:\n${c.added || '(nothing)'}` : '';
@@ -156,12 +190,15 @@ export function folderTools({ folder, guard, buffers, onEdit = () => {}, getLock
     label: 'Run command',
     description: `Run a shell command with the folder as working directory. Returns stdout, stderr and exit code in full. Default timeout ${DEFAULT_TIMEOUT_MS / 1000} s.`,
     parameters: Type.Object({ command: Type.String(), timeoutMs: Type.Optional(Type.Number()) }),
-    async execute(_id, { command, timeoutMs }) {
-      const b = await blocked('bash', { command });
-      if (b) return text(b);
+    async execute(_id, { command, timeoutMs }, plan = null) {
+      if (!plan) {
+        const b = await blocked('bash', { command });
+        if (b) return text(b);
+      }
+      const [program, ...args] = plan || ['/bin/bash', '-c', command];
       const limit = timeoutMs ?? DEFAULT_TIMEOUT_MS;
       return new Promise((resolve) => {
-        const child = spawn('/bin/bash', ['-c', command], { cwd: folder, detached: true });
+        const child = spawn(program, args, { cwd: folder, detached: true });
         if (processes && child.pid) processes.add(child.pid);
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');

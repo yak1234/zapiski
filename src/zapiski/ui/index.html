@@ -4,7 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zapiski</title>
+<link rel="stylesheet" href="/ui/appearance.css">
 <link rel="stylesheet" href="/ui/app.css">
+<link rel="stylesheet" href="/ui/nlp.css">
 </head>
 <body>
 <header class="top">
@@ -14,37 +16,130 @@
   </div>
   <nav class="views" aria-label="Views">
     <button data-view="reader" class="on">Reader</button>
+    <button data-write hidden title="Return to writing (⌘O to choose a folder)">Write</button>
     <button data-view="search">Search</button>
+    <button data-view="nlp">NLP</button>
     <button data-view="collections">Collections</button>
   </nav>
   <span class="grow"></span>
   <span id="health" class="health" title="Index health"></span>
+  <button class="btn small" id="pi-settings" hidden title="Settings (⌘,)">Settings</button>
 </header>
 
 <div class="body">
   <aside class="side" aria-label="Library">
-    <div class="label">COLLECTIONS</div>
-    <div id="col-list"></div>
-    <button class="linkish" id="side-add">+ Add folder</button>
-    <div class="label">DOCUMENTS</div>
-    <input id="doc-filter" class="field small" placeholder="Filter documents" aria-label="Filter documents">
-    <div id="doc-list" class="doc-list"></div>
+    <div class="source-list">
+      <div class="label">LITERATURE</div>
+      <div id="col-list"></div>
+      <button class="linkish" data-consensus>+ Import from Consensus</button>
+      <button class="linkish" data-readwise>+ Import from Readwise</button>
+      <button class="linkish" id="side-add">+ Add folder</button>
+      <div class="label">CORPORA</div>
+      <div id="corpus-list"></div>
+      <button class="linkish" id="connect">+ Connect LanceDB</button>
+    </div>
+    <div id="literature-list">
+      <input id="doc-filter" class="field small" placeholder="Filter documents" aria-label="Filter documents">
+      <div id="doc-list" class="doc-list"></div>
+    </div>
+      <div class="archive" hidden>
+        <form id="press-form">
+          <select name="newspaper" data-paper class="field" aria-label="Newspaper"></select>
+          <div class="row" data-paper>
+            <select name="language" class="field small" aria-label="Language">
+              <option value="">All languages</option><option value="ar">Arabic</option><option value="fr">French</option>
+            </select>
+            <input class="field small" name="from" type="number" min="1000" max="2100" placeholder="From" aria-label="From year">
+            <input class="field small" name="to" type="number" min="1000" max="2100" placeholder="To" aria-label="To year">
+          </div>
+          <input name="q" class="field" type="search" dir="auto" placeholder="Search this corpus…" aria-label="Search this corpus">
+          <label data-paper class="small muted"><input type="checkbox" name="include_rejected"> Include records flagged for mixed text</label>
+          <div class="row"><button class="btn dark">Search corpus</button>
+            <button class="btn" type="button" id="analyze-corpus" disabled>Open in NLP</button></div>
+        </form>
+        <div id="press-count" role="status"></div>
+        <div id="press-list" class="doc-list"></div>
+        <div class="row"><button class="btn small" id="older">Previous 40</button><button class="btn small" id="newer">Next 40</button></div>
+      </div>
   </aside>
 
   <main>
     <!-- Reader -->
     <section id="view-reader" class="view on">
       <div class="toolbar">
-        <span id="r-loc" class="strong">No document open</span>
-        <span id="r-docid" class="mono muted"></span>
+        <select class="field small" id="contents" aria-label="Table of contents"></select>
+        <span id="r-loc" class="muted"></span>
         <span class="grow"></span>
-        <span id="r-cite" class="muted"></span>
+        <button id="source-lines" class="btn small" aria-pressed="false">Source lines</button>
+        <div class="reading-tools"></div>
         <button id="r-copy" class="btn small" disabled>Copy reference</button>
       </div>
       <div class="paper-wrap" id="r-wrap">
         <article id="r-paper" class="paper">
-          <p class="muted">Pick a document on the left, or search and open a result.</p>
+          <div class="welcome">
+            <h1>Read your sources</h1>
+            <p>Choose a document or corpus from the sidebar, or search across your library.</p>
+            <button id="find-doc" class="btn">Search all sources</button>
+            <button class="btn" data-consensus>Import from Consensus</button>
+            <button class="btn" data-readwise>Import from Readwise</button>
+            <section data-desktop hidden>
+              <h2>Start writing</h2>
+              <p>Choose or create a folder to work on LaTeX, Markdown or Word documents in Write.</p>
+              <button class="btn dark" data-write>Open writing folder…</button>
+            </section>
+          </div>
         </article>
+      </div>
+    </section>
+
+    <section id="view-press" class="view">
+      <div class="story">
+        <div class="toolbar">
+          <button class="btn small" id="prev-article">← Previous</button>
+          <button class="btn small" id="next-article">Next →</button>
+          <span class="grow"></span>
+          <div class="reading-tools"></div>
+          <button class="btn small" id="press-copy" disabled>Copy reference</button>
+        </div>
+        <div class="paper-wrap" id="press-wrap"><article class="paper" id="article"></article></div>
+      </div>
+    </section>
+
+    <section id="view-nlp" class="view">
+      <aside class="analysis-controls">
+        <h2>Topic modeling</h2>
+        <label>Source<select id="n-source" class="field"><option value="">Choose a source…</option></select></label>
+        <div id="n-options" hidden>
+          <div id="n-selection">
+            <form id="n-filters">
+              <div id="n-press">
+                <select class="field" name="newspaper" aria-label="Publication"></select>
+                <div class="row"><input class="field" type="number" name="from" placeholder="From year" aria-label="From year">
+                  <input class="field" type="number" name="to" placeholder="To year" aria-label="To year"></div>
+                <select class="field" name="language" aria-label="Article language">
+                  <option value="">French and Arabic separately</option><option value="fr">French</option><option value="ar">Arabic</option>
+                </select>
+              </div>
+              <div class="row"><input class="field" name="q" type="search" dir="auto" aria-label="Filter" placeholder="Keyword">
+                <button class="btn">Filter</button></div>
+            </form>
+            <label class="n-check"><input type="checkbox" id="n-all"><span id="n-all-label">Select all matches</span></label>
+            <div id="n-list"></div>
+            <div class="row" id="n-pages"><button id="n-prev" class="btn small">Previous</button><button id="n-next" class="btn small">Next</button></div>
+          </div>
+          <div class="muted" id="n-info"></div>
+          <label id="n-lang">Text language<select class="field"><option value="en">English</option><option value="fr">French</option><option value="ar">Arabic</option></select></label>
+          <label id="n-small-label" class="n-check"><input type="checkbox" id="n-small">Small selection settings</label>
+          <div class="muted small" id="n-small-help">Uses smaller clusters and allows rarer terms. Requires at least eight passages or articles per language.</div>
+          <button id="n-preview" class="btn">Preview text</button>
+          <button id="n-saved" class="btn">View saved paper results</button>
+          <button id="n-run" class="btn dark">Run BERTopic</button>
+          <button id="n-cancel" class="btn" hidden>Cancel analysis</button>
+        </div>
+      </aside>
+      <div class="analysis-main">
+        <div id="n-status" role="status"></div>
+        <div id="n-results"></div>
       </div>
     </section>
 
@@ -52,11 +147,19 @@
     <section id="view-search" class="view">
       <div class="search-grid">
         <form id="s-form" class="qform" autocomplete="off">
+          <label>Search in
+            <select id="scope" class="field"><option value="all">All sources</option><option value="literature">Literature</option></select>
+          </label>
+          <label>Search documents
+            <input type="search" id="s-query" class="field" placeholder="Enter words or a question"></label>
+          <span class="muted small" id="scope-note">Keyword search across literature and connected corpora.</span>
           <div class="seg" role="tablist" aria-label="Search mode">
             <button type="button" role="tab" data-mode="keyword">Keyword</button>
             <button type="button" role="tab" data-mode="meaning">Meaning</button>
-            <button type="button" role="tab" data-mode="hybrid" class="on">Hybrid + rerank</button>
+            <button type="button" role="tab" data-mode="hybrid" class="on">Combined</button>
           </div>
+          <button class="btn dark" type="submit">Search</button>
+          <details class="options"><summary>Advanced search</summary>
           <label>Intent <span class="muted">what you want, and what to avoid</span>
             <textarea id="s-intent" rows="2" class="field"></textarea></label>
           <label>Keywords <span class="mono muted">lex</span>
@@ -79,12 +182,12 @@
             <label>Max per document <input id="s-perdoc" class="field" type="number" min="1" placeholder="No limit"></label>
             <label>Min score <input id="s-min" class="field" type="number" step="0.05" min="0" max="1" placeholder="0"></label>
           </div>
-          <button class="btn dark" type="submit">Search</button>
           <div class="cli">
             <div class="strong">Same search in the terminal</div>
             <code id="s-cli" class="mono"></code>
             <button type="button" class="linkish" id="s-copy-cli">Copy</button>
           </div>
+          </details>
         </form>
         <div class="results">
           <div id="s-meta" class="muted"></div>
@@ -97,6 +200,11 @@
     <section id="view-collections" class="view">
       <div class="col-grid">
         <div class="col-main">
+          <section class="card" id="connections">
+            <h2>Connected corpora</h2>
+            <div id="connected"></div>
+            <button class="btn" id="connect-more">Connect LanceDB</button>
+          </section>
           <div id="c-cards"></div>
           <section class="card">
             <h2>Indexing</h2>
@@ -108,7 +216,8 @@
           </section>
         </div>
         <section class="card add" id="c-add">
-          <h2>Add a folder</h2>
+          <h2>Add a folder to the library</h2>
+          <p class="muted">Index Markdown files for reading and search.</p>
           <form id="a-form" autocomplete="off">
             <label>Folder
               <span class="row"><input id="a-path" class="field mono" placeholder="Choose or paste a folder path" required><button type="button" class="btn" id="a-pick">Choose…</button></span>
@@ -129,10 +238,60 @@
     </section>
   </main>
 </div>
+<dialog id="consensus" aria-labelledby="con-title">
+  <div class="row"><h2 id="con-title">Import from Consensus</h2><span class="grow"></span>
+    <button class="btn small" id="con-close">Close</button></div>
+  <form id="con-form">
+    <div class="row">
+      <select class="field" id="con-mode" aria-label="Find papers by">
+        <option value="search">Search papers</option><option value="saved">Saved collections</option><option value="doi">DOI</option>
+      </select>
+      <input class="field" type="search" id="con-query" aria-label="Title, question or DOI" placeholder="Title or research question" maxlength="1000" required>
+      <select class="field" id="con-folder" aria-label="Consensus collection" hidden></select>
+      <button id="con-go" class="btn">Search</button>
+    </div>
+  </form>
+  <div id="con-status" role="status"></div>
+  <div id="con-results"></div>
+  <div id="con-pages" class="row" hidden><button id="con-prev" class="btn small">Previous</button>
+    <span id="con-page"></span><button id="con-next" class="btn small">Next</button></div>
+  <footer>
+    <p class="muted small">Full text requires a paid Consensus plan and an accessible open copy. Searches and downloads use plan credits. Select up to three papers per import.</p>
+    <div class="row"><label for="con-target">Save in</label><select id="con-target" class="field"></select>
+      <button class="btn dark" id="con-import" disabled>Import full text</button></div>
+    <div id="con-path" class="muted small"></div>
+    <button id="con-add" class="linkish" hidden>+ Add a literature folder</button>
+  </footer>
+</dialog>
+
+<dialog id="connection" aria-labelledby="connection-title">
+  <form id="connect-form">
+    <h2 id="connection-title">Connect LanceDB</h2>
+    <div class="muted">Choose the database folder that contains your .lance tables. Zapiski reads the files in place.</div>
+    <label>Database folder
+      <span class="row"><input class="field" name="path" required placeholder="Folder path"><button class="btn" id="choose-db" type="button">Choose…</button></span>
+    </label>
+    <div id="mapping" hidden>
+      <label>Table<select class="field" name="table"></select></label>
+      <label>Display name<input name="name" class="field"></label>
+      <label>Document text<select class="field" name="text" required></select></label>
+      <div class="row">
+        <label>Title<select class="field" name="title"></select></label>
+        <label>Unique ID<select class="field" name="id"></select></label>
+      </div>
+    </div>
+    <span class="msg bad" role="alert"></span>
+    <div class="row"><button type="button" class="btn" id="cancel-connect">Cancel</button>
+      <button class="btn dark" id="save-connect">Show tables</button></div>
+  </form>
+</dialog>
 <div id="drop" class="drop" hidden>Drop the folder to add it as a collection</div>
 <script src="/ui/vendor/markdown-it.min.js"></script>
 <script src="/ui/vendor/markdown-it-footnote.min.js"></script>
 <script src="/ui/reader.js"></script>
+<script src="/ui/corpora.js"></script>
+<script src="/ui/nlp.js"></script>
+<script src="/ui/consensus.js"></script>
 <script src="/ui/app.js"></script>
 </body>
 </html>

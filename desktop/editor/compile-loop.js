@@ -26,6 +26,7 @@ export function createCompileLoop({ target = null, compile, buffers, idleMs = ID
 
   const loop = {
     idleMs,
+    cancelIdle() { clearTimeout(timer); timer = null; },
     state: 'idle',
     last: null,
     lastGood: null,

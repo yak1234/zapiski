@@ -9,6 +9,7 @@ Indexing (update / embed) runs as one background job at a time, with progress th
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import traceback
@@ -23,12 +24,14 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__
+from . import __version__, consensus, model_settings, nlp, readwise
 from .bibtex import MetadataMissing, bibtex_for
 from .config import CollectionConfig, ZapiskiConfig, load_config, save_config
 from .daemon import DaemonError, LlamaDaemonManager
 from .indexer import embed_missing, sync_all
 from .metadata import DISPLAY_COLUMNS, display_label, meta_dict
+from .newspapers import newspapers
+from .corpora import endpoint as corpora
 from .query_parser import parse_structured_query
 from .search import SearchFilters, SearchHit, get_document_passage, search_bm25, search_hybrid, search_vector
 from .store import Store
@@ -172,6 +175,20 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
     def current_cfg() -> ZapiskiConfig:
         return load_config() if fixed_cfg is None else _reload(fixed_cfg)
 
+    async def analysis(request: Request) -> JSONResponse:
+        from starlette.concurrency import run_in_threadpool
+
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            return _err(400, "Expected JSON.")
+        try:
+            body = await request.json()
+            store = stores.get(current_cfg()) if body.get("source") == "literature" else None
+            plan = await run_in_threadpool(nlp.prepare, body, store)
+            result = await nlp.run(request, plan)
+            return JSONResponse(result, status_code=400 if "error" in result else 200)
+        except (LookupError, ValueError, AttributeError, TypeError, RuntimeError, OSError) as exc:
+            return _err(400, str(exc))
+
     async def status(request: Request) -> JSONResponse:
         cfg = current_cfg()
         store = stores.get(cfg)
@@ -288,8 +305,12 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
         intent = (body.get("intent") or "").strip() or None
         if not (query or lex or vec or hyde):
             return _err(400, "Type something to search for.")
+        docid = body.get("docid")
+        if docid is not None and (not isinstance(docid, str) or not re.fullmatch(r"#[0-9a-f]{6}", docid)):
+            return _err(400, "Choose a valid literature document.")
         kinds = body.get("kinds")
         filters = SearchFilters(
+            doc_filter=docid,
             collections=body.get("collections") or None,
             include_kinds=set(kinds) if kinds is not None else None,
             per_doc=body.get("per_doc") or None,
@@ -328,6 +349,22 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
         if res is None:
             return _err(404, f"No document matches {ref}")
         return JSONResponse(asdict(res))
+
+    async def citation_sources(request: Request) -> JSONResponse:
+        # Preserve duplicate keys so the editor never silently picks a different edition.
+        fields = ["docid", "citekey", "title", "meta_title", "meta_creators", "meta_year",
+                  "meta_container", "meta_doi", "meta_arxiv"]
+        sources = []
+        for row in stores.get(current_cfg()).documents(columns=fields):
+            key = row["citekey"]
+            if not key:
+                try:
+                    key, _ = bibtex_for(row)
+                except MetadataMissing:
+                    continue
+            sources.append(dict(key=key, docid=row["docid"], title=row["meta_title"] or row["title"],
+                                year=row["meta_year"]))
+        return JSONResponse(sources)
 
     async def chats(request: Request) -> JSONResponse:
         folder = request.query_params.get("folder", "")
@@ -380,6 +417,27 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
             return _err(422, str(exc))
         return JSONResponse({"key": key, "bibtex": text})
 
+    async def citation(request: Request) -> JSONResponse:
+        import httpx
+        from starlette.concurrency import run_in_threadpool
+        from .citations import format_citation
+
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("source"), str):
+            return _err(400, "Expected a source identifier.")
+        ref = body["source"].strip()
+        row = None
+        if ref.startswith("#"):
+            row = stores.get(current_cfg()).find_document(ref)
+            if row is None:
+                return _err(404, f"No document matches {ref}")
+        elif ref.startswith("@") != ("entry" in body):
+            return _err(400, "Supply a project entry with its @key.")
+        try:
+            return JSONResponse(await run_in_threadpool(format_citation, body, row))
+        except (ValueError, MetadataMissing, httpx.HTTPError) as exc:
+            return _err(422, str(exc))
+
     async def jobs(request: Request) -> JSONResponse:
         body = await request.json()
         action = body.get("action")
@@ -401,13 +459,22 @@ def build_app(cfg: ZapiskiConfig | None = None) -> Starlette:
     routes = [
         Route("/", index),
         Route("/api/status", status),
+        Route("/api/editor/models", model_settings.make_endpoint(current_cfg, runner, stores), methods=["GET", "POST"]),
+        Route("/api/consensus", consensus.make_endpoint(current_cfg, stores, runner), methods=["POST"]),
+        Route("/api/readwise", readwise.make_endpoint(current_cfg, stores, runner), methods=["POST"]),
+        Route("/api/nlp", analysis, methods=["POST"]),
         Route("/api/collections", collections, methods=["GET", "POST"]),
         Route("/api/collections/{name}/documents", documents),
         Route("/api/search", search, methods=["POST"]),
         Route("/api/document", document),
+        Route("/api/editor/citation-sources", citation_sources),
+        Route("/api/newspapers", newspapers),
+        Route("/api/corpora", corpora, methods=["GET", "POST"]),
+        Route("/api/corpora/{key}", corpora),
         Route("/api/editor/chats", chats),
         Route("/api/editor/chats/{chat_id}", chat, methods=["GET", "PUT", "DELETE"]),
         Route("/api/bibtex", bibtex),
+        Route("/api/citation", citation, methods=["POST"]),
         Route("/api/jobs", jobs, methods=["POST"]),
         Route("/api/jobs/{id}", job),
         Mount("/ui", StaticFiles(directory=UI_DIR), name="ui"),

@@ -36,9 +36,13 @@ before(async () => {
         res.end(JSON.stringify({ ok: true }));
         return;
       }
+      if (req.url === '/api/corpora/press?q=Alger&summary=1') {
+        res.end(JSON.stringify({ matches: 12, records: 90 }));
+        return;
+      }
       if (req.method === 'GET' && req.url.startsWith('/api/document?')) {
         res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ docid: '#d1', file: 'press.md', label: 'Press', line_start: 1, line_end: 1, total_lines: 1, text: 'The press law of 1881 was liberal for its time.' }));
+        res.end(JSON.stringify({ docid: '#d1', citekey: 'asseraf2019', title: 'Electric News', file: 'press.md', label: 'Press', line_start: 1, line_end: 1, total_lines: 1, text: 'The press law of 1881 was liberal for its time.' }));
         return;
       }
       res.statusCode = 404;
@@ -63,11 +67,11 @@ function fauxModels() {
   return { faux, models };
 }
 
-async function host(folder, { mode = 'editor', judge, faux: given, checkpoints } = {}) {
+async function host(folder, { mode = 'editor', judge, faux: given, checkpoints, reviewEdit } = {}) {
   const f = given ?? fauxModels();
   const events = [];
   const h = await createAgentHost({
-    folder, mode, model: 'scripted', baseUrl, ui: { openFile: async () => {} },
+    folder, mode, model: 'scripted', baseUrl, ui: { openFile: async () => {}, reviewEdit },
     onEvent: (e) => events.push(e),
     models: f.models, provider: f.faux.provider.id,
     judge: judge ?? (async () => '{"allow": true, "reason": "fine"}'),
@@ -375,7 +379,8 @@ test('an edit citing a key missing from the .bib files carries a citeWarning', a
   await h.send('chat-c', { text: 'cite', context: ctx() });
   const edit = events.find((e) => e.type === 'edit');
   assert.match(edit.citeWarning, /nobody1900/);
-  assert.doesNotMatch(edit.citeWarning, /asseraf2019/);
+  assert.doesNotMatch(edit.citeWarning.split('\n')[0], /asseraf2019/);
+  assert.match(edit.citeWarning, /Unverified source.*asseraf2019/);
   assert.match(events.find((e) => e.type === 'tool_end').output, /Unknown cite keys .*nobody1900/);
   await h.dispose();
 });
@@ -853,4 +858,132 @@ test('undo of an undo: undoEdit, undoTurn and a buffer edit come back with undoU
   assert.equal(buffers.get('sec.tex'), 'Buffer agent\n');
   await assert.rejects(h.undoUndo('chat-redo', 'u-nothing'), /no undo u-nothing/);
   await h.dispose();
+});
+
+test('research tools honor the source of each message in a shared chat', async () => {
+  const { h, events, faux } = await host(makeFolder());
+  try {
+    for (const corpus of [{ key: 'press', name: 'Corpus Presse' }, null]) {
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall('corpus_summary', { q: 'Alger' })], { stopReason: 'toolUse' }),
+        fauxAssistantMessage([fauxToolCall('get', { ref: '#d1' })], { stopReason: 'toolUse' }),
+        fauxAssistantMessage('ok'),
+      ]);
+      await h.send('scope', { text: 'research', context: { ...ctx(), corpus } });
+      const [summary, doc] = events.filter(e => e.type === 'tool_end').slice(-2);
+      assert.match(summary.output, corpus ? /"matches":12/ : /Choose a corpus/);
+      assert.match(doc.output, corpus ? /separate corpus/ : /press law/);
+    }
+  } finally { await h.dispose(); }
+});
+
+test('Pi updates an existing conversation at the next turn boundary', async () => {
+  const faux = fauxProvider({ models: [{ id: 'first' }, { id: 'second' }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let prefs = { model: 'first', instructions: 'Test marker ALPHA' };
+  const h = await createAgentHost({ folder: makeFolder(), model: prefs.model, getPreferences: () => prefs,
+    baseUrl, provider: faux.provider.id, models });
+  try {
+    const prompts = [];
+    faux.setResponses([1, 2].map(() => request => {
+      prompts.push(JSON.stringify(request));
+      return fauxAssistantMessage('ok');
+    }));
+    await h.send('settings', { text: 'First' });
+    prefs = { model: 'second', instructions: 'Test marker BETA', thinkingLevel: 'off' };
+    await h.send('settings', { text: 'Second' });
+    assert.equal(h.model, 'second');
+    assert.ok(prompts[0].includes('Test marker ALPHA'));
+    assert.ok(prompts[1].includes('Test marker BETA'));
+  } finally { await h.dispose(); }
+});
+
+test('Ask blocks edits and commands, Agent waits for review, rejected edits stay out of undo history', async () => {
+  const folder = makeFolder();
+  const file = path.join(folder, 'main.tex');
+  const original = fs.readFileSync(file, 'utf8');
+  const proposals = [];
+  const { h, events, faux } = await host(folder, { reviewEdit: async change => {
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    proposals.push(change);
+    return proposals.length === 2;
+  } });
+  const edit = () => fauxToolCall('edit', { path:'main.tex', oldText:'Hello', newText:'Good morning' });
+  const command = () => fauxToolCall('bash', { command:'touch unwanted' });
+  const run = async (agentMode, call) => {
+    faux.setResponses([fauxAssistantMessage([call], {stopReason:'toolUse'}), fauxAssistantMessage('Done.')]);
+    return h.send('test', { text:'Update greeting', context:ctx({agentMode}) });
+  };
+  try {
+    await run('ask',edit());
+    await run('ask',command());
+    await run('agent',command());
+    assert.equal(proposals.length, 0);
+    assert.equal(fs.existsSync(path.join(folder,'unwanted')),false);
+    await run('agent', edit());
+    assert.equal(proposals.length,1);
+    assert.match(proposals[0].patch,/^-Hello$/m);
+    assert.match(proposals[0].patch,/^\+Good morning$/m);
+    assert.equal(fs.readFileSync(file,'utf8'), original);
+    assert.equal(events.filter(e=>e.type==='edit').length,0);
+    const accepted = await run('agent',edit());
+    assert.equal(proposals.length,2);
+    assert.equal(fs.readFileSync(file,'utf8'), original.replace('Hello','Good morning'));
+    await h.undoTurn('test',accepted.turnId);
+    assert.equal(fs.readFileSync(file,'utf8'),original);
+    await run('auto',edit());
+    assert.equal(proposals.length,2);
+    assert.match(fs.readFileSync(file,'utf8'),/Good morning/);
+  } finally { await h.dispose(); }
+});
+
+test('Ask and reviewed Agent can query a RepoWise wiki without opening a shell', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const folder = makeFolder();
+  fs.mkdirSync(path.join(folder,'.repowise'));
+  const file = '.repowise/wiki.db';
+  const db = new DatabaseSync(path.join(folder,file));
+  db.exec("CREATE TABLE wiki_pages(title TEXT); INSERT INTO wiki_pages VALUES('Overview')");
+  db.close();
+  const {h,events,faux} = await host(folder,{reviewEdit:async () => assert.fail('Unexpected edit')});
+  try {
+    for (const agentMode of ['ask','agent']) {
+      const call = fauxToolCall('sqlite_query',{path:file,sql:'SELECT title FROM wiki_pages'});
+      faux.setResponses([fauxAssistantMessage([call],{stopReason:'toolUse'}),fauxAssistantMessage('Done.')]);
+      await h.send('repo',{text:'Query the wiki',context:ctx({agentMode})});
+      const output = events.filter(e=>e.type==='tool_end' && e.name==='sqlite_query').at(-1);
+      assert.equal(output.output,'[{"title":"Overview"}]');
+    }
+    assert.equal(events.filter(e=>e.type==='tool_end' && e.name==='sqlite_query').length,2);
+  } finally { await h.dispose(); }
+});
+
+test('shell permissions follow project settings in an existing chat and keep Ask and selections restricted', async () => {
+  const faux = fauxProvider({models:[{id:'first'}]});
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const prefs = {model:'first'};
+  const events = [];
+  const h = await createAgentHost({folder:makeFolder(),model:'first',getPreferences:()=>prefs,
+    baseUrl, provider:faux.provider.id, models, onEvent:e=>events.push(e),
+    judge:async ()=>'{"allow":false,"reason":"guard active"}'});
+  async function run(agentMode, command, extra={}) {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall('bash',{command})],{stopReason:'toolUse'}),fauxAssistantMessage('Done')]);
+    await h.send('rules',{text:'Check the shell',context:ctx({agentMode,...extra})});
+    return events.filter(e=>e.type==='tool_end').at(-1).output;
+  }
+  try {
+    assert.match(await run('auto','echo test'),/guard active/);
+    prefs.shellAccess = {mode:'list',rules:['echo *']};
+    assert.match(await run('agent','echo listed'),/stdout:\nlisted/);
+    assert.match(await run('auto','pwd'),/outside the list/);
+    assert.match(await run('agent','echo hi; pwd'),/operators/);
+    prefs.shellAccess = {mode:'full',rules:[]};
+    assert.match(await run('agent','echo hello | tr a-z A-Z'),/HELLO/);
+    assert.match(await run('ask','echo unrestricted'),/read-only/);
+    assert.match(await run('agent','echo unrestricted',{selection:'Hello',selectionStart:0,selectionLines:[1,1]}),/highlighted/);
+    prefs.shellAccess = {mode:'off',rules:[]};
+    assert.match(await run('auto','pwd'),/access is off/);
+  } finally { await h.dispose(); }
 });

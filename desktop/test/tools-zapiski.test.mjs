@@ -86,7 +86,7 @@ test('server errors are shown verbatim', async () => {
   assert.match((await dead.execute('i', {})).content[0].text, /^Error/);
 });
 
-function editorSetup({ files, lock = null, bibs = { 'refs.bib': '@book{smith2020,\n title={A book},\n year={2020}\n}\n' } } = {}) {
+function editorSetup({ files, getDocument, lock = null, bibs = { 'refs.bib': '@book{smith2020,\n title={A book},\n year={2020}\n}\n' } } = {}) {
   const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-ed-')));
   for (const [n, c] of Object.entries({ ...bibs, ...files })) fs.writeFileSync(path.join(folder, n), c);
   const opened = [];
@@ -94,7 +94,7 @@ function editorSetup({ files, lock = null, bibs = { 'refs.bib': '@book{smith2020
   const ft = folderTools({ folder, guard: { check: async () => ({ allow: true, reason: 'ok' }) }, contextChars: 1e6,
     buffers: { get: (p) => buffers.get(p), set: (p, t) => buffers.set(p, t) }, getLock: () => lock });
   const compiler = { compile: async (a) => ({ ok: false, cancelled: false, problems: [{ severity: 'error', file: 'main.tex', line: 3, message: 'Undefined control sequence' }], log: 'LOGTEXT', ms: 12, args: a }) };
-  const tools = editorTools({ folder, compiler, ui: { openFile: (a) => opened.push(a) }, baseUrl,
+  const tools = editorTools({ getDocument, folder, compiler, ui: { openFile: (a) => opened.push(a) }, baseUrl,
     getCompileArgs: () => ({ main: 'main.tex', engine: 'xelatex', buffers: {} }), applyEdit: ft.applyEdit });
   return { folder, opened, t: Object.fromEntries(tools.map((x) => [x.name, x])), read: (n) => fs.readFileSync(path.join(folder, n), 'utf8') };
 }
@@ -191,4 +191,52 @@ test('insert_quote escapes LaTeX specials in .tex after verifying the raw text',
   const { t, read } = editorSetup({ files: { 'main.tex': 'Anchor sentence.' } });
   await t.insert_quote.execute('i', quoteArgs({ quoteText: 'A 50% share & more_stuff.' }));
   assert.equal(read('main.tex'), 'Anchor sentence. \\enquote{A 50\\% share \\& more\\_stuff.}\\parencite{smith2020}');
+});
+
+test('a real passage cannot be inserted under an unrelated, duplicate or reassigned bibliography key', async () => {
+  for (const [key, bib, reason] of [
+    ['other', '@book{other, title={Other}}', /belongs to smith2020/],
+    ['smith2020', '@book{smith2020, title={Other}}', /metadata/],
+    ['smith2020', '@book{smith2020, title={A book}}\n@book{smith2020, title={Other}}', /duplicate/],
+  ]) {
+    const { t, read } = editorSetup({ files: { 'main.tex': 'Anchor sentence.' }, bibs: { 'refs.bib': bib } });
+    const r = await t.insert_quote.execute('i', quoteArgs({ citeKey: key }));
+    assert.match(r.content[0].text, reason);
+    assert.equal(read('main.tex'), 'Anchor sentence.');
+  }
+});
+
+test('document pin limits retrieval, evidence and BibTeX to the chosen source', async () => {
+  const doc = { docid: '#abc123', collection: 'lit', label: 'A book' };
+  const tools = Object.fromEntries(zapiskiTools({ baseUrl, getDocument: () => doc }).map(t => [t.name, t]));
+  requests.length = 0;
+  const r = await tools.search.execute('i', { query: 'colonial', collections: ['other'] });
+  assert.equal(requests[0].body.docid, doc.docid);
+  assert.deepEqual(requests[0].body.collections, ['lit']);
+  assert.equal(r.details.evidence[0].text, PASSAGE.text);
+  for (const tool of [tools.get, tools.multi_get, tools.bibtex_for]) {
+    const res = await tool.execute('i', { ref: '#abcdef', refs: ['#abcdef'] });
+    assert.match(res.content[0].text, /limited to #abc123/);
+  }
+  assert.equal(requests.length, 2);
+  doc.docid = '#aaaaaa';
+  const wrong = await tools.search.execute('i', { query: 'colonial' });
+  assert.match(wrong.content[0].text, /limited to #aaaaaa/);
+  assert.equal(wrong.details.evidence, undefined);
+});
+
+test('a matching quotation from a different document cannot be inserted while pinned', async () => {
+  const original = 'Intro. Anchor sentence. End.';
+  const { t, read } = editorSetup({ files: { 'main.tex': original }, getDocument: () => ({ docid: '#999999' }) });
+  const result = await t.insert_quote.execute('i', quoteArgs());
+  assert.match(result.content[0].text, /Nothing inserted: use the selected document/);
+  assert.equal(read('main.tex'), original);
+});
+
+test('retrieval preferences are used when the agent omits mode and limit', async () => {
+  const getPreferences = () => ({ searchMode:'meaning', searchLimit:6, rerank:false });
+  const search = zapiskiTools({baseUrl, getPreferences}).find(t => t.name === 'search');
+  requests.length = 0;
+  await search.execute('id', {query:'colonial'});
+  assert.deepEqual(requests[0].body, {query:'colonial', mode:'meaning', limit:6, rerank:false});
 });

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import time
 from pathlib import Path
 
@@ -277,3 +278,119 @@ def test_desktop_opens_only_web_links_outside():
 def test_reader_asks_for_the_whole_document():
     app = (Path(__file__).resolve().parent.parent / "src/zapiski/ui/app.js").read_text()
     assert "&full=1" in app
+
+
+def test_newspaper_filters_and_article_lookup(client, monkeypatch):
+    from zapiski import newspapers
+
+    queries = []
+    def fake_select(sql):
+        queries.append(sql)
+        return [{"id": "paper:1", "total": 1, "text": "خبر"}]
+
+    monkeypatch.setattr(newspapers, "select", fake_select)
+    params = {"q": "L'Écho", "language": "ar", "from": 1930, "to": 1940, "offset": 40}
+    page = client.get("/api/newspapers", params=params).json()
+    assert page["total"] == 1 and "al_umma" in page["papers"]
+    assert "status = 'retained'" in queries[0] and "OFFSET 40" in queries[0]
+    assert "issue_year >= 1930" in queries[0] and "issue_year <= 1940" in queries[0]
+    assert newspapers.literal("L'Écho") in queries[0]
+    assert client.get("/api/newspapers", params={"id": "paper:1"}).json()["text"] == "خبر"
+    assert newspapers.literal("paper:1") in queries[-1]
+    assert client.get("/api/newspapers?from=oops").status_code == 400
+
+
+def test_missing_newspapers_does_not_block_literature(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("ZAPISKI_PRESS_PATH", str(tmp_path))
+    assert client.get("/api/newspapers").status_code == 503
+    assert client.get("/api/collections").status_code == 200
+
+
+def test_connect_lance_table_and_read_by_source(client, tmp_path, monkeypatch):
+    from zapiski import corpora
+    import lancedb
+
+    path = tmp_path / "letters.lancedb"
+    lancedb.connect(path).create_table("letters", data=[
+        {"number": 7, "name": "Alger", "body": "Été à Alger"},
+        {"number": 8, "name": "Rabat", "body": "الرباط"},
+    ])
+    monkeypatch.setenv("ZAPISKI_PRESS_PATH", str(tmp_path / "absent"))
+    body = {"path": str(path), "table": "letters", "text": "body", "title": "name", "id": "number"}
+    try:
+        schema = corpora.inspect_folder(str(path))[1]
+    except (RuntimeError, subprocess.CalledProcessError):
+        pytest.skip("requires DuckDB CLI with Lance")
+    assert schema["letters"]["body"] == "VARCHAR"
+    api = "/api/corpora"
+    assert client.post(api, json={**body, "text": "invalid"}).status_code == 400
+    key = client.post(api, json=body).json()["key"]
+    assert client.get(api).json()[0]["count"] == 2
+    url = f"{api}/{key}"
+    assert client.get(url, params={"summary": 1, "q": "ete"}).json() == {"records": 2, "matches": 1}
+    assert client.get(url, params={"summary": 1, "group": "year"}).status_code == 400
+    result = client.get(url, params={"q": "ete"}).json()
+    assert result["items"][0]["id"] == "7"
+    assert client.get(url, params={"id": "8"}).json()["text"] == "الرباط"
+    client.post(api, json={**body, "id": ""}).raise_for_status()
+    auto_id = client.get(url, params={"q": "الرباط"}).json()["items"][0]["id"]
+    assert client.get(url, params={"id": auto_id}).json()["title"] == "Rabat"
+    client.post(api, json={"remove": key}).raise_for_status()
+    assert client.get(api).json() == []
+    assert (path / "letters.lance").exists()
+
+
+def test_press_summary_uses_same_filtered_population(client, tmp_path, monkeypatch):
+    import datetime
+    import lancedb
+
+    path = tmp_path / "press.lancedb"
+    monkeypatch.setenv("ZAPISKI_PRESS_PATH", str(path))
+    base = dict(newspaper="echo_alger", language="fr", issue_date=datetime.date(1935, 3, 5),
+                issue_year=1935, title="Journal", text="Algérie", status="retained")
+    lancedb.connect(path).create_table("articles", data=[
+        base, dict(base, text="France"), dict(base, language="ar"), dict(base, status="rejected"),
+        dict(base, newspaper="figaro"), dict(base, issue_date=datetime.date(1935, 3, 6))])
+    params = dict(q="Algerie", newspaper="echo_alger", language="fr", summary=1, group="year",
+                  start="1935-03-05", end="1935-03-05")
+    url = "/api/corpora/press"
+    r = client.get(url, params=params)
+    if r.status_code == 503:
+        pytest.skip("requires DuckDB CLI with Lance")
+    assert r.json() == {"matches": 1, "records": 2, "groups": [{"bucket": 1935, "matches": 1, "records": 2}]}
+    assert client.get(url, params={**params, "group": "invalid"}).status_code == 400
+    assert client.get(url, params={**params, "end": "1935-02-30"}).status_code == 400
+
+
+def test_search_scoped_to_document(client):
+    docs = client.get("/api/collections/lit/documents").json()
+    short = next(d["docid"] for d in docs if d["rel_path"] == "short.md")
+    query = dict(mode="keyword", query="Al-Umma founded", docid=short)
+    results = client.post("/api/search", json=query).json()["results"]
+    assert results and {h["docid"] for h in results} == {short}
+    assert not client.post("/api/search", json=dict(query, docid="#ffffff")).json()["results"]
+    assert client.post("/api/search", json=dict(query, docid="")).status_code == 400
+
+
+def test_library_models_validate_before_persisting(client, monkeypatch):
+    from zapiski import model_settings as m
+    cfg = load_config()
+    cfg.models_dir.mkdir(exist_ok=True, parents=True)
+    model = cfg.models_dir / 'example.gguf'
+    model.touch()
+    url = '/api/editor/models'
+    opts = client.get(url).json()
+    assert opts['dimensions'] == EMBED_DIM
+    assert str(model) in opts['embed']['choices']
+    assert client.post(url, json={'embed': '/bad.gguf', 'rebuild': True}).status_code == 400
+    assert client.post(url, json={'embed': str(model)}).status_code == 400
+    patch = {'embed': str(model), 'rebuild': True}
+    assert client.post(url, json=patch, headers={'origin': 'https://example.org'}).status_code == 400
+    monkeypatch.setattr(m.LlamaDaemonManager, 'embed_query', lambda *args: [0.1] * 512)
+    assert '512' in client.post(url, json=patch).json()['error']
+    assert load_config().embed_model == cfg.embed_model
+    monkeypatch.setattr(m.LlamaDaemonManager, 'embed_query', lambda *args: [0.1] * EMBED_DIM)
+    monkeypatch.setattr('zapiski.server.JobRunner.start', lambda *args: type('Job', (), {'id': 'test'}))
+    assert client.post(url, json=patch).json()['job'] == 'test'
+    assert load_config().embed_model == str(model)
+    assert load_config().collections == cfg.collections

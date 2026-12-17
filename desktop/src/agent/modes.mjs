@@ -1,4 +1,6 @@
+import { sqliteTool } from './sqlite-query.mjs';
 // A mode fixes the agent's tool set: editor = folder + Zapiski + editor + Word (.docx) tools + pandoc tools; ask = Zapiski tools only.
+import { corpusTools } from './tools-corpus.mjs';
 import { folderTools } from './tools-folder.mjs';
 import { zapiskiTools } from './tools-zapiski.mjs';
 import { editorTools } from './tools-editor.mjs';
@@ -23,11 +25,12 @@ export function buildModeTools(mode, deps) {
   if (m.folderTools) {
     const f = m.folderTools(deps);
     applyEdit = f.applyEdit;
-    tools.push(...f);
+    tools.push(...f, sqliteTool(deps));
   }
-  if (m.zapiskiTools) tools.push(...m.zapiskiTools({ baseUrl: deps.baseUrl, contextChars: deps.contextChars }));
+  if (m.zapiskiTools) tools.push(...m.zapiskiTools(deps));
+  if (deps.getCorpus) tools.push(...corpusTools(deps));
   if (m.editorTools) {
-    const opts = { folder: deps.folder, compiler: deps.compiler, ui: deps.ui, baseUrl: deps.baseUrl, getCompileArgs: deps.getCompileArgs, applyEdit };
+    const opts = { buffers: deps.buffers, getDocument: deps.getDocument, folder: deps.folder, compiler: deps.compiler, ui: deps.ui, baseUrl: deps.baseUrl, getCompileArgs: deps.getCompileArgs, applyEdit };
     if (deps.bibKeysFn) opts.bibKeysFn = deps.bibKeysFn;
     tools.push(...m.editorTools(opts));
   }

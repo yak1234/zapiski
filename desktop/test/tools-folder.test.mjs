@@ -6,13 +6,13 @@ import path from 'node:path';
 import { folderTools } from '../src/agent/tools-folder.mjs';
 import { lockFromContext } from '../src/agent/edit-lock.mjs';
 
-function setup({ buffers = new Map(), lock = null, guard } = {}) {
+function setup({ buffers = new Map(), lock = null, guard, reviewEdit } = {}) {
   const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'zapiski-tools-')));
   const edits = [];
   const checks = [];
   const g = guard ?? { check: async (c) => { checks.push(c); return { allow: true, reason: 'ok' }; } };
   const tools = folderTools({
-    folder, guard: g, contextChars: 100000,
+    folder, guard: g, reviewEdit, contextChars: 100000,
     buffers: { get: (p) => buffers.get(p), set: (p, t) => buffers.set(p, t) },
     onEdit: (e) => edits.push(e), getLock: () => lock, getUserMessage: () => 'do it',
   });
@@ -190,4 +190,29 @@ test('the system prompt: insert by keeping oldText, no unasked neighbour changes
   assert.match(p, /neighbouring sentences/);
   assert.match(p, /suggest them in your answer/i);
   assert.match(p, /Don't edit text inserted by insert_quote/);
+});
+
+test('approval cannot overwrite an intervening edit or create a rejected file', async () => {
+  const buffers = new Map([['draft.tex','Before']]);
+  const { folder, run, edits } = setup({buffers,reviewEdit: async ({ path }) => {
+    if (path === 'new.tex') return 'Rejected';
+    buffers.set('draft.tex','User typed');
+    return null;
+  }});
+  assert.match(await run('edit',{path:'draft.tex',oldText:'Before',newText:'After'}),/changed during review/);
+  assert.equal(buffers.get('draft.tex'),'User typed');
+  assert.match(await run('write',{path:'new.tex',content:'New document'}),/Rejected/);
+  assert.ok(!fs.existsSync(path.join(folder,'new.tex')));
+  assert.equal(edits.length,0);
+});
+
+test('repeated words target the highlighted occurrence with CRLF and refuse stale offsets', async () => {
+  const lock = lockFromContext({path:'a.tex', selection:'press', selectionStart:6});
+  const buffers = new Map([['a.tex','press\r\npress and press']]);
+  const { run } = setup({lock,buffers});
+  await run('edit',{path:'a.tex',oldText:'press',newText:'media'});
+  assert.equal(buffers.get('a.tex'),'press\r\nmedia and press');
+  buffers.set('a.tex','media\r\npress and press');
+  assert.match(await run('edit',{path:'a.tex',oldText:'media',newText:'x'}),/moved or changed/);
+  assert.equal(buffers.get('a.tex'),'media\r\npress and press');
 });

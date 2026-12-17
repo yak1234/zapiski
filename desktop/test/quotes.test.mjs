@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyQuote, checkCiteKeys, quotesIn, newQuotes } from '../src/quotes.mjs';
+import { checkCitationSources, verifyQuote, checkCiteKeys, quotesIn, newQuotes } from '../src/quotes.mjs';
 
 test('verbatim quote passes; non-quote fails with a reason', () => {
   assert.deepEqual(verifyQuote('the cat sat', 'Once the cat sat down.'), { ok: true });
@@ -56,4 +56,14 @@ test('newQuotes: the spans in the new text that the old text did not have (count
   const after = String.raw`x \enquote{kept} y \enquote{added} z \enquote{kept}`;
   assert.deepEqual(newQuotes(before, after), ['added', 'kept']);
   assert.deepEqual(newQuotes(after, after), []);
+});
+
+test('evidence for a quote must come from the cited document, including key-only edits', () => {
+  const sources = [{ citekey: 'one', text: 'First work' }, { citekey: 'two', text: 'Second work' }];
+  const correct = String.raw`\enquote{First work}\parencite{one}`;
+  assert.equal(checkCitationSources('', correct, sources), null);
+  assert.match(checkCitationSources(correct, correct.replace('one', 'two'), sources), /two/);
+  assert.match(checkCitationSources('', '"First work" [two]', sources), /two/);
+  assert.match(checkCitationSources(correct, correct + ' \\cite{one}', []), /one/);
+  assert.equal(checkCitationSources(correct, correct + ' other prose', []), null);
 });

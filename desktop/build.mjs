@@ -17,6 +17,8 @@ await build({
   absWorkingDir: here,
 });
 
+fs.copyFileSync(p('..','src','zapiski','ui','appearance.css'), p('editor','dist','appearance.css'));
+
 // pdf.js runs its parser in a worker loaded from this local file (editor/pdfjs.js).
 fs.copyFileSync(p('node_modules', 'pdfjs-dist', 'build', 'pdf.worker.min.mjs'), p('editor', 'dist', 'pdf.worker.min.mjs'));
 console.log('  editor/dist/pdf.worker.min.mjs (copied from pdfjs-dist)');

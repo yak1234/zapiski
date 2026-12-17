@@ -28,12 +28,14 @@ const running = (() => {
 if (running) fail(`${target} is running (pid ${running.split('\n').join(', ')}); quit it first`);
 
 fs.mkdirSync(path.dirname(target), { recursive: true });
-const staging = `${target}.installing`;
-fs.rmSync(staging, { recursive: true, force: true });
+// Preserve the final basename. Spotlight can cache the staging filename after a rename.
+const stageDir = fs.mkdtempSync(path.join(path.dirname(target), '.zapiski-install-'));
+const staging = path.join(stageDir, path.basename(target));
 // ditto keeps the bundle's symlinks, permissions and extended attributes (code signature) intact.
 execFileSync('ditto', [built, staging]);
 fs.rmSync(target, { recursive: true, force: true });
 fs.renameSync(staging, target);
+fs.rmdirSync(stageDir);
 console.log(`install-app: installed ${target}`);
 // Tell Spotlight and Launch Services about the new copy.
 try { execFileSync('mdimport', [target]); } catch (e) { console.error(`install-app: mdimport ${target} failed: ${e.message}`); }

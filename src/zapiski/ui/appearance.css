@@ -1,0 +1,69 @@
+:root {
+  --ground: #F4F3EF; --panel: #FFFFFF; --sunk: #ECEAE4; --line: #E3E1DA; --line2: #D6D3CA;
+  --ink: #1D1D1B; --ink2: #4A4945; --muted: #5E5D58; --faint: #6F6E69;
+  --accent: #2C56C9; --accent-ink: #1F3F96; --accent-soft: #EEF2FC;
+  --ok: #1F6B3A; --warn: #7A5500; --warn-soft: #FDF1D6; --bad: #9A2B1F; --bad-soft: #FBE3E0;
+  --hl: #FBE7A1; --sel: #E9E7E0;
+  --serif: "Source Serif 4", "Iowan Old Style", Georgia, serif;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #1B1B1A; --panel: #242423; --sunk: #161615; --line: #34332F; --line2: #45443F;
+    --ink: #ECEBE6; --ink2: #CFCDC6; --muted: #A9A79F; --faint: #96948C;
+    --accent: #7FA0F0; --accent-ink: #A9C0F7; --accent-soft: #24304D;
+    --ok: #7FCB97; --warn: #E9C46A; --warn-soft: #3A3120; --bad: #F0958A; --bad-soft: #3D2421;
+    --hl: #5C4D17; --sel: #34332F;
+  }
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root:is([data-theme="dark"], [data-theme="helix"], [data-theme="nord"]) {
+  color-scheme: dark;
+  --ground:#1b1b1a; --panel:#242423; --sunk:#161615; --line:#34332f; --line2:#514f4b;
+  --ink:#ecebe6; --ink2:#cfcdc6; --muted:#b2b0a8; --faint:#99978d;
+  --accent:#94b5ff; --accent-ink:#b3cbff; --accent-soft:#303f60;
+  --ok:#8dd8ac; --warn:#f0cb83; --warn-soft:#403226; --bad:#ff9995; --bad-soft:#482636;
+  --hl:#635122; --sel:#403f39;
+}
+:root[data-theme="helix"] {
+  --ground:#19203a; --panel:#121a32; --sunk:#0e1529; --line:#2d3858; --line2:#445476;
+  --ink:#e1e8ff; --ink2:#c1cdeb; --muted:#a1b2d9; --faint:#8c9ec5;
+  --accent:#80c8ff; --accent-ink:#7de2e6; --accent-soft:#284371; --sel:#2a3659;
+  --syntax-command:#c5a4ff; --syntax-heading:#82dfff; --syntax-var:#ffcf8b; --syntax-op:#ff91b5;
+  --ok:#9be3b0; --warn:#ffce89; --warn-soft:#453525; --bad:#ff9aad; --bad-soft:#492b46;
+}
+:root[data-theme="nord"] {
+  --ground:#2e3440; --panel:#252c38; --sunk:#202631; --line:#3b4557; --line2:#505e74;
+  --ink:#eceff4; --ink2:#d8dee9; --muted:#b4c1d5; --faint:#96a6bf; --sel:#434c5e;
+  --accent:#88c0d0; --accent-ink:#8fbcbb; --accent-soft:#405571;
+  --syntax-command:#b6ccee; --syntax-heading:#8fdbdc; --syntax-var:#ebcb8b; --syntax-op:#d8a9d2;
+  --ok:#a3be8c; --warn:#ebcb8b; --bad:#ee9fa5;
+}
+#pi-dialog { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 15px; width:min(610px,94vw); max-height:90vh; padding: 22px; box-shadow: 0 16px 50px #0003; }
+#pi-dialog::backdrop { background: #0004; }
+#pi-dialog form, #pi-dialog label { display: grid; gap: 10px; }
+#pi-dialog label { font-weight: 600; gap: 5px; }
+#pi-dialog h2, #pi-dialog p { margin: 0; }
+#pi-dialog p, #pi-dialog small { color: var(--muted); }
+#pi-dialog :is(input, textarea, select) { width: 100%; font: 13px/1.5 var(--sans); color: var(--ink); padding: 7px; border-radius: 6px; background: var(--ground); border: 1px solid var(--line2); }
+#pi-dialog footer { display: flex; gap: 7px; margin-top: 8px; }
+#pi-dialog nav { display:flex; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--line); }
+#pi-dialog nav button { background:none; border:none; color:var(--muted); padding:9px; border-bottom:2px solid transparent; }
+#pi-dialog nav button[aria-pressed="true"] { color:var(--accent-ink); border-color:var(--accent); font-weight:600; }
+#pi-dialog section { display:grid; gap:12px; min-width:0; padding:6px 0; }
+#pi-dialog .option { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#pi-dialog .option :is(input,select) { width:52%; }
+#pi-dialog .option input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); }
+#pi-dialog :is(small,p) { overflow-wrap:anywhere; }
+#pi-dialog :is(label,select,form) { min-width:0; }
+#pi-dialog footer { border-top:1px solid var(--line); padding-top:14px; }
+
+#pi-dialog .reading-sample {
+  background:var(--ground); color:var(--ink); border:1px solid var(--line);
+  font:var(--reading-size,19px)/1.6 var(--reading-font,var(--serif));
+  padding:16px; border-radius:8px;
+}
+#pi-dialog [hidden] { display:none !important; }
+#pi-dialog footer .btn { height:30px; min-height:30px; }

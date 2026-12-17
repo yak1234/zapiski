@@ -1,20 +1,26 @@
 // Zapiski desktop: starts `zapiski serve` on a free local port and shows the app in a window.
-// Editor windows (File → Open Folder…, Open Recent, `--edit <folder>`) open one folder each; their main-process
+// Each writing folder keeps an isolated renderer in the same window as the library. Its main-process
 // side lives in src/ipc.mjs (ESM, loaded with import()).
-const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, session: electronSession, shell } = require("electron");
+const { app, BrowserWindow, WebContentsView, Menu, dialog, ipcMain, protocol, session: electronSession, shell } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
+let keyStore;
 let server = null;
 let serverUrl = null;
 let win = null;
+let library = null;
+let lastEditor = null;
+let active = null;
+const views = new Set();
+let preferences;
 let ipcMod = null; // src/ipc.mjs
 let ooMod = null; // src/onlyoffice.mjs
 let recentMod = null; // src/recent.mjs
-const editors = new Map(); // folder real path → {win, session}
+const editors = new Map(); // folder real path → {page, session}
 const editorSessions = new Map(); // webContents id → session
 const EDITOR_INDEX = path.join(__dirname, "editor", "index.html");
 const EDITOR_INDEX_URL = pathToFileURL(EDITOR_INDEX);
@@ -91,34 +97,91 @@ function startServer() {
   });
 }
 
+// The first page owns the native window (including direct --edit launches).
+// Later pages are sibling surfaces over it with separate preloads and IPC scopes.
+function makePage(title, options = {}) {
+  let theme = 'system';
+  try { theme = preferences.getAppSettings().theme || 'system'; }
+  catch (err) { console.error(err.message); }
+  const background = {helix:'#19203a', nord:'#2e3440', dark:'#1b1b1a'}[theme] || '#F4F3EF';
+  const webPreferences = {
+    preload: path.join(__dirname, "preload.js"),
+    contextIsolation: true, nodeIntegration: false, sandbox: true,
+    ...options,
+    additionalArguments: [...(options.additionalArguments || []), '--zapiski-theme=' + theme],
+  };
+  let view = null;
+  if (!win) {
+    win = new BrowserWindow({
+      show: !HIDDEN, width: 1440, height: 920, minWidth: 900, minHeight: 600,
+      title, titleBarStyle: "hiddenInset", backgroundColor: background, webPreferences,
+    });
+    win.on("resize", () => { if (active?.view) sizeView(active.view); });
+    win.on("page-title-updated", event => event.preventDefault());
+    win.on("close", () => {
+      for (const child of views) child.webContents.close({ waitForBeforeUnload: true });
+    });
+    win.on("closed", () => {
+      views.clear();
+      win = library = active = lastEditor = null;
+    });
+  } else {
+    view = new WebContentsView({ webPreferences });
+    view.setBackgroundColor(background);
+    views.add(view);
+    view.setVisible(false);
+    sizeView(view);
+  }
+  const webContents = (view || win).webContents;
+  return { title, view, webContents };
+}
+
+function sizeView(view) {
+  const [width, height] = win.getContentSize();
+  view.setBounds({ x: 0, y: 0, width, height });
+}
+
+function display(page) {
+  if (active && active !== page) {
+    active.webContents.send("workspace-visible", false);
+    if (active.view) win.contentView.removeChildView(active.view);
+  }
+  if (page.view && active !== page) win.contentView.addChildView(page.view);
+  if (page.webContents.getURL()) page.webContents.send("workspace-visible", true);
+  active = page;
+  if (page.view) {
+    sizeView(page.view);
+    page.view.setVisible(true);
+  }
+  win.setTitle(page.title);
+  if (!HIDDEN) {
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  }
+  page.webContents.focus();
+}
+
 function createWindow() {
-  win = new BrowserWindow({
-    show: !HIDDEN,
-    width: 1440,
-    height: 920,
-    minWidth: 900,
-    minHeight: 600,
-    title: "Zapiski",
-    titleBarStyle: "hiddenInset",
-    backgroundColor: "#F4F3EF",
-    webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
-  });
-  win.loadURL(serverUrl);
+  if (!library) {
+    library = makePage("Zapiski");
+    configureLibrary(library.webContents);
+    screenshotOnce(library);
+    library.webContents.loadURL(serverUrl);
+  }
+  display(library);
+}
+
+function configureLibrary(contents) {
   // Stay on the local app; web links (http/https only) open in the default browser, nothing else is opened.
   const openOutside = (url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); };
-  win.webContents.on("will-navigate", (e, url) => {
+  contents.on("will-navigate", (e, url) => {
     if (!url.startsWith(serverUrl)) { e.preventDefault(); openOutside(url); return; }
     // Same origin: only the app's own page ("/", hash changes included) may load, never a path such as /docs/x.md.
     let path = "/";
     try { path = new URL(url).pathname; } catch { e.preventDefault(); return; }
     if (path !== "/") e.preventDefault();
   });
-  win.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
+  contents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
 }
 
 // Web links (http/https only) open in the default browser; nothing else is opened.
@@ -135,41 +198,44 @@ async function openEditor(folder) {
     return;
   }
   const open = editors.get(real);
-  if (open) { if (!HIDDEN) { if (open.win.isMinimized()) open.win.restore(); open.win.focus(); } return; }
+  if (open) { lastEditor = open.page; display(lastEditor); return; }
   try { recentMod.addRecent(real); } catch (err) { dialog.showErrorBox("Zapiski could not update recent folders", err.message); }
-  buildMenu();
-
-  const ewin = new BrowserWindow({
-    width: 1600,
-    height: 1000,
-    minWidth: 900,
-    minHeight: 600,
-    title: `${path.basename(real)} — Zapiski`,
-    show: !HIDDEN,
-    titleBarStyle: "hiddenInset",
-    backgroundColor: "#F4F3EF",
-    webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      // A hidden window still renders (ONLYOFFICE draws with timers and animation frames).
-      backgroundThrottling: !HIDDEN,
-      // --zapiski-screenshot only while ZAPISKI_SCREENSHOT runs: lets the page expose a hook to feed the agent panel events.
-      additionalArguments: ["--zapiski-editor", `--zapiski-folder=${real}`, ...(process.env.ZAPISKI_SCREENSHOT ? ["--zapiski-screenshot"] : [])],
-    },
+  const page = makePage(`${path.basename(real)} — Zapiski`, {
+    backgroundThrottling: !HIDDEN,
+    additionalArguments: ["--zapiski-editor", `--zapiski-folder=${real}`, ...(process.env.ZAPISKI_SCREENSHOT ? ["--zapiski-screenshot"] : [])],
   });
-  const wcId = ewin.webContents.id;
+  const contents = page.webContents;
+  const wcId = contents.id;
+  // Target this editor even when it is a child view over the library.
+  contents.on("context-menu", (_event, { selectionText, isEditable, editFlags }) => {
+    if (!selectionText && !isEditable) return;
+    const items = [];
+    if (isEditable) items.push({ label: "Cut", enabled: editFlags.canCut, click: () => contents.cut() });
+    items.push({ label: "Copy", enabled: editFlags.canCopy, click: () => contents.copy() });
+    if (isEditable) items.push({ label: "Paste", enabled: editFlags.canPaste, click: () => contents.paste() });
+    Menu.buildFromTemplate(items).popup({ window: win });
+  });
   const session = ipcMod.createEditorSession({
     folder: real,
     baseUrl: serverUrl,
-    send: (channel, payload) => { if (!ewin.isDestroyed()) ewin.webContents.send(channel, payload); },
+    async pdfAction(action, {file, bytes}) {
+      if (action === "open") {
+        const err = await shell.openPath(file);
+        if (err) throw Error(err);
+      } else if (action === "save") {
+        const result = await dialog.showSaveDialog(win, { defaultPath:path.basename(file), filters:[{name:"PDF",extensions:["pdf"]}] });
+        if (!result.canceled && result.filePath) await fs.promises.writeFile(result.filePath, bytes);
+      }
+    },
+    send: (channel, payload) => { if (!contents.isDestroyed()) contents.send(channel, payload); },
   });
-  editors.set(real, { win: ewin, session });
+  editors.set(real, { page, session });
+  buildMenu();
   editorSessions.set(wcId, session);
-  ewin.on("closed", () => {
+  contents.on("destroyed", () => {
     editorSessions.delete(wcId);
-    editors.delete(real);
+    if (editors.get(real)?.page === page) editors.delete(real);
+    if (win && !win.isDestroyed()) buildMenu();
     session.dispose().catch((err) => console.error(`Closing the editor for ${real}: ${err.message}`));
   });
 
@@ -178,12 +244,14 @@ async function openEditor(folder) {
     try { const u = new URL(url); return u.protocol === "file:" && u.pathname === EDITOR_INDEX_URL.pathname; } catch { return false; }
   };
   const guard = (e, url) => { if (!isEditorPage(url)) { e.preventDefault(); openOutside(url); } };
-  ewin.webContents.on("will-navigate", guard);
-  ewin.webContents.on("will-redirect", guard);
-  ewin.webContents.on("will-attach-webview", (e) => e.preventDefault());
-  ewin.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
-  screenshotOnce(ewin);
-  ewin.loadFile(EDITOR_INDEX, { query: { folder: real } });
+  contents.on("will-navigate", guard);
+  contents.on("will-redirect", guard);
+  contents.on("will-attach-webview", (e) => e.preventDefault());
+  contents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: "deny" }; });
+  lastEditor = page;
+  display(page);
+  screenshotOnce(page);
+  contents.loadFile(EDITOR_INDEX, { query: { folder: real } });
 }
 
 // ZAPISKI_SCREENSHOT=/path.png: save a picture of the first window (reader, or editor with --edit) once loaded,
@@ -208,10 +276,59 @@ function screenshotOnce(w) {
 async function pickAndOpenFolder() {
   const res = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() || undefined, {
     title: "Open a folder in the Zapiski editor",
-    properties: ["openDirectory"],
+    message: "Choose or create a folder for your LaTeX, Markdown or Word documents.",
+    prompt: "Open in Editor",
+    properties: ["openDirectory", "createDirectory"],
   });
   if (!res.canceled && res.filePaths[0]) await openEditor(res.filePaths[0]);
 }
+
+function publishSettings(sender) {
+  const prefs = preferences.getAppSettings();
+  for (const page of [library, ...Array.from(editors.values(), e => e.page)]) {
+    const wc = page?.webContents;
+    if (wc && wc !== sender && !wc.isDestroyed()) wc.send("app-settings", prefs);
+  }
+}
+
+ipcMain.handle("openrouter-key", (event, action, value) => {
+  const frame = event.senderFrame;
+  if (!frame || frame !== event.sender.mainFrame) throw Error("Unknown settings frame");
+  const url = new URL(frame.url);
+  const editorPage = editorSessions.has(event.sender.id) && url.protocol === "file:" && url.pathname === EDITOR_INDEX_URL.pathname;
+  const libraryPage = event.sender === library?.webContents && url.origin === serverUrl && url.pathname === "/";
+  if (!editorPage && !libraryPage) throw Error("Unknown settings page");
+  return keyStore.keySettings(action, value);
+});
+
+ipcMain.handle("library-settings", (event, patch) => {
+  if (!library || event.sender !== library.webContents ||
+      event.senderFrame !== event.sender.mainFrame || new URL(event.senderFrame.url).origin !== serverUrl)
+    throw Error("Unknown library page");
+  if (patch === undefined) return preferences.getAppSettings();
+  const saved = preferences.setAppSettings(patch);
+  publishSettings(event.sender);
+  return saved;
+});
+
+ipcMain.handle("open-editor", (event, choose) => {
+  if (!library || event.sender !== library.webContents ||
+      event.senderFrame !== library.webContents.mainFrame || new URL(event.senderFrame.url).origin !== serverUrl)
+    throw new Error("Only the library can open the folder picker");
+  if (!choose && lastEditor) return display(lastEditor);
+  return pickAndOpenFolder();
+});
+
+ipcMain.handle("show-library", (event, tab) => {
+  if (!editorSessions.has(event.sender.id) || event.senderFrame !== event.sender.mainFrame ||
+      !event.senderFrame.url.startsWith(EDITOR_INDEX_URL.href)) throw new Error("Unknown editor");
+  if (!["reader","search","nlp","collections"].includes(tab)) throw new Error("Unknown tab");
+  createWindow();
+  const contents = library.webContents;
+  const navigate = () => contents.send("library-tab", tab);
+  if (contents.isLoadingMainFrame()) contents.once("did-finish-load", navigate);
+  else navigate();
+});
 
 function buildMenu() {
   let recentItems;
@@ -235,6 +352,10 @@ function buildMenu() {
       submenu: [
         { label: "Open Folder…", accelerator: "CmdOrCtrl+O", click: () => pickAndOpenFolder() },
         { label: "Open Recent", submenu: recentItems },
+        ...(editors.size > 1 ? [{
+          label: "Open Writing Folders",
+          submenu: [...editors.keys()].map(folder => ({ label: folder, click: () => openEditor(folder) })),
+        }] : []),
         { type: "separator" },
         { role: "close" },
       ],
@@ -252,7 +373,9 @@ function registerEditorIpc() {
       const session = editorSessions.get(event.sender.id);
       const frameUrl = event.senderFrame ? event.senderFrame.url : "";
       if (!session || !frameUrl.startsWith(EDITOR_INDEX_URL.href)) throw new Error("not an editor window");
-      return session[name](...args);
+      const value = session[name](...args);
+      if (name === "settingsSet") publishSettings(event.sender);
+      return value;
     });
   }
 }
@@ -277,7 +400,10 @@ app.whenReady().then(async () => {
     // use this PATH. Set before ipc.mjs loads, since gitsync takes its environment when it is imported.
     const { buildPath } = await import(pathToFileURL(path.join(__dirname, "src", "latex", "compile.mjs")).href);
     process.env.PATH = buildPath();
+    keyStore = await import(pathToFileURL(path.join(__dirname, "src", "openrouter-key.mjs")).href);
+    keyStore.initializeKeyStore(require("electron").safeStorage, app.getPath("userData"));
     ipcMod = await import(pathToFileURL(path.join(__dirname, "src", "ipc.mjs")).href);
+    preferences = await import(pathToFileURL(path.join(__dirname, "src", "settings.mjs")).href);
     recentMod = await import(pathToFileURL(path.join(__dirname, "src", "recent.mjs")).href);
     ooMod = await import(pathToFileURL(path.join(__dirname, "src", "onlyoffice.mjs")).href);
   } catch (err) {
@@ -316,7 +442,6 @@ app.whenReady().then(async () => {
   const editFolder = ipcMod.editFolderFromArgv(process.argv);
   if (editFolder) openEditor(editFolder);
   else createWindow();
-  if (win) screenshotOnce(win);
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 

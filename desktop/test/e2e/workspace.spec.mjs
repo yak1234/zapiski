@@ -1,0 +1,78 @@
+import { test, expect } from '@playwright/test';
+import fs from 'node:fs';
+import path from 'node:path';
+import { launch, recordSends, compileNow, tmpDir } from './helpers.mjs';
+
+test('side-by-side PDF follows LaTeX, PDF scrolling follows back, Pi settings persist', async () => {
+  test.setTimeout(90000);
+  const tmp = tmpDir('zapiski-sync-');
+  const folder = path.join(tmp, 'project');
+  fs.mkdirSync(folder);
+  const pages = Array.from({ length: 8 }, (_, i) => Array.from({ length: 22 }, (_, j) =>
+    'Paragraph ' + j + ' on page ' + (i + 1) + ' with some text.\\par').join('\n')).join('\n\\newpage\n');
+  fs.writeFileSync(path.join(folder, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n' + pages + '\n\\end{document}');
+  const { app, win } = await launch({ folder, profile: path.join(tmp, 'profile'), executablePath: process.env.ZAPISKI_APP_EXECUTABLE });
+  try {
+    await recordSends(app);
+    await win.locator('.tree-row[data-path="main.tex"]').click();
+    const result = await compileNow(app, win);
+    expect(result.ok).toBe(true);
+    await expect(win.locator('.pdf-page')).toHaveCount(8);
+    const textLayer = win.locator('.pdf-page .textLayer span').first();
+    await textLayer.waitFor({state:'attached'});
+    await textLayer.evaluate(node => window.getSelection().selectAllChildren(node));
+    await expect(win.locator('#agent-selection')).toContainText('PDF p. 1');
+    await win.locator('#agent-input').focus();
+    await expect(win.locator('#agent-mode')).toHaveValue('ask');
+    await win.click('.selection-clear');
+    await expect(win.locator('#agent-mode')).toHaveValue('agent');
+    const source = await win.locator('#editor-col').boundingBox();
+    const preview = await win.locator('#pdf-pane').boundingBox();
+    expect(preview.x).toBeGreaterThan(source.x + source.width - 1);
+    await win.locator('.cm-content').focus();
+    await win.keyboard.press('Meta+End');
+    const top = selector => win.locator(selector).evaluate(n => n.scrollTop);
+    await expect.poll(() => top('.pdf-scroll')).toBeGreaterThan(1000);
+    const bottom = await top('.cm-scroller');
+    await win.locator('.pdf-scroll').evaluate(n => {
+      n.dispatchEvent(new WheelEvent('wheel'));
+      n.scrollTop = 0;
+    });
+    await expect.poll(() => top('.cm-scroller')).toBeLessThan(bottom / 2);
+    await win.click('#sync-pdf');
+    await expect(win.locator('#sync-pdf')).toHaveAttribute('aria-pressed', 'false');
+    await win.locator('.cm-content').focus();
+    await win.keyboard.insertText('Unsaved draft');
+    await win.fill('#agent-input', 'Unsent question');
+    await win.locator('.pdf-scroll').evaluate(n => { n.scrollTop = 600; });
+    const pdfTop = await top('.pdf-scroll');
+    expect(pdfTop).toBeGreaterThan(0);
+    const next = app.context().waitForEvent('page');
+    await win.click('[data-view=search]');
+    const library = await next;
+    await expect(library.locator('#s-query')).toBeVisible();
+    await library.fill('#s-query','Algeria');
+    await library.click('nav [data-write]');
+    await expect(win.locator('.cm-content')).toContainText('Unsaved draft');
+    await expect(win.locator('#agent-input')).toHaveValue('Unsent question');
+    expect(await top('.pdf-scroll')).toBe(pdfTop);
+    await win.click('[data-view=reader]');
+    await expect(library.locator('[data-view=reader]')).toHaveClass(/on/);
+    await library.click('[data-view=search]');
+    await expect(library.locator('#s-query')).toHaveValue('Algeria');
+    await library.click('nav [data-write]');
+    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+    await win.click('#toggle-agent');
+    await expect(win.locator('#agent-panel')).toBeHidden();
+    await win.click('#pi-settings');
+    await win.click('#pi-dialog [data-page="agent"]');
+    await expect(win.locator('#pi-dialog')).toBeVisible();
+    await win.selectOption('#pi-thinking', 'low');
+    await win.fill('#pi-instructions', 'Keep citations intact.');
+    await win.click('#pi-save');
+    await win.click('#pi-settings');
+    await win.click('#pi-dialog [data-page="agent"]');
+    await expect(win.locator('#pi-thinking')).toHaveValue('low');
+    await expect(win.locator('#pi-instructions')).toHaveValue('Keep citations intact.');
+  } finally { await app.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+});

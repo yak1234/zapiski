@@ -2,10 +2,14 @@
 // undo history, selection and scroll), language chosen from the file extension.
 // basicSetup brings search/replace (⌘F, ⌘⌥F), multiple cursors, folding, bracket matching, history, completion.
 import { indentWithTab } from '@codemirror/commands';
+import { json } from '@codemirror/lang-json';
+import { yaml } from '@codemirror/lang-yaml';
+import { python } from '@codemirror/lang-python';
+import { sql } from '@codemirror/lang-sql';
 import { markdown } from '@codemirror/lang-markdown';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { lintGutter, setDiagnostics } from '@codemirror/lint';
-import { EditorSelection, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
+import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, EditorView, keymap } from '@codemirror/view';
 import { tags as t } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
@@ -77,14 +81,16 @@ const bibtex = StreamLanguage.define({
 
 // Colours come from the Zapiski tokens (editor.css), so light and dark follow the system.
 const highlight = HighlightStyle.define([
-  { tag: [t.keyword, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.tagName], color: 'var(--accent-ink)', fontWeight: '500' },
+  { tag: [t.keyword, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.tagName], color: 'var(--syntax-command, var(--accent-ink))', fontWeight: '500' },
   { tag: [t.comment, t.lineComment, t.blockComment], color: 'var(--faint)', fontStyle: 'italic' },
   { tag: [t.string, t.special(t.string), t.monospace], color: 'var(--ok)' },
   { tag: [t.number, t.bool, t.atom], color: 'var(--warn)' },
   { tag: [t.labelName, t.attributeName, t.propertyName], color: 'var(--accent)' },
   { tag: [t.function(t.variableName), t.macroName, t.typeName, t.className], color: 'var(--accent-ink)' },
   { tag: [t.bracket, t.brace, t.squareBracket, t.paren], color: 'var(--muted)' },
-  { tag: t.heading, fontWeight: '650', color: 'var(--ink)' },
+  { tag: t.heading, fontWeight: '650', color: 'var(--syntax-heading, var(--accent-ink))' },
+  { tag: [t.operator, t.processingInstruction], color: 'var(--syntax-op, var(--warn))' },
+  { tag: t.variableName, color: 'var(--syntax-var, var(--ink2))' },
   { tag: t.heading1, fontSize: '1.15em' },
   { tag: t.emphasis, fontStyle: 'italic' },
   { tag: t.strong, fontWeight: '650' },
@@ -92,12 +98,12 @@ const highlight = HighlightStyle.define([
   { tag: t.url, color: 'var(--accent)' },
   { tag: [t.quote], color: 'var(--ink2)' },
   { tag: t.invalid, color: 'var(--bad)' },
-  { tag: [t.meta, t.processingInstruction], color: 'var(--muted)' },
+  { tag: t.meta, color: 'var(--muted)' },
 ]);
 
 const theme = EditorView.theme({
-  '&': { height: '100%', color: 'var(--ink)', backgroundColor: 'var(--panel)', fontSize: '13px' },
-  '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.6' },
+  '&': { height: '100%', color: 'var(--ink)', backgroundColor: 'var(--panel)', fontSize: 'var(--editor-size, 13px)' },
+  '.cm-scroller': { fontFamily: 'var(--editor-font, var(--mono))', lineHeight: 'var(--editor-height, 1.6)' },
   '.cm-content': { caretColor: 'var(--ink)', padding: '10px 0' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)' },
   '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'var(--accent-soft) !important' },
@@ -163,6 +169,10 @@ function languageFor(path, getKeys) {
       EditorState.languageData.of(() => [{ autocomplete: citeSource(getKeys) }]),
     ];
   }
+  if (ext === 'json') return json();
+  if (['yml', 'yaml'].includes(ext)) return yaml();
+  if (ext === 'py') return python();
+  if (ext === 'sql') return sql();
   if (MARKDOWN_EXT.includes(ext)) return markdown();
   if (BIB_EXT.includes(ext)) return bibtex;
   return [];
@@ -181,6 +191,18 @@ const flashField = StateField.define({
   provide: (f) => EditorView.decorations.from(f),
 });
 const FLASH_MS = 1600;
+
+// Keep source checks independent of compiler diagnostics and undo history.
+const citationEffect = StateEffect.define();
+const citationField = StateField.define({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    if (tr.docChanged) return deco.map(tr.changes);
+    for (const e of tr.effects) if (e.is(citationEffect)) return e.value;
+    return deco;
+  },
+  provide: f => EditorView.decorations.from(f),
+});
 
 /**
  * Problems of one file as CodeMirror diagnostics: the whole line underlined, a gutter mark, the message on hover.
@@ -208,6 +230,16 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
 
   const view = new EditorView({ parent, state: EditorState.create({ doc: '', extensions: LINES }) });
 
+  const appearance = new Compartment();
+  let preferences = {};
+  function appearanceExtensions() {
+    return [
+      EditorState.tabSize.of(preferences.tabSize ?? 4),
+      preferences.wrap === false ? [] : EditorView.lineWrapping,
+      syntaxHighlighting(preferences.highlight === false ? HighlightStyle.define([]) : highlight),
+    ];
+  }
+
   function extensionsFor(path) {
     return [
       LINES,
@@ -218,9 +250,8 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       basicSetup,
       keymap.of([indentWithTab]),
       languageFor(path, getBibKeys),
-      syntaxHighlighting(highlight),
+      appearance.of(appearanceExtensions()),
       theme,
-      EditorView.lineWrapping,
       EditorView.domEventHandlers({
         scroll: () => {
           if (setTop !== null && Math.abs(view.scrollDOM.scrollTop - setTop) <= 1) return;
@@ -229,7 +260,7 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
         },
       }),
       lintGutter(),
-      flashField,
+      flashField, citationField,
       EditorView.updateListener.of((u) => {
         if (u.docChanged) onDocUpdate(path); // also for changes the program makes (reload, agent edit)
         if (u.docChanged && !quiet) onChange(path, u.state.doc.toString());
@@ -261,6 +292,16 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
 
   return {
     view,
+    configure(prefs) {
+      preferences = prefs;
+      stash();
+      for (const [path, state] of states) {
+        const effects = appearance.reconfigure(appearanceExtensions());
+        if (path === current) view.dispatch({ effects });
+        else states.set(path, state.update({ effects }).state);
+      }
+      view.requestMeasure();
+    },
     get current() { return current; },
     has: (path) => states.has(path),
 
@@ -316,6 +357,10 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       view.focus();
     },
 
+    clearSelection() {
+      view.dispatch({ selection: EditorSelection.cursor(view.state.selection.main.head) });
+    },
+
     // Main selection of the shown tab: editor offsets, 1-based lines, and the cursor (head) line and column.
     selection() {
       const st = view.state;
@@ -323,7 +368,8 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       const head = st.doc.lineAt(r.head);
       return {
         from: r.from, to: r.to, empty: r.empty,
-        fromLine: st.doc.lineAt(r.from).number, toLine: st.doc.lineAt(r.to).number,
+        fromLine: st.doc.lineAt(r.from).number, toLine: st.doc.lineAt(Math.max(r.from, r.to - 1)).number,
+        multiple: st.selection.ranges.length > 1,
         line: head.number, column: r.head - head.from + 1,
       };
     },
@@ -343,6 +389,18 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
       else states.set(path, st.update(spec).state);
     },
 
+    markCitations(marks) {
+      const ranges = marks.map((m, i) => Decoration.mark({
+        class: 'cm-citation cite-' + m.level, attributes: { title: m.message, 'data-citation': String(i) },
+      }).range(m.from, m.to));
+      view.dispatch({ effects: citationEffect.of(Decoration.set(ranges, true)) });
+    },
+
+    revealCitation({ from, to }) {
+      view.focus();
+      view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: 'center' }) });
+    },
+
     // Highlight a line of the shown tab for a moment.
     flashLine(path, line) {
       if (path !== current) return;
@@ -354,11 +412,15 @@ export function createEditor({ parent, onChange, onSave, onCursor, getBibKeys, o
 
     // Line (1-based) at the top of the shown tab's text, and scrolling so a line is at the top (no cursor change).
     topLine: topLineOf,
-    scrollToLine(path, line) {
+    visibleLine(fraction) {
+      const y = view.scrollDOM.scrollTop + fraction * view.scrollDOM.clientHeight;
+      return view.state.doc.lineAt(view.lineBlockAtHeight(y).from).number;
+    },
+    scrollToLine(path, line, fraction = 0) {
       if (path !== current) return;
       const doc = view.state.doc;
       const n = Math.max(1, Math.min(doc.lines, Number(line) || 1));
-      view.scrollDOM.scrollTop = Math.round(view.lineBlockAt(doc.line(n).from).top);
+      view.scrollDOM.scrollTop = Math.round(view.lineBlockAt(doc.line(n).from).top - fraction * view.scrollDOM.clientHeight);
       setTop = view.scrollDOM.scrollTop;
     },
 

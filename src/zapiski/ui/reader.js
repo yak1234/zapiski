@@ -23,8 +23,60 @@
     return { kind: "block", href: h };
   }
 
+  // Readwise sometimes puts each cell separator on its own line. Only accept
+  // complete rows with a Markdown divider, retaining their original line map.
+  function stackedTable(state, start, end, silent) {
+    const line = i => state.src.slice(state.bMarks[i], state.eMarks[i]).trim();
+    if (line(start) !== "|" || state.level !== 0) return false;
+    let divider = start + 1;
+    while (divider < end && line(divider) && !/^\|(?:\s*:?-+:?\s*\|){2,}$/.test(line(divider))) divider++;
+    if (divider >= end || !line(divider)) return false;
+    const width = line(divider).split("|").length - 2;
+    let i = start;
+    const rows = [];
+    while (i < end && line(i) === "|") {
+      const begin = i++;
+      const cells = [];
+      for (let c = 0; c < width; c++) {
+        const parts = [];
+        while (i < end && line(i) !== "|") {
+          if (i === divider || i - begin > 200) return false;
+          parts.push(line(i++));
+        }
+        if (i >= end) return false;
+        cells.push(parts.join(" ").trim());
+        i++;
+      }
+      rows.push({ cells, map: [begin, i] });
+      if (rows.length === 1) {
+        if (i !== divider) return false;
+        i++;
+      }
+    }
+    if (rows.length < 2) return false;
+    if (silent) return true;
+    state.push("table_open", "table", 1).map = [start, i];
+    state.push("tbody_open", "tbody", 1);
+    for (const row of rows) {
+      state.push("tr_open", "tr", 1).map = row.map;
+      for (const cell of row.cells) {
+        state.push("td_open", "td", 1).attrSet("dir", "auto");
+        const token = state.push("inline", "", 0);
+        token.content = cell;
+        token.children = [];
+        state.push("td_close", "td", -1);
+      }
+      state.push("tr_close", "tr", -1);
+    }
+    state.push("tbody_close", "tbody", -1);
+    state.push("table_close", "table", -1);
+    state.line = i;
+    return true;
+  }
+
   function createMarkdown(markdownit, footnote) {
     const md = markdownit({ html: false, linkify: true, typographer: false });
+    md.block.ruler.before("paragraph", "stacked_table", stackedTable);
     if (footnote) md.use(footnote);
     const r = md.renderer.rules;
 

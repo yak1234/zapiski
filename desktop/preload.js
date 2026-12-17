@@ -1,12 +1,45 @@
-// Reader window: gives the page two desktop abilities, the native folder picker and the path of a dropped folder.
+// Reader window: opens the editor, picks library folders and resolves dropped files.
 // Editor window (started with --zapiski-editor): exposes window.zapiskiEditor, the bridge to the main process for
 // one opened folder. Each window gets only its own API.
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
+// A covered native view can still appear in macOS accessibility navigation.
+// Keep its DOM and scroll offsets intact while excluding it from focus and VoiceOver.
+if (process.isMainFrame) {
+  const initialTheme = process.argv.find(arg => arg.startsWith('--zapiski-theme='));
+  if (initialTheme) {
+    const apply = () => { document.documentElement.dataset.theme = initialTheme.split('=')[1]; };
+    if (document.documentElement) apply();
+    else {
+      const observer = new MutationObserver(() => {
+        if (document.documentElement) { observer.disconnect(); apply(); }
+      });
+      observer.observe(document, {childList:true});
+    }
+  }
+  let visible = true;
+  const update = () => {
+    if (document.documentElement) document.documentElement.inert = !visible;
+  };
+  ipcRenderer.on("workspace-visible", (_event, value) => { visible = value; update(); });
+  window.addEventListener("DOMContentLoaded", update, { once: true });
+}
+
+const onSettings = cb => {
+  ipcRenderer.on("app-settings", (_event, prefs) => cb(prefs));
+};
 const editorArg = process.argv.find((a) => a.startsWith("--zapiski-folder="));
 
 if (!process.argv.includes("--zapiski-editor") || !editorArg) {
   contextBridge.exposeInMainWorld("zapiskiDesktop", {
+    onSettings,
+    settings: {
+      openRouter: (action, value) => ipcRenderer.invoke("openrouter-key", action, value),
+      get: () => ipcRenderer.invoke("library-settings"),
+      set: patch => ipcRenderer.invoke("library-settings", patch),
+    },
+    openEditor: (choose = false) => ipcRenderer.invoke("open-editor", choose),
+    onTab: cb => ipcRenderer.on("library-tab", (_event, tab) => cb(tab)),
     pickFolder: () => ipcRenderer.invoke("pick-folder"),
     pathForFile: (file) => webUtils.getPathForFile(file),
   });
@@ -39,6 +72,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     // true only in a ZAPISKI_SCREENSHOT run (main.js): the page then exposes a debug hook for the agent panel.
     screenshot: process.argv.includes("--zapiski-screenshot"),
 
+    showLibrary: tab => ipcRenderer.invoke("show-library", tab),
+    createDocument: (name, format) => call("createDocument", name, format),
     listTree: () => call("listTree"),
     readFile: (p) => call("readFile", p),
     writeFile: (p, text) => call("writeFile", p, text),
@@ -52,6 +87,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     inverse: (page, x, y) => call("inverse", page, x, y),
     mainFiles: () => call("mainFiles"),
     bibKeys: () => call("bibKeys"),
+    citationSources: () => call("citationSources"),
+    citationText: (id) => call("citationText", id),
 
     gitStatus: () => call("gitStatus"),
     gitFetch: () => call("gitFetch"),
@@ -61,6 +98,11 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     defaultCommitMessage: () => call("defaultCommitMessage"),
     agentBusy: () => call("agentBusy"),
 
+    listSkills: () => call("listSkills"),
+    readSkill: name => call("readSkill", name),
+    saveSkill: skill => call("saveSkill", skill),
+    checkVale: args => call("checkVale", args),
+    pdfAction: action => call("pdfAction", action),
     agentSend: (chatId, msg) => call("agentSend", chatId, msg),
     agentSteer: (chatId, text) => call("agentSteer", chatId, text),
     agentFollowUp: (chatId, text, context) => call("agentFollowUp", chatId, text, context),
@@ -69,6 +111,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     agentUndoTurn: (chatId, turnId) => call("agentUndoTurn", chatId, turnId),
     agentUndoUndo: (chatId, undoId) => call("agentUndoUndo", chatId, undoId),
     onAgentEvent: (cb) => on("editor:agent-event", cb),
+    literatureDocuments: () => call("literatureDocuments"),
+    corpora: () => call("corpora"),
     chats: () => call("chats"),
     loadChat: (id) => call("loadChat", id),
 
@@ -76,6 +120,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     // the agent's edits to a dirty buffer come back through onBufferSet. onOpenFile answers the agent's open_file.
     updateBuffer: (p, text) => call("bufferUpdate", p, text),
     onBufferSet: (cb) => on("editor:buffer-set", cb),
+    onReviewEdit: (cb) => { requestHandlers.reviewEdit = cb; },
+    onReviewCancel: (cb) => on("editor:review-cancel", cb),
     onOpenFile: (cb) => { requestHandlers.openFile = cb; return () => { if (requestHandlers.openFile === cb) delete requestHandlers.openFile; }; },
     // The agent's docx tools: {op, path, ...args} → the ONLYOFFICE plugin's result (editor/main.js onDocxRequest).
     onDocxRequest: (cb) => { requestHandlers.docx = cb; return () => { if (requestHandlers.docx === cb) delete requestHandlers.docx; }; },
@@ -86,7 +132,13 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     recoveryClear: (p) => call("recoveryClear", p),
 
     convert: (p, to) => call("convert", p, to),
+    retrievalModels: () => call("retrievalModels"),
+    retrievalJob: id => call("retrievalJob", id),
+    setRetrievalModels: patch => call("setRetrievalModels", patch),
+    piOptions: () => call("piOptions"),
+    onSettings,
     settings: {
+      openRouter: (action, value) => ipcRenderer.invoke("openrouter-key", action, value),
       get: () => call("settingsGet"),
       set: (patch) => call("settingsSet", patch),
     },

@@ -64,6 +64,8 @@ function fakeBridge(files, { settings: s0 = {}, chats = [], stored = {}, undo = 
     gitStatus: async () => ({ isRepo: false, hasRemote: false, branch: null, ahead: 0, behind: 0, changed: [], untracked: [], conflicted: [] }),
     onAgentEvent: (cb) => { (handlers.agentAll ??= []).push(cb); handlers.agent = (e) => { for (const h of handlers.agentAll) h(e); }; return () => {}; },
     agentBusy: async () => false,
+    piOptions: async () => ({ defaultModel: 'deepseek/deepseek-v4.1-flash-1017',
+      models: [{ id: 'deepseek/deepseek-chat', levels: ['low', 'high'] }] }),
     chats: async () => chats,
     loadChat: async (id) => { calls.loadChat.push(id); return stored[id]; },
     settings: {
@@ -82,8 +84,11 @@ async function boot(files, opts) {
   window.Range.prototype.getClientRects = () => Object.assign([], { item: () => null });
   window.Range.prototype.getBoundingClientRect = () => rect;
   window.Element.prototype.scrollIntoView = () => {};
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
   window.confirm = () => true;
   const bridge = fakeBridge(files, opts);
+  if (opts?.documents) bridge.api.literatureDocuments = async () => opts.documents;
   if (opts?.screenshot) bridge.api.screenshot = true;
   window.zapiskiEditor = bridge.api;
   window.eval(await bundle());
@@ -288,12 +293,15 @@ test('agent panel: the chats of the folder are listed and a stored chat loads; m
   assert.ok(r.$('.chat-item.assistant').textContent.includes('Earlier answer'));
 
   r.click(r.$('#agent-model'));
-  const box = r.$('#agent-model-input');
-  assert.ok(box);
-  box.value = 'deepseek/deepseek-chat';
-  box.dispatchEvent(new r.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   await wait(20);
-  assert.deepEqual(r.calls.settingsSet.at(-1), { model: 'deepseek/deepseek-chat' });
+  const box = r.$('#pi-model');
+  box.value = 'deepseek/deepseek-chat';
+  box.dispatchEvent(new r.window.Event('input'));
+  r.$('#pi-thinking').value = 'low';
+  r.$('#pi-instructions').value = 'Preserve spelling';
+  r.$('#pi-dialog form').dispatchEvent(new r.window.Event('submit', { cancelable: true }));
+  await wait(20);
+  assert.deepEqual(r.calls.settingsSet.at(-1), { model: 'deepseek/deepseek-chat', thinkingLevel: 'low', instructions: 'Preserve spelling' });
   assert.equal(r.$('#agent-model').textContent, 'deepseek/deepseek-chat');
 });
 
@@ -352,4 +360,126 @@ test('agent panel: an undone edit offers Redo (undo of the undo); after it the c
   assert.ok(!card.classList.contains('undone'));
   assert.equal(card.querySelector('button.undo').disabled, false);
   assert.equal(card.querySelector('button.redo'), null);
+});
+
+test('@ selects a literature document for the turn and the picker can clear it', async () => {
+  const doc = { docid: '#abc123', collection: 'lit', label: 'Asseraf — Electric News', citekey: 'asseraf2019' };
+  const r = await boot(FILES(), { documents: [doc] });
+  r.type('Quote @electric');
+  r.key('Enter');
+  const picker = r.$('#agent-document');
+  assert.equal(picker.value, doc.docid);
+  assert.equal(r.input().value, 'Quote ');
+  picker.value = '';
+  picker.dispatchEvent(new r.window.Event('change'));
+  picker.value = doc.docid;
+  picker.dispatchEvent(new r.window.Event('change'));
+  r.key('Enter');
+  await wait(10);
+  assert.deepEqual(r.calls.agentSend.at(-1)[1].context.literatureDocument, doc);
+  assert.equal(picker.disabled, true);
+});
+
+test('mode is sent on each turn and a new chat starts in review mode', async () => {
+  const r = await boot(FILES());
+  const mode = r.$('#agent-mode');
+  assert.equal(mode.value, 'agent');
+  mode.value = 'ask';
+  mode.dispatchEvent(new r.window.Event('change'));
+  r.type('Explain this section');
+  r.key('Enter');
+  await wait(10);
+  assert.equal(r.calls.agentSend[0][1].context.agentMode,'ask');
+  assert.equal(mode.disabled, true);
+  r.click(r.$('#agent-new'));
+  assert.equal(mode.value,'agent');
+});
+
+test('live selection is visible before send and clearing it removes the attached passage', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="main.tex"]'));
+  await wait(40);
+  const view = r.$('.cm-content').cmTile.root.view;
+  const line = view.state.doc.line(2);
+  view.dispatch({ selection:{anchor:line.to,head:line.from} });
+  const card = r.$('#agent-selection');
+  assert.equal(card.hidden,false);
+  assert.match(card.textContent,/main.tex · L2 · 2 words/);
+  assert.equal(card.querySelector('.selection-snippet').textContent, 'Old line.');
+  assert.equal(r.calls.agentSend.length,0);
+  r.click(card.querySelector('.selection-clear'));
+  assert.equal(card.hidden,true);
+  r.type('Explain this file');
+  r.key('Enter');
+  assert.equal(r.calls.agentSend[0][1].context.selection,undefined);
+});
+
+test('a selected PDF passage is attached as read-only reference material', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="main.tex"]'));
+  await wait(40);
+  const page = r.window.document.createElement('div');
+  page.className = 'pdf-page';
+  page.dataset.page = '3';
+  page.textContent = 'A passage from the compiled PDF.';
+  r.$('#pdf-pane').append(page);
+  r.window.getSelection().selectAllChildren(page);
+  r.window.document.dispatchEvent(new r.window.Event('selectionchange'));
+  assert.match(r.$('#agent-selection').textContent,/PDF p. 3/);
+  r.type('Explain this');
+  r.key('Enter');
+  const c = r.calls.agentSend[0][1].context;
+  assert.equal(c.agentMode,'ask');
+  assert.equal(c.pdfSelection.text,page.textContent);
+  assert.equal(c.selection,undefined);
+});
+
+test('a selection made during a running turn queues a new, accurately scoped follow-up', async () => {
+  const r = await boot(FILES());
+  r.click(r.$('[data-path="main.tex"]'));
+  await wait(45);
+  r.type('Explain the argument');
+  r.key('Enter');
+  const view = r.$('.cm-content').cmTile.root.view;
+  const line = view.state.doc.line(2);
+  view.dispatch({selection:{anchor:line.from,head:line.from+3}});
+  r.type('Revise this');
+  r.key('Enter');
+  assert.equal(r.calls.agentSteer.length,0);
+  const context = r.calls.agentFollowUp[0][2];
+  assert.equal(context.selection,'Old');
+  assert.equal(context.selectionStart,line.from);
+  assert.deepEqual(context.selectionLines,[2,2]);
+});
+
+test('copy original message, code, reply and tool output without losing selected streaming text', async () => {
+  const r = await boot(FILES());
+  const copied = [];
+  Object.defineProperty(r.window.navigator,'clipboard',{value:{writeText: async s => copied.push(s)}});
+  r.type('My message');
+  r.key('Enter');
+  await wait(10);
+  const chatId = r.chatId();
+  const first = 'First **words**\n\n~~~sql\nSELECT 42;\n~~~\n';
+  r.emit({type:'text',chatId,delta:first});
+  const selection = r.window.getSelection();
+  selection.selectAllChildren(r.$('.assistant strong'));
+  r.emit({type:'text',chatId,delta:'More'});
+  assert.equal(selection.toString(),'words');
+  selection.removeAllRanges();
+  r.window.document.dispatchEvent(new r.window.Event('selectionchange'));
+  r.emit({type:'tool_start',chatId,toolId:'t',name:'sqlite_query',input:{}});
+  r.emit({type:'tool_end',chatId,toolId:'t',name:'sqlite_query',input:{},output:'42'});
+  for (const b of r.$$('.chat-copy')) r.click(b);
+  assert.deepEqual(copied,['My message','SELECT 42;\n',first+'More','42']);
+});
+
+test('a setup failure leaves the message ready to retry after configuring the key', async () => {
+  const r = await boot(FILES());
+  r.type('Check this citation');
+  r.key('Enter');
+  await wait(20);
+  r.sends.shift()({turnId:null,error:'OPENROUTER_API_KEY is not set'});
+  await wait(20);
+  assert.equal(r.input().value,'Check this citation');
 });

@@ -39,14 +39,14 @@ export class BibError extends Error {
 }
 
 // Throws BibError (naming file and line of every malformed entry) rather than skipping them.
-export async function bibKeys(folder) {
+export async function bibKeys(folder, {includeEntries = false, buffers} = {}) {
   ensureInit();
   const root = fs.realpathSync(folder);
   const keys = [];
   const errors = [];
   for (const abs of findBibFiles(root)) {
     const rel = path.relative(root, abs);
-    const text = fs.readFileSync(abs, 'utf8');
+    const text = buffers?.get(rel) ?? fs.readFileSync(abs, 'utf8');
     const lib = parse(text);
     for (const err of lib.errors) {
       const at = err.input ? text.indexOf(err.input) : -1;
@@ -58,7 +58,8 @@ export async function bibKeys(folder) {
       // verbatim: the parser's own title field is sentence-cased, which would alter the user's text
       let year = f.year;
       if (!year && typeof f.date === 'string') year = (/^\s*(\d{4})/.exec(f.date) || [])[1] || '';
-      keys.push({ key: e.key, title: e.verbatim.title ?? '', year: year || '', file: rel });
+      keys.push({ key: e.key, title: e.verbatim.title ?? '', year: year || '', file: rel,
+        ...(includeEntries ? {entry:e.input, doi:e.verbatim.doi ?? '', isbn:e.verbatim.isbn ?? ''} : {}) });
     }
   }
   if (errors.length) throw new BibError(errors);

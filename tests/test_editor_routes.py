@@ -145,3 +145,10 @@ def test_optimize_keeps_chats_whole(cli_env):
         assert row["title"] == "t3" and json.loads(row["messages_json"]) == ["x" * 100_000, 3]
     finally:
         store.close()
+
+
+def test_citation_sources_include_generated_keys(client, cli_env):
+    docid = _set_meta(cli_env, "short.md", title="Al-Umma and the Press", creators="Ahmed Boucherf", year="1930")
+    rows = client.get("/api/editor/citation-sources").json()
+    assert any(r["key"] == "boucherf1930al" and r["docid"] == docid for r in rows)
+    assert all("raw_text" not in r for r in rows)

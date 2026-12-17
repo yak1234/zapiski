@@ -4,6 +4,7 @@
 // sends is checked to resolve inside that folder (symlinks followed).
 import fs from 'node:fs';
 import path from 'node:path';
+import { listSkills, readSkill, saveSkill, withSkill, checkVale } from './skills.mjs';
 import { bibKeys } from './bib.mjs';
 import * as gitsync from './gitsync.mjs';
 import { Compiler } from './latex/compile.mjs';
@@ -50,6 +51,22 @@ export async function listTree(folder) {
 
 export async function readFile(folder, p) {
   return fs.promises.readFile(resolveInside(folder, p).abs, 'utf8');
+}
+
+export async function createDocument(folder, name, format) {
+  const stem = name.trim().replace(/\.(tex|md|docx)$/i, '').trim();
+  if (!stem || /^[.]/.test(stem) || /[\\/:\x00-\x1f]/.test(stem)) throw new Error('Enter a file name without a folder path.');
+  if (!['tex', 'md', 'docx'].includes(format)) throw new Error('Unknown document type');
+  const filename = stem + '.' + format;
+  const data = format === 'docx' ? await fs.promises.readFile(new URL('../assets/blank.docx', import.meta.url))
+    : format === 'tex' ? '\\documentclass{article}\n\n\\begin{document}\n\nWrite here.\n\n\\end{document}\n' : '';
+  try {
+    await fs.promises.writeFile(resolveInside(folder, filename).abs, data, { flag: 'wx' });
+  } catch (e) {
+    if (e.code === 'EEXIST') throw new Error(filename + ' already exists. Choose another name.');
+    throw e;
+  }
+  return filename;
 }
 
 export async function writeFile(folder, p, text) {
@@ -105,7 +122,7 @@ const checkInclude = (folder, opts = {}) => {
  * Injectable for tests: createHost, compiler, synctex, watchFn, fetchFn, convertFn, docxTimeoutMs.
  */
 export function createEditorSession({
-  folder, baseUrl, send,
+  folder, baseUrl, send, pdfAction,
   createHost = async (opts) => (await import('./agent/runtime.mjs')).createAgentHost(opts),
   compiler: givenCompiler, synctex = synctexDefault, watchFn = fs.watch, fetchFn = globalThis.fetch,
   docxTimeoutMs = DOCX_TIMEOUT_MS,
@@ -122,7 +139,7 @@ export function createEditorSession({
   const buffers = new Map(); // folder-relative path → dirty text, mirrored from the window
   const pending = new Map(); // request id → {resolve, reject}
   let nextId = 1;
-  let lastPdf = null;
+  let lastPdf = null, lastGoodPdf = null;
   let watcher = null;
   let closed = false;
 
@@ -135,7 +152,7 @@ export function createEditorSession({
     return new Promise((resolve, reject) => {
       let timer = null;
       const done = (f) => (v) => { clearTimeout(timer); f(v); };
-      pending.set(id, { resolve: done(resolve), reject: done(reject) });
+      pending.set(id, { kind, chatId: payload?.chatId, resolve: done(resolve), reject: done(reject) });
       if (timeoutMs) {
         timer = setTimeout(() => {
           if (!pending.delete(id)) return;
@@ -174,6 +191,7 @@ export function createEditorSession({
     if (r.pdfPath) lastPdf = r.pdfPath;
     let pdf = null;
     if (r.pdfPath) { try { pdf = new Uint8Array(fs.readFileSync(r.pdfPath)); } catch (e) { r.log = `${r.log ?? ''}\nCould not read the PDF ${r.pdfPath}: ${e.message}\n`; } }
+    if (r.ok && pdf) lastGoodPdf = {file:r.pdfPath, bytes:pdf};
     const result = { ...r, main: mainRel, engine, pdf, source };
     push('editor:compile', result);
     return result;
@@ -194,6 +212,15 @@ export function createEditorSession({
   }
 
   const ui = {
+    reviewEdit: change => request('reviewEdit', change),
+    cancelReview(chatId) {
+      for (const [id, pendingRequest] of pending) {
+        if (pendingRequest.kind !== 'reviewEdit' || pendingRequest.chatId !== chatId) continue;
+        pending.delete(id);
+        pendingRequest.resolve(false);
+        push('editor:review-cancel', chatId);
+      }
+    },
     async openFile({ path: p, line } = {}) {
       const rel = resolveInside(root, p).rel;
       await request('openFile', { path: rel, line });
@@ -227,7 +254,7 @@ export function createEditorSession({
   let host = null;
   const agentReady = (async () => {
     const h = await createHost({
-      folder: root, mode: 'editor', model: getSettings(root).model ?? DEFAULT_MODEL, baseUrl, ui,
+      folder: root, mode: 'editor', model: getSettings(root).model ?? DEFAULT_MODEL, getPreferences: () => getSettings(root), baseUrl, ui,
       onEvent: (e) => push('editor:agent-event', e),
     });
     host = h;
@@ -263,16 +290,24 @@ export function createEditorSession({
   return {
     folder: root,
     agentReady,
+    reviewEdit: ui.reviewEdit,
     docxBridge: ui.docx, // for the e2e test (main.js exposes sessions only under ZAPISKI_E2E=1)
     _setLastPdf(p) { lastPdf = p; },
 
     listTree: () => listTree(root),
+    createDocument: (name, format) => createDocument(root, name, format),
     readFile: (p) => readFile(root, p),
     writeFile: async (p, text) => { await writeFile(root, p, text); await authorWrote(p); },
     readFileBytes: (p) => readFileBytes(root, p),
     writeFileBytes: async (p, bytes) => { await writeFileBytes(root, p, bytes); await authorWrote(p); },
     mainFiles: () => mainFiles(root),
     bibKeys: () => bibKeys(root),
+    citationSources: () => serveJson(fetchFn, `${baseUrl}/api/editor/citation-sources`),
+    citationText: async (docid) => {
+      const doc = await serveJson(fetchFn, `${baseUrl}/api/document?full=true&ref=${encodeURIComponent(docid)}`);
+      if (doc.docid !== docid) throw Error('Source changed. Refresh the citation check.');
+      return doc.text;
+    },
 
     watch() {
       if (watcher) return;
@@ -305,14 +340,29 @@ export function createEditorSession({
     agentBusy: async () => (host ? host.turnActive() : false),
     defaultCommitMessage: () => gitsync.DEFAULT_COMMIT_MESSAGE,
 
-    agentSend: async (chatId, msg) => (await agent()).send(chatId, msg),
+    listSkills, readSkill, saveSkill, checkVale,
+    pdfAction: action => {
+      if (!lastGoodPdf) throw Error('Compile a PDF first.');
+      return pdfAction(action, lastGoodPdf);
+    },
+    agentSend: async (chatId, msg) => (await agent()).send(chatId, {...msg, context:withSkill(msg.context)}),
     agentSteer: async (chatId, text) => (await agent()).steer(chatId, text),
-    agentFollowUp: async (chatId, text, context) => (await agent()).followUp(chatId, text, context),
+    agentFollowUp: async (chatId, text, context) => (await agent()).followUp(chatId, text, withSkill(context)),
     agentStop: async (chatId) => (await agent()).stop(chatId),
     agentUndoEdit: async (chatId, editId) => (await agent()).undoEdit(chatId, editId),
     agentUndoTurn: async (chatId, turnId) => (await agent()).undoTurn(chatId, turnId),
     agentUndoUndo: async (chatId, undoId) => (await agent()).undoUndo(chatId, undoId),
 
+    literatureDocuments: async () => {
+      const collections = await serveJson(fetchFn, baseUrl + '/api/collections');
+      const groups = await Promise.all(collections.map(async ({ name }) => {
+        const docs = await serveJson(fetchFn, baseUrl + '/api/collections/' + encodeURIComponent(name) + '/documents');
+        return docs.map(({ docid, citekey, label, title }) => ({ docid, collection: name, citekey, label: label || title || docid }));
+      }));
+      return groups.flat();
+    },
+    corpora: async () => (await serveJson(fetchFn, `${baseUrl}/api/corpora`))
+      .map(({ key, name, papers }) => ({ key, name, papers })),
     chats: () => serveJson(fetchFn, `${baseUrl}/api/editor/chats?folder=${encodeURIComponent(root)}`),
     loadChat: (id) => serveJson(fetchFn, `${baseUrl}/api/editor/chats/${encodeURIComponent(id)}`),
 
@@ -322,6 +372,17 @@ export function createEditorSession({
       return convertFn(root, rel, to);
     },
 
+    retrievalModels: () => serveJson(fetchFn, baseUrl + '/api/editor/models'),
+    retrievalJob: id => serveJson(fetchFn, baseUrl + '/api/jobs/' + encodeURIComponent(id)),
+    setRetrievalModels: async patch => {
+      const res = await fetchFn(baseUrl + '/api/editor/models', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.error || 'Could not save retrieval models');
+      return data;
+    },
+    piOptions: async () => (await agent()).preferences(),
     settingsGet: () => getSettings(root),
     settingsSet: (patch) => setSettings(root, patch),
 
@@ -360,8 +421,9 @@ export function createEditorSession({
 
 // Names of the session methods the window may call (main.js registers one 'editor:<name>' channel for each).
 export const BRIDGE_METHODS = [
-  'listTree', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'watch',
+  'listTree', 'createDocument', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'citationSources', 'citationText', 'watch',
   'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
   'defaultCommitMessage', 'agentBusy', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn', 'agentUndoUndo',
-  'chats', 'loadChat', 'convert', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
+  'listSkills', 'readSkill', 'saveSkill', 'checkVale', 'pdfAction',
+  'literatureDocuments', 'corpora', 'chats', 'loadChat', 'convert', 'retrievalModels', 'retrievalJob', 'setRetrievalModels', 'piOptions', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
 ];

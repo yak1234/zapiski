@@ -449,3 +449,20 @@ test("the window's save of an agent docx edit (during the docx request) is the a
   assert.deepEqual(log.filter((x) => x[0] === 'authorWrite'), [['authorWrite', 'paper.docx']]);
   await s.dispose();
 });
+
+test('shared settings migrate without sharing shell permissions or editor state', () => {
+  const dir = process.env.ZAPISKI_CONFIG_DIR = tmp('zapiski-shared-');
+  const a = fs.realpathSync(project().folder), b = fs.realpathSync(project().folder);
+  fs.writeFileSync(path.join(dir,'editor-settings.json'),JSON.stringify({
+    [a]:{theme:'helix',shellAccess:{mode:'full',rules:[]},fontSize:18},
+    [b]:{theme:'light',autosave:true},
+  }));
+  recent.addRecent(a);
+  assert.deepEqual(settings.getAppSettings(),{theme:'helix'});
+  assert.throws(()=>settings.setAppSettings({shellAccess:{mode:'full',rules:[]}}),/unknown setting/);
+  assert.throws(()=>settings.setAppSettings({readingSize:100}));
+  settings.setAppSettings({readingSize:20,theme:'nord'});
+  settings.setSettings(b,{searchMode:'keyword',theme:null});
+  assert.deepEqual(settings.getSettings(b),{readingSize:20,searchMode:'keyword',autosave:true});
+  assert.deepEqual(settings.getSettings(a),{readingSize:20,searchMode:'keyword',fontSize:18,shellAccess:{mode:'full',rules:[]}});
+});

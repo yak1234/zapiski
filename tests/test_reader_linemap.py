@@ -164,3 +164,13 @@ def test_desktop_blocks_same_origin_path_navigation():
     guard = main[main.index('"will-navigate"'):]
     guard = guard[: guard.index("});")]
     assert 'pathname' in guard and 'path !== "/"' in guard and "preventDefault" in guard
+
+
+def test_readwise_multiline_cells_keep_row_locations():
+    source = "|\n Chapter\n |\n Page\n |\n| --- | --- |\n|\n 1.\n\n *Printing*\n |\n 27\n |"
+    result = _run(source, first_line=261)
+    assert result["blocks"][0]["kind"] == "table"
+    html = result["html"][0]
+    assert '<tr data-ls="267" data-le="273"' in html
+    assert "<em>Printing</em>" in html
+    assert "<table" not in _run(source[:-1])["html"][0]

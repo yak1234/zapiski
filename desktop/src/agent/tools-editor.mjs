@@ -1,6 +1,7 @@
 // Editor tools: compile, open a file in the UI, list bib keys, insert a verified quote with citation.
 import path from 'node:path';
 import { Type } from 'typebox';
+import { citationTool, projectSource } from './tools-citation.mjs';
 import { bibKeys } from '../bib.mjs';
 import { checkCiteKeys, newQuotes, verifyQuote } from '../quotes.mjs';
 import { zapiskiFetch } from './tools-zapiski.mjs';
@@ -44,7 +45,7 @@ const texEscape = (s) => s.replace(/[\\%&#_{}$~^]/g, (c) => TEX_ESC[c] ?? `\\${c
 
 const fmtProblem = (p) => `${p.severity} ${p.file ?? ''}${p.line ? `:${p.line}` : ''} ${p.message}`;
 
-export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, applyEdit, bibKeysFn = bibKeys }) {
+export function editorTools({ buffers, getDocument, folder, compiler, ui, baseUrl, getCompileArgs, applyEdit, bibKeysFn = bibKeys }) {
   const compile = {
     name: 'compile',
     label: 'Compile',
@@ -82,7 +83,7 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
     parameters: Type.Object({}),
     async execute() {
       try {
-        const rows = await bibKeysFn(folder);
+        const rows = await bibKeysFn(folder, {buffers});
         return text(rows.map((r) => `${r.key}\t${r.year ?? ''}\t${r.title ?? ''}\t${r.file ?? ''}`).join('\n') || 'No bib entries', { rows });
       } catch (e) {
         return text(`Error: ${e.message}`);
@@ -93,7 +94,7 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
   const insert_quote = {
     name: 'insert_quote',
     label: 'Insert verified quote',
-    description: 'Insert a quotation with its citation after afterText (which must occur exactly once). One space is put between afterText and the quotation unless afterText ends in whitespace or one of ( [ { ~. LaTeX: \\enquote{quote}\\parencite{key}; Markdown: "quote" [key]. Only if citeKey is in bib_keys and quoteText occurs verbatim in lines fromLine-toLine of the Zapiski document ref; otherwise nothing is inserted and the reason is returned.',
+    description: 'Insert a quotation with its citation after afterText (which must occur exactly once). One space is put between afterText and the quotation unless afterText ends in whitespace or one of ( [ { ~. LaTeX: \\enquote{quote}\\parencite{key}; Markdown: "quote" [key]. Only if citeKey uniquely identifies the fetched source in bib_keys and quoteText occurs verbatim in lines fromLine-toLine of the Zapiski document ref; otherwise nothing is inserted and the reason is returned.',
     parameters: Type.Object({
       path: Type.String(), afterText: Type.String(), quoteText: Type.String(),
       ref: Type.String({ description: 'Zapiski document ref (#docid, citekey, path)' }),
@@ -103,18 +104,49 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
       const ext = path.extname(p).toLowerCase();
       const markdown = ext === '.md' || ext === '.markdown';
       if (ext !== '.tex' && !markdown) return text(`Nothing inserted: ${p} is neither LaTeX (.tex) nor Markdown (.md).`);
-      let keys;
+      if (!Number.isInteger(fromLine) || !Number.isInteger(toLine) || fromLine < 1 || toLine < fromLine)
+        return text('Nothing inserted: invalid line range.');
+      let entries, bibliography;
       try {
-        keys = (await bibKeysFn(folder)).map((k) => k.key);
+        bibliography = await bibKeysFn(folder, {buffers, includeEntries:true});
+        entries = bibliography.filter(k => k.key === citeKey);
       } catch (e) {
         return text(`Nothing inserted: ${e.message}`);
       }
-      if (!keys.includes(citeKey)) return text(`Nothing inserted: cite key ${citeKey} is not in the folder's .bib files. Add the entry first (bibtex_for), then insert.`);
+      if (entries.length > 1) return text('Nothing inserted: duplicate bibliography key ' + citeKey);
+      if (!entries.length) return text(`Nothing inserted: cite key ${citeKey} is not in the folder's .bib files. Add the entry first (bibtex_for), then insert.`);
       let passage;
       try {
         passage = await zapiskiFetch(baseUrl, `/api/document?${new URLSearchParams({ ref, from: String(fromLine), count: String(toLine - fromLine + 1) })}`);
       } catch (e) {
         return text(`Nothing inserted: ${e.message}`);
+      }
+      const pinned = getDocument?.();
+      if (pinned && passage.docid !== pinned.docid) return text('Nothing inserted: use the selected document.');
+      let expected = passage.citekey;
+      if (passage.meta?.meta_doi) {
+        try {
+          const verified = projectSource(bibliography, passage);
+          if (verified) expected = verified.key;
+          else if (entries[0].doi) return text('Nothing inserted: check the source DOI, title and year.');
+        } catch (err) {
+          return text('Nothing inserted: ' + err.message);
+        }
+      }
+      if (!expected) {
+        try {
+          expected = (await zapiskiFetch(baseUrl, '/api/bibtex?docid=' + encodeURIComponent(passage.docid))).key;
+        } catch {
+          return text('Nothing inserted: this document has no verifiable bibliography key.');
+        }
+      }
+      if (expected !== citeKey) return text('Nothing inserted: this passage belongs to ' + expected + ', not ' + citeKey);
+      const entry = entries[0];
+      const normalize = title => title.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+      const title = passage.meta?.meta_title || passage.title;
+      if ((title && normalize(title) !== normalize(entry.title || '')) ||
+          (passage.meta?.meta_year && entry.year && String(passage.meta.meta_year) !== String(entry.year))) {
+        return text('Nothing inserted: the bibliography metadata for ' + citeKey + ' disagrees with the source. Check its title and year.');
       }
       const v = verifyQuote(quoteText, passage.text);
       if (!v.ok) return text(`Nothing inserted: ${v.reason}`);
@@ -122,9 +154,9 @@ export function editorTools({ folder, compiler, ui, baseUrl, getCompileArgs, app
       const sep = /[\s([{~]$/.test(afterText) ? '' : ' ';
       const r = await applyEdit(p, afterText, afterText + sep + insertion);
       if (!r.details?.edited) return r;
-      return text(`Inserted verified quote with citation ${citeKey} in ${p} (lines ${passage.line_start}-${passage.line_end} of ${passage.file})`, { inserted: true, passageText: passage.text });
+      return text(`Inserted verified quote with citation ${citeKey} in ${p} (lines ${passage.line_start}-${passage.line_end} of ${passage.file})`, { inserted: true, passageText: passage.text, evidence: [{ citekey: citeKey, text: passage.text }] });
     },
   };
 
-  return [compile, open_file, bib_keys, insert_quote];
+  return [compile, open_file, bib_keys, insert_quote, citationTool({folder, buffers, getDocument, baseUrl})];
 }

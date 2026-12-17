@@ -16,15 +16,32 @@ async function api(path, opts = {}) {
   return data;
 }
 
-const state = { status: null, collections: [], activeCol: null, docs: [], doc: null, mode: "hybrid", jobId: null };
+const state = { searchId: 0, sources: [], status: null, collections: [], activeCol: null, docs: [], doc: null, mode: "hybrid", jobId: null };
 
 /* ---------- views ---------- */
 function show(view) {
-  $$(".views button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
-  $$(".view").forEach((v) => v.classList.toggle("on", v.id === `view-${view}`));
+  const reading = view === "reader" || view === "press";
+  if (reading) view = state.corpus ? "press" : "reader";
+  $$(".views [data-view]").forEach(b => b.classList.toggle("on", b.dataset.view === (reading ? "reader" : view)));
+  $$(".view").forEach(v => v.classList.toggle("on", v.id === "view-" + view));
+  $(".archive").hidden = !state.corpus;
+  $("#literature-list").hidden = !!state.corpus;
+  $$("#col-list button").forEach(b => b.classList.toggle("on", !state.corpus && state.activeCol === b.dataset.col));
+  $$("#corpus-list button").forEach(b => b.classList.toggle("on", state.corpus?.key === b.dataset.key));
+  if (view === "nlp") analysis.sources();
+  if (view === "search") $("#s-query").focus();
   if (view === "collections") renderCollections();
 }
-$$(".views button").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+$$(".views [data-view]").forEach(b => b.onclick = () => show(b.dataset.view));
+$("#find-doc").onclick = () => { $("#scope").value = "all"; updateScope(); show("search"); };
+if (desktop?.openEditor) {
+  desktop.onTab?.(show);
+  $$("[data-desktop], [data-write]").forEach(el => el.hidden = false);
+  $$("[data-write]").forEach(b => b.onclick = async () => {
+    try { await desktop.openEditor(!b.closest("nav")); }
+    catch (e) { alert("Could not open the editor. " + e.message); }
+  });
+}
 $("#side-add").addEventListener("click", () => { show("collections"); $("#a-path").focus(); });
 
 /* ---------- status ---------- */
@@ -44,7 +61,7 @@ async function refreshStatus() {
   } else if (st.pending > 0) {
     $("#health").innerHTML = `<span class="dot busy"></span>${fmt(st.pending)} chunks not embedded`;
   } else {
-    $("#health").innerHTML = `<span class="dot ok"></span>${fmt(st.documents)} documents · index OK`;
+    $("#health").innerHTML = `<span class="dot ok"></span>${fmt(st.documents)} literature documents · index OK`;
   }
   renderModels();
 }
@@ -56,9 +73,16 @@ async function loadCollections() {
     state.activeCol = state.collections[0]?.name ?? null;
   }
   $("#col-list").innerHTML = state.collections
-    .map((c) => `<button class="col-item ${c.name === state.activeCol ? "on" : ""}" data-col="${esc(c.name)}"><span>${esc(c.name)}</span><span class="muted">${fmt(c.docs)}</span></button>`)
+    .map((c) => `<button class="col-item ${!state.corpus && c.name === state.activeCol ? "on" : ""}" data-col="${esc(c.name)}"><span>${esc(c.name.replaceAll("_", " ").replace(/\b\w/g, c => c.toUpperCase()))}</span><span class="muted">${fmt(c.docs)}</span></button>`)
     .join("") || `<div class="muted small" style="padding:6px 8px">No collections yet.</div>`;
-  $$("#col-list .col-item").forEach((b) => b.addEventListener("click", () => { state.activeCol = b.dataset.col; loadCollections(); }));
+  $$("#col-list .col-item").forEach((b) => b.addEventListener("click", () => {
+    if (state.corpus) { $("#scope").value = "literature"; updateScope(); }
+    state.corpus = null;
+    state.activeCol = b.dataset.col;
+    $("#doc-filter").value = "";
+    show("reader");
+    loadCollections();
+  }));
   $("#s-col").innerHTML = `<option value="">All collections</option>` +
     state.collections.map((c) => `<option ${c.name === state.activeCol ? "selected" : ""}>${esc(c.name)}</option>`).join("");
   await loadDocs();
@@ -71,20 +95,14 @@ async function loadDocs() {
 }
 
 // "container · source" under the label: where the paper appeared, and where its details came from.
-function docSub(d) {
-  const m = d.meta || {};
-  return [m.meta_container, m.meta_source].filter(Boolean).join(" · ");
-}
-
 function renderDocs() {
   const q = $("#doc-filter").value.trim().toLowerCase();
   const docs = state.docs.filter((d) => !q || `${d.label} ${d.title} ${d.authors || ""} ${d.citekey || ""} ${d.rel_path}`.toLowerCase().includes(q));
   $("#doc-list").innerHTML = docs
-    .map((d) => `<button class="doc ${state.doc?.docid === d.docid ? "on" : ""}" data-docid="${esc(d.docid)}">
-      <span class="t">${esc(d.label)}</span>
-      ${docSub(d) ? `<span class="s">${esc(docSub(d))}</span>` : ""}
-      <span class="m">${fmt(d.chunks)} chunks${d.citekey ? " · " + esc(d.citekey) : ""}</span></button>`)
-    .join("");
+    .map((d) => `<button class="doc ${state.doc?.docid === d.docid ? "on" : ""}" title="${esc(d.label)}" data-docid="${esc(d.docid)}">
+      <span class="s">${esc(d.label.split(" — ")[0])}</span>
+      <span class="t" dir="auto">${esc(d.label.split(" — ").slice(1).join(" — ") || d.title)}</span></button>`)
+    .join("") || `<p class="muted">${q ? "No matching documents. Try a shorter filter." : "Add a folder to the library to read its documents."}</p>`;
   $$("#doc-list .doc").forEach((b) => b.addEventListener("click", () => openDoc(b.dataset.docid)));
 }
 $("#doc-filter").addEventListener("input", renderDocs);
@@ -97,15 +115,163 @@ const R = window.ZapiskiReader;
 const md = R.createMarkdown(window.markdownit, window.markdownitFootnote);
 const CHUNK = 500;
 let renderSeq = 0;
+const positions = new Map();
+let fontSize = 19;
+let defaults = {};
+async function setupPreferences() {
+  const { settingsDialog, applySharedAppearance } = await import('./settings.js');
+  function apply(prefs) {
+    applySharedAppearance(prefs);
+    fontSize = prefs.readingSize || 19;
+    // Keep manual search choices when another view only changes appearance.
+    if (defaults.searchMode !== prefs.searchMode)
+      $('.seg [data-mode="' + (prefs.searchMode || 'hybrid') + '"]').click();
+    if (defaults.searchLimit !== prefs.searchLimit)
+      $('#s-limit').value = prefs.searchLimit || 10;
+    defaults = prefs;
+    updateCli();
+  }
+  const open = settingsDialog({
+    settings: desktop.settings,
+    retrievalModels: () => api('/api/editor/models'),
+    setRetrievalModels: body => api('/api/editor/models', {method:'POST',body}),
+    retrievalJob: id => api('/api/jobs/' + encodeURIComponent(id)),
+  }, apply, (title, e) => alert(title + '. ' + e.message), applySharedAppearance);
+  desktop.onSettings(apply);
+  apply(await desktop.settings.get());
+  const button = $('#pi-settings');
+  button.hidden = false;
+  button.onclick = () => open();
+  window.addEventListener('keydown', event => {
+    if ((event.metaKey || event.ctrlKey) && event.key === ',' && !document.querySelector('dialog[open]')) {
+      event.preventDefault();
+      open();
+    }
+  });
+}
+// Find in the displayed text without rewriting footnote links or the source-line map.
+function attachFind(tools) {
+  const view = tools.closest(".view");
+  const key = view.id + "-match";
+  const bar = document.createElement("form");
+  bar.hidden = true;
+  bar.className = "find-bar";
+  bar.innerHTML = `<input type="search" class="field small" dir="auto" placeholder="Find in text" aria-label="Find in text">
+    <span role="status"></span><button class="btn small" type="button">Previous</button>
+    <button class="btn small">Next</button><button class="btn small" type="button">Close</button>`;
+  tools.closest(".toolbar").after(bar);
+  const input = $("input", bar);
+  const [prev, , close] = $$("button", bar);
+  const find = document.createElement("button");
+  find.className = "btn small";
+  find.textContent = "Find";
+  tools.prepend(find);
+  let ranges = [], index = -1, timer;
+  function clear() {
+    clearTimeout(timer);
+    CSS.highlights.delete(key);
+    ranges = [];
+    index = -1;
+    $("span", bar).textContent = "";
+  }
+  function step(by) {
+    if (!ranges.length) return;
+    index = (index + by + ranges.length) % ranges.length;
+    const range = ranges[index];
+    CSS.highlights.set(key, new Highlight(range));
+    const wrap = $(".paper-wrap", view);
+    wrap.scrollTop += range.getBoundingClientRect().top - wrap.getBoundingClientRect().top - wrap.clientHeight / 3;
+    $("span", bar).textContent = `${index + 1} of ${ranges.length}`;
+  }
+  function run() {
+    clear();
+    const q = input.value.trim();
+    if (!q) return;
+    if (view.id === "view-reader" && state.render) renderUpTo(state.render.parsed.blocks.length - 1);
+    const walker = document.createTreeWalker($(".paper", view), NodeFilter.SHOW_TEXT);
+    const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement.closest("details:not([open]), .frontmatter:not(.target), .repeat-title") && !node.parentElement.getClientRects().length) continue;
+      for (const match of node.data.matchAll(pattern)) {
+        const range = new Range();
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        ranges.push(range);
+      }
+    }
+    if (ranges.length) step(1);
+    else $("span", bar).textContent = "No matches";
+  }
+  input.oninput = () => { clear(); timer = setTimeout(run, 160); };
+  bar.onsubmit = e => { e.preventDefault(); if (ranges.length) step(1); else run(); };
+  prev.onclick = () => step(-1);
+  close.onclick = () => { clear(); bar.hidden = true; input.value = ""; };
+  input.onkeydown = e => { if (e.key === "Escape") { e.preventDefault(); close.click(); } };
+  find.onclick = () => { bar.hidden = false; input.focus(); input.select(); };
+  window.addEventListener("keydown", e => {
+    if (view.classList.contains("on") && (e.metaKey || e.ctrlKey) && e.key === "f" && find.getClientRects().length) {
+      e.preventDefault();
+      find.click();
+    }
+  });
+}
+
+for (const tools of $$(".reading-tools")) {
+  tools.innerHTML = `<button class="btn small" aria-label="Decrease text size">A−</button>
+    <button class="btn small" aria-label="Increase text size">A+</button>
+    <button class="btn small" aria-pressed="false">Focus</button>`;
+  const [less, more, focus] = tools.children;
+  attachFind(tools);
+  function resize(delta) {
+    fontSize = Math.max(15, Math.min(28, fontSize + delta));
+    document.documentElement.style.setProperty("--reading-size", fontSize + "px");
+    desktop?.settings?.set({readingSize:fontSize}).then(prefs => { defaults = prefs; })
+      .catch(err => alert("Could not save reading size. " + err.message));
+  }
+  less.onclick = () => resize(-1);
+  more.onclick = () => resize(1);
+  focus.onclick = () => {
+    const on = tools.closest(".view").classList.toggle("focused");
+    focus.setAttribute("aria-pressed", String(on));
+    focus.textContent = on ? "Show sidebar" : "Focus";
+  };
+}
+$("#source-lines").onclick = () => {
+  const on = $("#r-paper").classList.toggle("with-source");
+  $("#source-lines").setAttribute("aria-pressed", String(on));
+};
+function outline(parsed) {
+  const select = $("#contents");
+  select.replaceChildren(new Option("Contents", ""), new Option("Beginning", "top"));
+  for (const block of parsed.blocks) {
+    if (block.kind !== "heading") continue;
+    const title = parsed.tokens[block.start + 1].content.trim();
+    if (title && parsed.tokens[block.start].attrGet("class") !== "repeat-title") select.add(new Option(title.slice(0, 130), String(block.ls)));
+  }
+  select.onchange = () => {
+    if (select.value === "top") { $("#r-wrap").scrollTop = 0; setLoc(1); }
+    else if (select.value) jumpTo(Number(select.value));
+    select.value = "";
+  };
+}
 
 async function openDoc(docid, line = null, lineEnd = null) {
+  state.corpus = null;
   show("reader");
+  if (state.doc) positions.set(state.doc.docid, $("#r-wrap").scrollTop);
+  $("#view-reader .find-bar button:last-child").click();
   const seq = ++renderSeq;
+  state.doc = state.render = null;
+  $("#r-copy").disabled = true;
+  $("#contents").replaceChildren();
+  $("#r-loc").textContent = "";
   $("#r-paper").innerHTML = `<p class="muted">Opening…</p>`;
   let doc;
   try {
     doc = await api(`/api/document?ref=${encodeURIComponent(docid)}&full=1`);
   } catch (e) {
+    if (seq !== renderSeq) return;
     $("#r-paper").innerHTML = `<div class="err">${esc(e.message)}</div>`;
     return;
   }
@@ -117,12 +283,24 @@ async function openDoc(docid, line = null, lineEnd = null) {
   const r = { seq, parsed, next: 0, t0, parseMs: performance.now() - t0, firstMs: null, totalMs: null, done: false };
   state.render = r;
   window.zapiskiRender = r; // timings, read by the desktop screenshot check
-  $("#r-paper").innerHTML = `<div class="md" id="r-md"></div>`;
-  $("#r-docid").textContent = doc.docid;
-  $("#r-cite").textContent = doc.citekey ? `@${doc.citekey}` : "No citekey";
+  const [author, ...title] = doc.label.split(" — ");
+  $("#r-paper").innerHTML = `<header class="source">${esc(author)}
+    ${doc.citekey ? " · @" + esc(doc.citekey) : ""}<span class="mono">${esc(doc.docid)}</span></header>
+    <h1 class="book-title" dir="auto">${esc(title.join(" — "))}</h1><div class="md" id="r-md"></div>`;
+  const firstHeading = parsed.blocks.find(b => b.kind === "heading");
+  if (firstHeading && firstHeading.index <= 2 &&
+      parsed.tokens[firstHeading.start + 1].content.trim().toLowerCase() === title.join(" — ").toLowerCase()) {
+    parsed.tokens[firstHeading.start].attrSet("class", "repeat-title");
+  }
+  outline(parsed);
   $("#r-copy").disabled = false;
+  const saved = positions.get(doc.docid);
   if (line) jumpTo(line, lineEnd ?? line);
-  else { renderUpTo(Math.min(CHUNK, parsed.blocks.length) - 1); $("#r-wrap").scrollTop = 0; setLoc(1); }
+  else {
+    renderUpTo(saved ? parsed.blocks.length - 1 : CHUNK - 1);
+    $("#r-wrap").scrollTop = saved || 0;
+    setLoc(1);
+  }
   r.firstMs = performance.now() - t0;
   scheduleRest(r);
 }
@@ -167,20 +345,25 @@ function jumpTo(lo, hi = lo) {
   if (!targets.length) targets = roots.slice(0, 1); // the line is blank: the next block
   targets.forEach((el) => el.classList.add("target"));
   targets[0]?.scrollIntoView({ block: "center" });
+  r.jumpScroll = $("#r-wrap").scrollTop;
   setLoc(lo);
 }
 
 function setLoc(line) {
   if (!state.doc) return;
-  $("#r-loc").textContent = `${state.doc.label} · L${fmt(line)} of ${fmt(state.doc.total_lines)}`;
+  $("#r-loc").textContent = `Line ${fmt(line)} of ${fmt(state.doc.total_lines)}`;
+  $("#r-loc").title = state.doc.label;
   state.docLine = line;
 }
 
 $("#r-wrap").addEventListener("scroll", () => {
   if (!state.doc) return;
+  if (state.render?.jumpScroll === $("#r-wrap").scrollTop) return;
+  if (state.render) state.render.jumpScroll = null;
   const wrap = $("#r-wrap").getBoundingClientRect();
   const el = document.elementFromPoint(wrap.left + wrap.width / 2, wrap.top + 40)?.closest("[data-ls]");
-  if (el) setLoc(Number(el.dataset.ls));
+  if ($("#r-wrap").scrollTop === 0) setLoc(1);
+  else if (el) setLoc(Number(el.dataset.ls));
 });
 
 // In-page links (footnotes and their back links): render everything, then scroll there.
@@ -204,6 +387,7 @@ $("#r-paper").addEventListener("click", (ev) => {
   const block = el.closest("[data-ls]") || el;
   block.classList.add("target");
   block.scrollIntoView({ block: "center" });
+  state.render.jumpScroll = $("#r-wrap").scrollTop;
   if (block.dataset.ls) setLoc(Number(block.dataset.ls));
 });
 
@@ -225,7 +409,10 @@ window.addEventListener("hashchange", openFromHash);
 
 $("#r-copy").addEventListener("click", async () => {
   if (!state.doc) return;
-  await navigator.clipboard.writeText(`${state.doc.label}, ${state.doc.docid}:${state.docLine || 1}`);
+  const selection = window.getSelection();
+  const start = selection.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0).startContainer : null;
+  const selectedLine = start && $("#r-md").contains(start) && (start.parentElement?.closest("[data-ls]")?.dataset.ls);
+  await navigator.clipboard.writeText(`${state.doc.label}, ${state.doc.docid}:${selectedLine || state.docLine || 1}`);
   $("#r-copy").textContent = "Copied";
   setTimeout(() => ($("#r-copy").textContent = "Copy reference"), 1200);
 });
@@ -241,6 +428,8 @@ function searchBody() {
   const kinds = $$(".kinds input:checked").map((i) => i.value);
   return {
     mode: state.mode,
+    rerank: defaults.rerank !== false,
+    query: $("#s-query").value.trim(),
     intent: $("#s-intent").value,
     lex: $("#s-lex").value,
     vec: $("#s-vec").value,
@@ -257,10 +446,12 @@ function shq(s) { return `'${s.replace(/'/g, "'\\''")}'`; }
 function updateCli() {
   const b = searchBody();
   const parts = [];
-  if (b.mode === "keyword") parts.push(`zapiski search ${shq(b.lex || b.vec || "")}`);
-  else if (b.mode === "meaning") parts.push(`zapiski vsearch ${shq(b.vec || b.lex || "")}`);
+  if (b.mode === "keyword") parts.push(`zapiski search ${shq(b.query || b.lex || b.vec || "")}`);
+  else if (b.mode === "meaning") parts.push(`zapiski vsearch ${shq(b.query || b.vec || b.lex || "")}`);
   else {
     parts.push("zapiski query");
+    if (!b.rerank) parts.push("--no-rerank");
+    if (b.query) parts.push(shq(b.query));
     if (b.intent) parts.push(`--intent ${shq(b.intent)}`);
     if (b.lex) parts.push(`--lex ${shq(b.lex)}`);
     if (b.vec) parts.push(`--vec ${shq(b.vec)}`);
@@ -302,6 +493,17 @@ const SCORE_LABELS = { bm25: ["Keyword", "#C2570C"], vec: ["Meaning", "#8FA9E8"]
 $("#s-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = searchBody();
+  const ticket = ++state.searchId;
+  if ($("#scope").value !== "literature") {
+    await searchSources(body.query, $("#scope").value, ticket);
+    return;
+  }
+  if (![body.query, body.lex, body.vec, body.hyde].some(v => v.trim())) {
+    $("#s-query").focus();
+    $("#s-meta").textContent = "Enter words or a question to search.";
+    $("#s-results").replaceChildren();
+    return;
+  }
   if (!body.kinds.length) { $("#s-results").innerHTML = `<div class="err">Pick at least one chunk kind.</div>`; return; }
   $("#s-meta").textContent = state.mode === "keyword" ? "Searching…" : "Searching… (the first search loads the models)";
   $("#s-results").innerHTML = "";
@@ -309,11 +511,13 @@ $("#s-form").addEventListener("submit", async (ev) => {
   try {
     res = await api("/api/search", { method: "POST", body });
   } catch (e) {
+    if (ticket !== state.searchId) return;
     $("#s-meta").textContent = "";
     $("#s-results").innerHTML = `<div class="err">${esc(e.message)}</div>`;
     return;
   }
-  const terms = (body.lex || (body.mode === "keyword" ? body.vec : "")).replace(/["()]/g, " ").split(/\s+/).filter((t) => t && !t.startsWith("-"));
+  if (ticket !== state.searchId) return;
+  const terms = (body.query || body.lex || (body.mode === "keyword" ? body.vec : "")).replace(/["()]/g, " ").split(/\s+/).filter((t) => t && !t.startsWith("-"));
   $("#s-meta").textContent = `${res.results.length} results · ${res.elapsed_sec} s`;
   $("#s-results").innerHTML = res.results.map((h, i) => {
     const bars = Object.entries(SCORE_LABELS)
@@ -477,9 +681,16 @@ window.addEventListener("drop", (e) => {
 
 /* ---------- boot ---------- */
 (async function boot() {
+  if (desktop?.settings) setupPreferences().catch(err => console.error("Settings unavailable", err));
+  analysis.init();
+  connectionDialog();
+  importDialogs();
+  $("#scope").onchange = updateScope;
   await refreshStatus();
   await loadCollections();
+  updateScope();
   updateCli();
+  loadSources().then(analysis.sources);
   if (state.jobId) pollJob();
   openFromHash();
   setInterval(() => { if (!state.jobId) refreshStatus(); }, 8000);

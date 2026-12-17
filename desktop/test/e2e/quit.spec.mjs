@@ -1,4 +1,4 @@
-// E2E: with two editor windows open (the second handed over by a second app process, as `zapiski edit` does),
+// E2E: with two writing folders open (the second handed over by a second app process, as `zapiski edit` does),
 // quitting ends the process within a few seconds, and its child processes (zapiski serve) end too. Quit is sent
 // the way ⌘Q and the Dock's Quit reach the app (a quit Apple event to that process, NSRunningApplication
 // terminate), and as SIGTERM. Windows stay hidden. ZAPISKI_APP_EXECUTABLE runs a packaged app instead of the dev tree.
@@ -15,7 +15,7 @@ const children = (pid) => {
 };
 
 for (const how of ['quit event', 'SIGTERM']) {
-  test(`${how} with two editor windows open exits the process`, async () => {
+  test(`${how} with two writing folders open exits the process`, async () => {
     const tmp = tmpDir('zapiski-e2e-quit-');
     const a = path.join(tmp, 'a');
     const b = path.join(tmp, 'b');
@@ -30,7 +30,8 @@ for (const how of ['quit event', 'SIGTERM']) {
         env: { ...process.env, ZAPISKI_HIDDEN: '1', ZAPISKI_USER_DATA: profile, ...testState(tmp) }, stdio: 'ignore',
       });
       expect(await exitWithin(second, 30000)).not.toBeNull();
-      await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), { timeout: 30000 }).toBe(2);
+      await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].contentView.children.length), { timeout: 30000 }).toBe(1);
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
       await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().every((w) => !w.webContents.isLoading())), { timeout: 30000 }).toBe(true);
       expect(await allHidden(app)).toBe(true);
       const kids = children(child.pid);

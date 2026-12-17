@@ -5,12 +5,13 @@
 // checkpoint before and after; each edit takes one too, and its diff is computed against the previous snapshot of that
 // path. Turn bookkeeping (before snapshot, edits, queued follow-ups) lives in a Pi Durable document of the
 // conversation, committed together with the input, so a turn interrupted by a quit or crash resumes from the journal.
+import { KEY_VARIABLE, openRouterKey, agentAuth } from '../openrouter-key.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import { createModels } from '@earendil-works/pi-ai/models';
+import { createModels, getSupportedThinkingLevels } from '@earendil-works/pi-ai/models';
 import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
 import { ConversationIdle, GenerationTask, Harness, LiveDoc, createRegistry, defineDoc, defineExtension, hook, section } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
@@ -18,22 +19,27 @@ import { applyPatch, createTwoFilesPatch, parsePatch, reversePatch } from 'diff'
 import { Checkpoints } from '../checkpoints.mjs';
 import { cacheDir } from '../paths.mjs';
 import { lockFromContext } from './edit-lock.mjs';
+import { shellPolicy, shellPlan } from './shell-policy.mjs';
 import { createGuard } from './guard.mjs';
+import { pinnedContext } from './tools-citation.mjs';
 import { buildModeTools } from './modes.mjs';
 import { systemPrompt, userContent } from './prompts.mjs';
+import { checkCitationSources } from '../quotes.mjs';
 import { checkCiteKeysInFile, checkNewQuotes } from './tools-editor.mjs';
 
 export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 export const DEFAULT_CONTEXT_CHARS = 300000;
-export const KEY_VARIABLE = 'OPENROUTER_API_KEY';
+export { KEY_VARIABLE } from '../openrouter-key.mjs';
 /** The guard's check always runs on this model, whatever model the agent uses (user decision). */
 export const GUARD_MODEL = DEFAULT_MODEL;
 // Provider wording for a request larger than the model's context window.
 const OVERFLOW = /context|too long|too many tokens|maximum.*tokens|token limit|exceed/i;
 
 const ctx = BACKGROUND_CONTEXT;
+const READ_TOOLS = new Set(['sqlite_query', 'read', 'ls', 'grep', 'bib_keys', 'search', 'get', 'multi_get', 'list_documents',
+  'list_collections', 'bibtex_for', 'format_citation', 'corpus_summary', 'corpus_search', 'corpus_get']);
 const EDIT_TOOLS = new Set(['edit', 'write', 'insert_quote']);
-const PASSAGE_TOOLS = new Set(['search', 'get', 'multi_get']); // their results are passages quotes may come from
+
 const NO_LIMIT = { maxBytes: Infinity, maxLines: Infinity }; // tool results are never cut (project rule)
 
 const ChatsDoc = defineDoc({
@@ -95,36 +101,67 @@ export function createJudge({ models, provider = 'openrouter', model = DEFAULT_M
  * Models), provider (default 'openrouter'), judge (guard model call), contextChars, checkpoints (a Checkpoints).
  */
 export async function createAgentHost({
-  folder, mode = 'editor', model = DEFAULT_MODEL, baseUrl, ui = {}, onEvent = () => {},
+  folder, mode = 'editor', model = DEFAULT_MODEL, getPreferences, baseUrl, ui = {}, onEvent = () => {},
   models: givenModels, provider = 'openrouter', judge: givenJudge, contextChars: givenChars, checkpoints: givenCheckpoints,
 }) {
   const folderReal = fs.realpathSync.native(folder);
-  const models = givenModels ?? (() => { const m = createModels(); m.setProvider(openrouterProvider()); return m; })();
+  const models = givenModels ?? (() => { const m = createModels({authContext:agentAuth}); m.setProvider(openrouterProvider()); return m; })();
   const modelInfo = models.getModel(provider, model);
-  const contextChars = givenChars ?? (modelInfo?.contextWindow ? modelInfo.contextWindow * 3 : DEFAULT_CONTEXT_CHARS);
+  let contextChars = givenChars ?? (modelInfo?.contextWindow ? modelInfo.contextWindow * 3 : DEFAULT_CONTEXT_CHARS);
   const buffers = ui.buffers ?? { get: () => undefined, set: () => { throw new Error('no editor buffers in this window'); } };
   const checkpoints = givenCheckpoints ?? new Checkpoints(folderReal);
   const emit = (e) => { try { onEvent(e); } catch { /* a UI listener never breaks the turn */ } };
 
   function setupError() {
-    if (provider === 'openrouter' && !process.env[KEY_VARIABLE]) {
-      return `${KEY_VARIABLE} is not set. The agent calls ${model} through OpenRouter and needs ${KEY_VARIABLE} in the environment (Doppler). No other model is tried.`;
+    if (getPreferences && !models.getModel(provider, getPreferences().model ?? DEFAULT_MODEL)) {
+      return 'Unknown model. Choose an available model in Pi settings.';
     }
-    if (!models.getModel(provider, model)) return `Model ${model} is not available from provider ${provider}. No other model is tried.`;
+    if (provider === 'openrouter' && !openRouterKey()) {
+      return `${KEY_VARIABLE} is not set. Open Settings → API keys, save your OpenRouter key and retry this message.`;
+    }
+    if (!getPreferences && !models.getModel(provider, model)) return `Model ${model} is not available from provider ${provider}. No other model is tried.`;
     return null;
   }
 
   // The guard's DeepSeek check: always GUARD_MODEL on OpenRouter, independent of the agent's model setting.
-  const keyError = () => (process.env[KEY_VARIABLE] ? null : `${KEY_VARIABLE} is not set. The guard check calls ${GUARD_MODEL} through OpenRouter and needs ${KEY_VARIABLE} in the environment (Doppler).`);
-  const judgeModels = provider === 'openrouter' && !givenModels ? models : (() => { const m = createModels(); m.setProvider(openrouterProvider()); return m; })();
+  const keyError = () => (openRouterKey() ? null : `${KEY_VARIABLE} is not set. Open Settings → API keys and save your OpenRouter key to run the command guard.`);
+  const judgeModels = provider === 'openrouter' && !givenModels ? models : (() => { const m = createModels({authContext:agentAuth}); m.setProvider(openrouterProvider()); return m; })();
   const judge = givenJudge ?? createJudge({ models: judgeModels, provider: 'openrouter', model: GUARD_MODEL, setupError: keyError });
   const guard = createGuard({ folder: folderReal, judge });
+
+  function interaction(chat) {
+    if (mode === 'ask') return 'ask';
+    const selected = chat.turn?.context?.agentMode;
+    if (selected === 'ask' || selected === 'auto') return selected;
+    // Older headless callers have no approval surface. The desktop always supplies one.
+    if (!selected && !ui.reviewEdit) return 'auto';
+    return 'agent';
+  }
+
+  async function reviewEdit(chat, { path, before, after, target }) {
+    if (interaction(chat) === 'auto') return null;
+    if (interaction(chat) === 'ask' || !ui.reviewEdit) return 'Editing is unavailable.';
+    if (disposed || chat.stopRequested || !chat.turn) return 'Turn stopped.';
+    if (before === after) return 'No change to apply.';
+    if (before?.includes('\0') || after.includes('\0') || before?.includes('\ufffd')) return 'Only text files support edit review.';
+    const patch = textPatch(path, before ?? '', after);
+    const turn = chat.turn;
+    const approved = await ui.reviewEdit({ chatId: chat.chatId, path, patch, target, create: before === null, ...countPatch(patch) });
+    if (approved !== true || disposed || chat.stopRequested || chat.turn !== turn) {
+      return 'Change rejected. Leave the file unchanged and do not retry this proposal.';
+    }
+    return null;
+  }
 
   const toolDeps = (chat) => ({
     folder: folderReal, guard, buffers, contextChars, baseUrl, ui,
     compiler: ui.compiler ?? { compile: async () => { throw new Error('no compiler attached to this window'); } },
     getCompileArgs: ui.getCompileArgs ?? (() => ({})),
-    onEdit: (e) => chat.pendingEdits.push(e),
+    onEdit: (e, before) => chat.pendingEdits.push({ ...e, before }),
+    getPreferences,
+    reviewEdit: change => reviewEdit(chat, change),
+    getDocument: () => chat.turn?.context?.literatureDocument,
+    getCorpus: () => chat.turn?.context?.corpus,
     getLock: () => chat.lock,
     getUserMessage: () => chat.userMessage,
     processes: chat.processes,
@@ -296,7 +333,7 @@ export async function createAgentHost({
   function lockContext(c) {
     if (!c) return null;
     const active = c.activeFile ? resolvePath(c.activeFile).rel : undefined;
-    return { path: active, selection: c.selection, selectionLines: c.selectionLines };
+    return { path: active, selection: c.selection, selectionStart: c.selectionStart, selectionLines: c.selectionLines };
   }
 
   // ---- tools --------------------------------------------------------------------------------------------------
@@ -308,26 +345,47 @@ export async function createAgentHost({
     chat.pendingEdits = [];
     let r;
     try {
+      const access = interaction(chat);
+      if (chat.lock && name === 'bash') throw Error('Shell commands cannot be limited to a highlighted passage. Use edit instead.');
+      let plan = null;
+      if (name === 'bash' && access !== 'ask') {
+        const policy = shellPolicy(getPreferences?.().shellAccess);
+        // A change to settings must never expand an in-progress turn's privileges.
+        if (JSON.stringify(policy) !== JSON.stringify(chat.turn?.shellAccess ?? shellPolicy()))
+          throw Error('Shell settings changed. Start a new turn to use them.');
+        plan = shellPlan(policy, args.command);
+      }
+      if (!plan && access !== 'auto' && !READ_TOOLS.has(name) && !(access === 'agent' && EDIT_TOOLS.has(name))) {
+        throw Error(access === 'ask' ? 'Ask is read-only. Answer without changing files.' :
+          'Agent review supports text edits only. Do not bypass review. Other actions require Auto mode.');
+      }
       if ((EDIT_TOOLS.has(name) || name.startsWith('docx_')) && typeof args.path === 'string') await trackIgnored(chat, args.path);
-      r = await tool.execute(callId, args);
+      if (chat.turn?.context?.corpus && ['search', 'get', 'multi_get', 'list_documents', 'list_collections', 'bibtex_for', 'format_citation', 'insert_quote'].includes(name)) {
+        throw Error('A separate corpus is selected. Use corpus_summary, corpus_search or corpus_get. Switch to Literature for library references.');
+      }
+      r = name === 'bash' ? await tool.execute(callId, args, plan) : await tool.execute(callId, args);
     } catch (e) {
       r = { content: [{ type: 'text', text: `Error: ${e?.message ?? e}` }], details: {} };
     }
     let out = resultText(r);
     // Passages fetched in this turn: what the after-edit quote check accepts.
-    if (PASSAGE_TOOLS.has(name)) chat.passages.push(out);
-    if (typeof r?.details?.passageText === 'string') chat.passages.push(r.details.passageText);
+    if (r?.details?.evidence) chat.passages.push(...r.details.evidence);
+    else if (typeof r?.details?.passageText === 'string') chat.passages.push({ text: r.details.passageText });
     if (out.startsWith('Blocked: ')) emit({ type: 'blocked', chatId: chat.chatId, reason: out.slice('Blocked: '.length) });
     const edits = chat.pendingEdits;
     chat.pendingEdits = [];
     for (const e of edits) {
-      const rec = await recordEdit(chat, e, before);
+      const rec = await recordEdit(chat, e, e.before ?? before);
       if (rec.citeWarning) out += `\n${rec.citeWarning}`;
       if (rec.quoteWarning) out += `\n${rec.quoteWarning}`;
     }
     emit({ type: 'tool_end', chatId: chat.chatId, toolId: callId, name, input: args, output: out });
     let details = {};
-    try { details = clone(r.details ?? {}) ?? {}; } catch { details = {}; }
+    // Keep evidence in this turn only. The journal already records the tool output.
+    try {
+      const { evidence, ...rest } = r.details ?? {};
+      details = clone(rest) ?? {};
+    } catch { details = {}; }
     return { output: [{ type: 'text', text: out }], details };
   }
 
@@ -369,7 +427,11 @@ export async function createAgentHost({
       rec = { editId, turnId: turn.turnId, path: rel, target, kind: 'text', before: beforeText, after: afterText, existed: before?.text !== null && before?.text !== undefined, patch, ...countPatch(patch) };
     }
     rec.citeWarning = await checkCiteKeysInFile(folderReal, rel, afterText);
-    rec.quoteWarning = before ? checkNewQuotes(rel, before.text ?? '', afterText, chat.passages) : null;
+    rec.quoteWarning = before ? checkNewQuotes(rel, before.text ?? '', afterText, chat.passages.map(p => p.text)) : null;
+    if (before && /\.(tex|md|markdown)$/i.test(rel)) {
+      const warning = checkCitationSources(before.text ?? '', afterText, chat.passages);
+      if (warning) rec.citeWarning = [rec.citeWarning, warning].filter(Boolean).join('\n');
+    }
     turn.edits.push(rec);
     const event = { chatId: chat.chatId, turnId: turn.turnId, editId, path: rel, target, patch: rec.patch, added: rec.added, removed: rec.removed, citeWarning: rec.citeWarning, quoteWarning: rec.quoteWarning };
     await harness.commit(async (tx) => {
@@ -496,12 +558,34 @@ export async function createAgentHost({
   async function beginTurn(chat, text, context) {
     const turnId = `t-${crypto.randomUUID()}`;
     const c = clone(context ?? {}) ?? {};
+    if (ui.reviewEdit && !c.agentMode) c.agentMode = 'agent';
     if (c.activeFile) c.activeFile = resolvePath(c.activeFile).rel;
+    if (getPreferences) {
+      // Apply only at the turn boundary, including chats restored from the SQLite journal.
+      const prefs = getPreferences();
+      model = prefs.model ?? DEFAULT_MODEL;
+      const info = models.getModel(provider, model);
+      if (!info) throw Error('Choose an available model in Pi settings.');
+      await chat.conv.configure({
+        model: { provider, modelId: model },
+        thinkingLevel: prefs.thinkingLevel ?? null,
+        instructions: prefs.instructions || null,
+      }, ctx);
+      const limit = givenChars ?? (info.contextWindow ? info.contextWindow * 3 : DEFAULT_CONTEXT_CHARS);
+      if (chat.contextChars !== limit) {
+        contextChars = chat.contextChars = limit;
+        chat.tools = new Map(buildModeTools(mode, toolDeps(chat)).map(t => [t.name, t]));
+      }
+    }
+    const shellAccess = shellPolicy(getPreferences?.().shellAccess);
+    if (c.literatureDocument && !c.corpus && mode === 'editor') {
+      c.literatureDocument = await pinnedContext(c.literatureDocument, {folder:folderReal, buffers, baseUrl});
+    }
     const turnBefore = await checkpoints.snapshot(`before turn ${turnId}`);
     if (chat.stopRequested) return { turnId: null, cancelled: true };
-    const turn = { turnId, before: turnBefore, userMessage: text, context: c, prevSnap: {}, bases: {}, edits: [], submissionId: null };
+    const turn = { turnId, shellAccess, before: turnBefore, userMessage: text, context: c, prevSnap: {}, bases: {}, edits: [], submissionId: null };
     const draft = {
-      type: 'input', content: userContent(text, c), requestId: turnId,
+      type: 'input', content: userContent(text, c, shellAccess), requestId: turnId,
       entry: { kind: 'zapiski.user', data: { text, context: c, turnId } },
     };
     turn.submissionId = await harness.commit(async (tx) => {
@@ -685,8 +769,16 @@ export async function createAgentHost({
   return {
     folder: folderReal,
     mode,
-    model,
-    contextChars,
+    get model() { return model; },
+    get contextChars() { return contextChars; },
+    preferences() {
+      return {
+        provider, guard: GUARD_MODEL, configured: !!openRouterKey(), defaultModel: DEFAULT_MODEL,
+        models: models.getModels(provider).map(m => ({
+          id: m.id, context: m.contextWindow, levels: getSupportedThinkingLevels(m),
+        })).sort((a, b) => a.id.localeCompare(b.id)),
+      };
+    },
     toolNames: prototype.map((t) => t.name),
 
     /** True while a turn holds this folder (starting, running or finishing). */
@@ -736,6 +828,7 @@ export async function createAgentHost({
       await harness.commit(async (tx) => { (await tx.doc(ChatDoc, chat.convId)).followUps = []; }, ctx);
       if (active !== chat || chat.finishing) return; // nothing left to stop while the chat is only being saved
       chat.stopRequested = true;
+      ui.cancelReview?.(chatId);
       killProcesses(chat);
       if (chat.turn) await abortChat(chat);
       if (chat.running) await chat.running.catch(() => {});

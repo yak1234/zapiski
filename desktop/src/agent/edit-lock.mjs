@@ -8,9 +8,10 @@ export const NO_NEW_FILES = "Refused: the author's selection limits this turn to
 
 /** {path, text, lines?} or null */
 export function lockFromContext(context) {
-  if (!context || typeof context.selection !== 'string' || !context.selection.trim() || !context.path) return null
+  if (!context || typeof context.selection !== 'string' || (!context.selection.trim() && !Number.isSafeInteger(context.selectionStart)) || !context.selection || !context.path) return null
   const lines = Array.isArray(context.selectionLines) && context.selectionLines.length === 2 ? context.selectionLines : undefined
-  return { path: context.path, text: context.selection, ...(lines ? { lines } : {}) }
+  const start = context.selectionStart
+  return { path: context.path, text: context.selection, ...(Number.isSafeInteger(start) && start >= 0 ? { start } : {}), ...(lines ? { lines } : {}) }
 }
 
 // Line breaks in one form: the selection comes from the editor as the file has them (CRLF in a CRLF file), the

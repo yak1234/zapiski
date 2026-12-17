@@ -5,6 +5,8 @@
 // turn runs Enter steers and ⌥Enter queues a follow-up; Stop. State lives in chat-state.js (pure); this file is
 // the DOM and the calls to window.zapiskiEditor. Nothing shown here is ever shortened: long text is folded.
 import { DEFAULT_MODEL, chatReducer, createChatState, lastUndoableTurn } from './chat-state.js';
+import { createSkills } from './skills.js';
+import { diffWordsWithSpace } from 'diff';
 import { renderMarkdown } from './markdown.js';
 
 export const COMMANDS = [
@@ -57,7 +59,59 @@ function diffView(patch) {
     else if (line.startsWith('\\')) cls = 'meta';
     pre.append(el('span', { className: cls, textContent: line }));
   }
+  // Keep +/- markers for color-independent reading. Emphasize only the changed
+  // words when an entire paragraph has been replaced on one source line.
+  for (const old of pre.querySelectorAll('.del')) {
+    const next = old.nextElementSibling;
+    if (!next?.classList.contains('add') || old.previousElementSibling?.classList.contains('del') ||
+        next.nextElementSibling?.classList.contains('add')) continue;
+    const changes = diffWordsWithSpace(old.textContent.slice(1), next.textContent.slice(1), { maxEditLength: 400 });
+    if (!changes) continue;
+    old.textContent = '-';
+    next.textContent = '+';
+    for (const part of changes) {
+      if (!part.added) old.append(part.removed ? el('mark', { textContent: part.value }) : part.value);
+      if (!part.removed) next.append(part.added ? el('mark', { textContent: part.value }) : part.value);
+    }
+  }
   return pre;
+}
+
+function installReview(api) {
+  const dialog = el('dialog', { id: 'agent-review' });
+  dialog.setAttribute('aria-labelledby', 'review-title');
+  document.body.append(dialog);
+  let pending;
+  function finish(approved) {
+    if (!pending) return;
+    const { resolve } = pending;
+    pending = null;
+    dialog.close();
+    dialog.replaceChildren();
+    resolve(approved);
+  }
+  window.addEventListener('pagehide', () => finish(false));
+  dialog.oncancel = e => { e.preventDefault(); finish(false); };
+  api.onReviewCancel?.(id => { if (pending?.chatId === id) finish(false); });
+  api.onReviewEdit?.(({ chatId, path, create, target, added, removed, patch }) => {
+    if (pending) return false;
+    const reject = el('button', { type: 'button', className: 'btn', id: 'review-reject', textContent: 'Reject', onclick: () => finish(false) });
+    const accept = el('button', { type: 'button', className: 'btn', id: 'review-accept', textContent: create ? 'Create file' : 'Accept change', onclick: () => finish(true) });
+    const diff = diffView(patch);
+    diff.tabIndex = 0;
+    dialog.replaceChildren(
+      el('div', { className: 'review-head' },
+        el('h2', { id: 'review-title', textContent: create ? 'Review new file' : 'Review proposed change' }),
+        el('span', { className: 'grow' }), ...counts(added, removed)),
+      el('div', { className: 'review-path mono', textContent: path }),
+      diff,
+      el('div', { className: 'review-actions' },
+        el('small', { className: 'grow', textContent: target === 'buffer' ? 'Applies to your open draft. Esc rejects.' : 'Accepting writes to disk. Esc rejects.' }),
+        reject, accept));
+    dialog.showModal();
+    diff.focus();
+    return new Promise(resolve => { pending = { chatId, resolve }; });
+  });
 }
 
 function counts(added, removed) {
@@ -80,7 +134,7 @@ function undoStatus(it) {
  * getContext() → {activeFile, mainFile, cursor, selection, selectionLines, lastCompile} of the editor now;
  * getFiles() → file paths of the folder (for @). onCompile() runs /compile; onOpenFile(path) shows a file.
  */
-export function createAgentPanel({ container, api, getContext, getFiles, onCompile, onOpenFile, notice, showError }) {
+export function createAgentPanel({ container, api, openSettings, getContext, clearSelection, runVale, getFiles, onCompile, onOpenFile, notice, showError }) {
   const states = new Map();
   let chatId = newChatId();
   states.set(chatId, createChatState(chatId));
@@ -91,22 +145,142 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
   container.replaceChildren();
   container.removeAttribute('data-empty');
   const modelBtn = el('button', { type: 'button', className: 'agent-model mono', id: 'agent-model', title: 'Model of the agent (click to change)', textContent: model });
+  installReview(api);
+  const modes = new Map();
+  const mode = el('select', { id: 'agent-mode', title: 'Choose how the agent can work' },
+    new Option('Ask', 'ask'), new Option('Agent', 'agent'), new Option('Auto', 'auto'));
+  mode.setAttribute('aria-label', 'Agent mode');
+  const modeHint = el('div', { className: 'agent-mode-hint' });
+  let shellMode = 'default', selectedContext = null;
+  function paintMode() {
+    mode.value = modes.get(chatId) || 'agent';
+    modeHint.textContent = {
+      ask: 'Read-only · Ask about your draft or sources.',
+      agent: 'Review each text change before it applies.',
+      auto: 'Direct edits and commands · No approval prompt.',
+    }[mode.value];
+    modeHint.dataset.mode = mode.value;
+    if (mode.value !== 'ask' && (shellMode !== 'default' || selectedContext)) {
+      const shell = selectedContext ? 'Selection only · Shell off' : {
+        full:'Full shell access (*)', list:'Listed commands only', off:'Shell off',
+      }[shellMode];
+      modeHint.textContent = (mode.value === 'agent' ? 'Review edits · ' : 'Direct edits · ') + shell;
+      if (shellMode === 'full' && !selectedContext) modeHint.dataset.mode = 'auto';
+    }
+  }
+  mode.onchange = () => { modes.set(chatId, mode.value); paintMode(); };
+  paintMode();
   const head = el('div', { className: 'agent-head' },
-    el('span', { className: 'agent-title', textContent: 'Agent' }),
-    modelBtn,
+    el('span', { className: 'agent-title', textContent: 'Assistant' }),
     el('span', { className: 'grow' }),
     el('button', { type: 'button', className: 'btn small ghost', id: 'agent-sessions', textContent: 'Chats', title: 'Chats of this folder' }),
     el('button', { type: 'button', className: 'btn small ghost', id: 'agent-new', textContent: 'New', title: 'New chat (/new)' }));
   const sessionList = el('div', { className: 'agent-sessions', id: 'agent-session-list', hidden: true });
   const log = el('div', { className: 'agent-log', id: 'agent-log' });
-  const empty = el('div', { className: 'agent-empty', textContent: 'Ask the agent about this folder. It edits files directly; every edit and every turn can be undone. / for commands, @ to attach a file.' });
+  const empty = el('div', { className: 'agent-empty', textContent: 'Use Ask for questions or Agent to review proposed edits. Type @ to choose a project file or a library source. Click the model name to change it.' });
   const working = el('div', { className: 'agent-working', textContent: 'Working…', hidden: true });
   const menuBox = el('div', { className: 'agent-menu', id: 'agent-menu', hidden: true, role: 'listbox' });
   const input = el('textarea', { id: 'agent-input', className: 'agent-input', rows: 3, placeholder: 'Message the agent' });
+  const skills = api.listSkills ? createSkills({api, input, head, runVale, showError, closeMenu}) : null;
   const stopBtn = el('button', { type: 'button', className: 'btn small', id: 'agent-stop', textContent: 'Stop', hidden: true });
   const sendBtn = el('button', { type: 'button', className: 'btn small dark', id: 'agent-send', textContent: 'Send' });
   const hint = el('span', { className: 'agent-hint' });
   const composer = el('div', { className: 'agent-composer' }, menuBox, input, el('div', { className: 'composer-row' }, hint, el('span', { className: 'grow' }), stopBtn, sendBtn));
+  const label = el('span', { className: 'selection-label' });
+  const snippet = el('span', { className: 'selection-snippet', dir: 'auto' });
+  const expand = el('button', { type: 'button', className: 'selection-expand', title: 'Show or collapse the full selection' }, label, snippet);
+  const clear = el('button', { type: 'button', className: 'selection-clear', title: 'Clear selection', textContent: '×' });
+  clear.setAttribute('aria-label', 'Clear selection');
+  const selection = el('div', { id: 'agent-selection', hidden: true }, expand, clear);
+  composer.insertBefore(selection, input);
+  expand.setAttribute('aria-expanded', 'false');
+  expand.onclick = () => expand.setAttribute('aria-expanded', String(expand.getAttribute('aria-expanded') !== 'true'));
+  clear.onclick = () => { clearSelection(); input.focus(); };
+  function refreshSelection() {
+    const c = getContext(true);
+    const pdf = c.pdfSelection;
+    const text = pdf?.text || c.selection;
+    const wasPdf = selectedContext?.pdfSelection;
+    selectedContext = text ? c : null;
+    if (pdf || wasPdf || shellMode !== 'default') {
+      paintMode();
+      if (pdf) {
+        mode.value = 'ask';
+        modeHint.textContent = 'PDF excerpt · Select LaTeX to request an edit.';
+      }
+      mode.disabled = !!pdf || state().running;
+    }
+    if (state()?.running) hint.textContent = text ? 'Enter queues the selected text for the next turn' : 'Enter steers this turn · ⌥Enter queues a follow-up';
+    selection.hidden = !text;
+    if (!text) {
+      expand.setAttribute('aria-expanded', 'false');
+      snippet.textContent = '';
+      return;
+    }
+    const [from, to] = c.selectionLines || [];
+    const location = pdf ? 'PDF p. ' + pdf.pages : c.activeFile + (from === to ? ' · L' + from : ' · L' + from + '–' + to);
+    const words = text.trim().split(/\s+/u).filter(Boolean).length;
+    const count = words ? words.toLocaleString() + (words === 1 ? ' word' : ' words') : 'Whitespace';
+    const kind = pdf ? 'Ask only' : c.multiple ? 'Primary selection' : 'Selected';
+    label.textContent = kind + ' · ' + location + ' · ' + count;
+    snippet.textContent = text;
+    expand.title = label.textContent + ' · Click to expand';
+  }
+  const source = el('select', { id: 'agent-source', title: 'Research source for the next message' },
+    el('option', { value: '', textContent: 'Literature' }));
+  const picker = el('select', { id: 'agent-document', title: 'Limit literature searches and quotations to one document' });
+  const documentRow = el('label', { className: 'agent-source' }, 'Document', picker);
+  const pins = new Map();
+  let documents = [];
+  const selectedDocument = () => documents.find(d => d.docid === pins.get(chatId));
+  function displayPin() {
+    const id = pins.get(chatId);
+    documentRow.hidden = !!source.value;
+    picker.replaceChildren(el('option', { value: '', textContent: 'All literature' }),
+      ...documents.map(d => el('option', { value: d.docid, textContent: d.label + ' · ' + (d.citekey || d.docid) })));
+    if (id && !selectedDocument()) picker.append(el('option', { value: id, textContent: 'Unavailable — choose a document', disabled: true }));
+    picker.value = id || '';
+    picker.title = selectedDocument()?.label || 'Limit literature searches and quotations to one document';
+  }
+  picker.onchange = () => {
+    if (picker.value) pins.set(chatId, picker.value);
+    else pins.delete(chatId);
+    displayPin();
+    closeMenu();
+  };
+  source.onchange = () => { displayPin(); closeMenu(); };
+  async function refreshDocuments() {
+    try {
+      documents = await api.literatureDocuments();
+      displayPin();
+      if (document.activeElement === input && input.value.includes('@')) updateMenu();
+    } catch (e) { showError('Could not load literature documents', e); }
+  }
+  if (api.literatureDocuments) {
+    composer.prepend(documentRow);
+    displayPin();
+    refreshDocuments();
+    window.addEventListener('focus', refreshDocuments);
+  }
+  let corpora = [];
+  async function refreshSources() {
+    try {
+      const rows = await api.corpora();
+      const selected = source.value;
+      corpora = rows;
+      source.replaceChildren(source.firstElementChild, ...rows.map(r => el('option', { value: r.key, textContent: r.name })));
+      if (selected && !rows.some(r => r.key === selected)) {
+        source.append(el('option', { value: selected, textContent: 'Disconnected — choose a source', disabled: true }));
+      }
+      source.value = selected;
+    } catch (e) { showError('Could not load connected corpora', e); }
+  }
+  if (api.corpora) {
+    composer.prepend(el('label', { className: 'agent-source' }, 'Research in', source));
+    refreshSources();
+    window.addEventListener('focus', refreshSources);
+  }
+  composer.prepend(el('div', { className: 'agent-controls' }, mode, modelBtn), modeHint);
   container.append(head, sessionList, log, composer);
 
   const state = () => states.get(chatId);
@@ -119,27 +293,48 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
 
   // ---- rendering ----------------------------------------------------------------------------------------------
 
+  function copyButton(label, text) {
+    const button = el('button', { type:'button', className:'chat-copy', textContent:label });
+    button.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent = 'Copied';
+        window.setTimeout(() => { button.textContent = label; }, 1400);
+      } catch (err) { showError('Could not copy text', err); }
+    };
+    return button;
+  }
+
   function renderItem(it) {
     switch (it.kind) {
       case 'user': {
         const n = el('div', { className: `chat-item user ${it.mode}` });
+        if (it.context?.agentMode) n.append(el('span', { className: 'tag', textContent: it.context.agentMode }));
         if (it.mode === 'steer') n.append(el('span', { className: 'tag', textContent: 'steer' }));
         if (it.mode === 'followUp') n.append(el('span', { className: 'tag', textContent: 'follow-up' }));
         n.append(el('div', { className: 'user-text', textContent: it.text }));
         const c = it.context;
-        if (c && (c.activeFile || c.selection || (c.files && c.files.length))) {
+        if (c && (c.literatureDocument || c.activeFile || c.selection || (c.files && c.files.length))) {
           const chips = el('div', { className: 'chips' });
+          if (c.literatureDocument) chips.append(el('span', { className: 'chip', textContent: '@' + c.literatureDocument.label }));
           if (c.activeFile) chips.append(el('span', { className: 'chip mono', textContent: c.activeFile }));
+          if (c.pdfSelection) chips.append(el('span', { className: 'chip', textContent: 'PDF p. ' + c.pdfSelection.pages }));
           if (c.selection) chips.append(el('span', { className: 'chip', textContent: c.selectionLines ? `selection, lines ${c.selectionLines[0]}–${c.selectionLines[1]}` : 'selection' }));
           for (const f of c.files ?? []) chips.append(el('span', { className: 'chip mono', textContent: `@${f}` }));
           n.append(chips);
         }
+        n.append(copyButton('Copy message', it.text));
         return n;
       }
       case 'assistant': {
         const body = el('div', { className: 'md' });
         body.append(renderMarkdown(it.text));
-        return el('div', { className: 'chat-item assistant' }, body);
+        for (const pre of body.querySelectorAll('pre')) {
+          pre.before(copyButton('Copy code', pre.textContent));
+        }
+        const reply = copyButton('Copy reply', it.text);
+        reply.title = 'Copy the original reply with Markdown and LaTeX';
+        return el('div', { className: 'chat-item assistant' }, body, reply);
       }
       case 'tool': {
         const n = el('div', { className: `chat-item tool ${it.status}` });
@@ -154,6 +349,7 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
           const out = el('details', { className: 'tool-output', open: it.status === 'failed' },
             el('summary', { textContent: `Output (${lineCount(it.output)} line${lineCount(it.output) === 1 ? '' : 's'}, ${it.output.length} characters)` }),
             el('pre', { className: 'mono', textContent: it.output }));
+          out.append(copyButton('Copy output', it.output));
           n.append(out);
         }
         return n;
@@ -200,7 +396,17 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     }
   }
 
+  // Streaming deltas replace Markdown nodes. Defer replacing a selected card
+  // until the user finishes copying, while the reducer keeps recording deltas.
+  let deferred = false;
+  document.addEventListener('selectionchange', () => {
+    if (deferred) render();
+  });
   function render() {
+    const selection = window.getSelection();
+    const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+    const selecting = range?.intersectsNode(log);
+    deferred = false;
     const s = state();
     container.dataset.chatId = chatId;
     const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
@@ -209,7 +415,9 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     let prev = null;
     for (const it of s.items) {
       let r = rendered.get(it.id);
-      if (!r || r.item !== it) {
+      if (r && r.item !== it && selecting && range.intersectsNode(r.node)) {
+        deferred = true;
+      } else if (!r || r.item !== it) {
         const node = renderItem(it);
         node.dataset.id = it.id;
         if (r) {
@@ -227,12 +435,15 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     }
     if (!s.items.length) log.append(empty); else empty.remove();
     log.append(working);
+    mode.disabled = !!selectedContext?.pdfSelection || s.running;
+    source.disabled = picker.disabled = s.running;
     working.hidden = !s.running;
     stopBtn.hidden = !s.running;
     hint.textContent = s.running
       ? `Enter steers this turn · ⌥Enter queues a follow-up${s.queued ? ` (${s.queued} queued)` : ''}`
-      : 'Enter sends · ⇧Enter new line · / commands · @ file';
-    if (nearBottom) log.scrollTop = log.scrollHeight;
+      : 'Enter sends · ⇧Enter new line · / commands · @ file or source';
+    if (s.running && selectedContext) hint.textContent = 'Enter queues the selected text for the next turn';
+    if (nearBottom && !selecting) log.scrollTop = log.scrollHeight;
   }
 
   function apply(id, ev) {
@@ -248,6 +459,10 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
 
   function show(id) {
     chatId = id;
+    paintMode();
+    refreshSelection();
+    closeMenu();
+    displayPin();
     for (const r of rendered.values()) r.node.remove();
     rendered.clear();
     render();
@@ -291,9 +506,15 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
 
   function contextFor(text) {
     let c = {};
-    try { c = getContext() ?? {}; } catch (e) { showError('Could not read the editor state for the agent', e); }
-    const out = {};
+    try { c = getContext() ?? {}; } catch (e) { showError('Could not read the editor state for the agent', e); return null; }
+    const out = { agentMode: mode.value };
     for (const [k, v] of Object.entries(c)) if (v !== null && v !== undefined && v !== '') out[k] = v;
+    if (c.pdfSelection) out.agentMode = 'ask';
+    if (api.corpora) {
+      out.researchSource = source.value || 'literature';
+      if (source.value) out.corpus = corpora.find(row => row.key === source.value);
+    }
+    if (!source.value && selectedDocument()) out.literatureDocument = selectedDocument();
     const files = mentionedFiles(text, getFiles());
     if (files.length) out.files = files;
     return out;
@@ -302,22 +523,48 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
   async function submit({ followUp = false } = {}) {
     const text = input.value;
     if (!text.trim()) return;
+    const command = text.trim().split(/\s+/)[0];
+    const skill = skills?.commands().find(item => item.value === command);
+    if (skill && ['/skills','/vale'].includes(command)) {
+      input.value = '';
+      closeMenu();
+      skills.invoke(command);
+      return;
+    }
+    if (skills && command.startsWith('/') && !skill && !COMMANDS.some(c => c.value === command)) {
+      showError('Unknown skill', 'Type / to choose a command.');
+      return;
+    }
+    if (!source.value && pins.has(chatId) && !selectedDocument()) {
+      showError('Source unavailable', 'Select another document or choose All literature.');
+      return;
+    }
+    if (source.value && !corpora.some(row => row.key === source.value)) {
+      showError('Corpus disconnected', 'Choose another research source.');
+      return;
+    }
     const id = chatId;
     const s = state();
+    // Steering keeps the existing turn's edit lock. A fresh selection needs a
+    // separate turn with its own source range.
+    if (s.running && (selectedContext || skill)) followUp = true;
+    const context = !s.running || followUp ? contextFor(text) : null;
+    if ((!s.running || followUp) && !context) return;
+    if (skill) context.skillName = command.slice(1);
     input.value = '';
     closeMenu();
     if (!s.running) {
-      const context = contextFor(text);
       apply(id, { type: 'user', text, context, mode: 'send' });
       try {
         const r = await api.agentSend(id, { text, context });
+        // A setup error happens before Pi accepts the message.
+        if (r?.turnId === null && r.error && chatId === id && !input.value) input.value = text;
         apply(id, { type: 'settled', result: r });
       } catch (e) {
         apply(id, { type: 'error', chatId: id, message: msg(e) });
         apply(id, { type: 'settled', result: null });
       }
     } else if (followUp) {
-      const context = contextFor(text);
       apply(id, { type: 'user', text, context, mode: 'followUp' });
       try {
         apply(id, { type: 'settled', result: await api.agentFollowUp(id, text, context) });
@@ -345,6 +592,7 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
   function runCommand(cmd) {
     input.value = '';
     closeMenu();
+    if (skills?.commands().some(item => item.value === cmd)) return skills.invoke(cmd);
     if (cmd === '/new') newChat();
     else if (cmd === '/compile') {
       try { onCompile(); } catch (e) { showError('Compile failed', e); }
@@ -367,6 +615,14 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     menuBox.replaceChildren(...menu.items.map((m, i) => {
       const row = el('div', { className: 'menu-item' + (i === menu.index ? ' on' : ''), role: 'option' },
         el('span', { className: 'mono', textContent: m.value }), m.label ? el('span', { className: 'menu-label', textContent: m.label }) : null);
+      if (m.skill) {
+        row.classList.add('skill-option');
+        row.title = m.label;
+      }
+      if (m.doc) {
+        row.classList.add('library-option');
+        row.title = m.doc.label;
+      }
       row.dataset.value = m.value;
       row.addEventListener('mousedown', (e) => { e.preventDefault(); menu.index = i; pick(); });
       return row;
@@ -379,7 +635,7 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     const v = input.value;
     const cur = input.selectionStart ?? v.length;
     if (/^\/\S*$/.test(v)) {
-      const items = COMMANDS.filter((c) => c.value.startsWith(v));
+      const items = [...COMMANDS, ...(skills?.commands() || [])].filter((c) => c.value.startsWith(v));
       menu = { kind: 'command', items, index: 0 };
       renderMenu();
       return;
@@ -388,6 +644,11 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     if (m) {
       const q = m[1].toLowerCase();
       const items = getFiles().filter((p) => p.toLowerCase().includes(q)).map((p) => ({ value: p }));
+      if (!source.value && !picker.disabled) {
+        const matches = documents.filter(d => [d.label, d.citekey, d.docid].some(x => x?.toLowerCase().includes(q)));
+        const options = matches.map(doc => ({ doc, value: doc.label, label: 'Literature · ' + (doc.citekey || doc.docid) }));
+        items.splice(q ? 0 : Math.min(3, items.length), 0, ...options);
+      }
       menu = { kind: 'file', items, index: 0, start: cur - m[1].length - 1, end: cur };
       renderMenu();
       return;
@@ -400,7 +661,11 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
     if (!m) return;
     if (menu.kind === 'command') { runCommand(m.value); return; }
     const v = input.value;
-    const inserted = `@${m.value} `;
+    if (m.doc) {
+      pins.set(chatId, m.doc.docid);
+      displayPin();
+    }
+    const inserted = m.doc ? '' : `@${m.value} `;
     input.value = v.slice(0, menu.start) + inserted + v.slice(menu.end);
     const pos = menu.start + inserted.length;
     input.selectionStart = input.selectionEnd = pos;
@@ -470,39 +735,22 @@ export function createAgentPanel({ container, api, getContext, getFiles, onCompi
   function setModel(m) {
     model = m || DEFAULT_MODEL;
     modelBtn.textContent = model;
+    modelBtn.title = model + ' · Change model and reasoning';
   }
 
-  modelBtn.addEventListener('click', () => {
-    const box = el('input', { id: 'agent-model-input', className: 'agent-model-input mono', value: model, spellcheck: false });
-    const done = () => { box.replaceWith(modelBtn); };
-    box.addEventListener('keydown', async (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); done(); return; }
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      const v = box.value.trim();
-      try {
-        const s = await api.settings.set({ model: v && v !== DEFAULT_MODEL ? v : null });
-        setModel(s.model);
-        done();
-        notice({ title: `Agent model: ${model}`, body: 'The agent of this window started with the model set when it opened; the new model is used from the next time this folder is opened.' });
-      } catch (e2) {
-        showError('Could not set the agent model', e2);
-      }
-    });
-    box.addEventListener('blur', () => { if (box.isConnected) done(); });
-    modelBtn.replaceWith(box);
-    box.focus();
-    box.select();
-  });
+  modelBtn.addEventListener('click', openSettings);
 
   // ---- start --------------------------------------------------------------------------------------------------
 
   api.onAgentEvent(onEvent);
+  refreshSelection();
   render();
 
   return {
     get chatId() { return chatId; },
     setModel,
+    setShell(policy) { shellMode = policy?.mode || 'default'; paintMode(); refreshSelection(); },
+    refreshSelection,
     onEvent,
     state,
   };
