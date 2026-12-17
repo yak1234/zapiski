@@ -8,6 +8,7 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+from .config import config_dir
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -24,14 +25,18 @@ def literal(value: str) -> str:
     return "decode(unhex('" + value.encode().hex() + "'))"
 
 
-def press_path() -> Path:
-    return Path(os.getenv("ZAPISKI_PRESS_PATH", Path.home() / "Documents/corpus-presse-nlp/corpus.lancedb")).expanduser()
+def press_path() -> Path | None:
+    setting = config_dir() / "press-path.txt"
+    raw = os.getenv("ZAPISKI_PRESS_PATH")
+    if raw is None and setting.is_file():
+        raw = setting.read_text(encoding="utf8").strip()
+    return Path(raw).expanduser() if raw else None
 
 
 def command(sql: str, path: Path | None = None) -> list[str]:
     if path is None:
         path = press_path()
-        if not (path / "articles.lance").is_dir():
+        if path is None or not (path / "articles.lance").is_dir():
             raise RuntimeError("Corpus Presse is unavailable. Check the archive location in ZAPISKI_PRESS_PATH.")
     if not path.is_dir():
         raise RuntimeError("The connected LanceDB folder is unavailable.")

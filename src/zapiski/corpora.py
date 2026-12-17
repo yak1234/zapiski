@@ -45,7 +45,7 @@ def inspect_folder(folder: str) -> tuple[Path, dict]:
 
 def sources() -> list[dict]:
     items = []
-    if (newspapers.press_path() / "articles.lance").is_dir():
+    if (archive := newspapers.press_path()) and (archive / "articles.lance").is_dir():
         item = dict(key="press", name="Corpus Presse", kind="press", table="articles", papers=newspapers.PAPERS)
         try:
             counts = newspapers.select("SELECT newspaper, count(*) AS n FROM press.main.articles GROUP BY newspaper")
@@ -74,7 +74,7 @@ def connect(body: dict) -> dict:
         uid = body.get("id", "")
         if columns.get(text) != "VARCHAR" or (title and title not in columns) or (uid and uid not in columns):
             raise ValueError("Select a text column and valid optional columns.")
-        if path == newspapers.press_path().resolve() and table == "articles":
+        if (archive := newspapers.press_path()) and path == archive.resolve() and table == "articles":
             return {"key": "press"}
         key = hashlib.sha256(f"{path}\0{table}".encode()).hexdigest()[:20]
         counts = "count(*) AS n"

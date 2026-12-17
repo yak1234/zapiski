@@ -13,9 +13,7 @@ const analysis = (() => {
   const status = text => { $("#n-status").textContent = text; };
   function intro() {
     $("#n-results").innerHTML = `<div class="n-intro"><h1>Explore topics with BERTopic</h1>
-      <p>Choose the paper’s sample, a collection of documents or a connected corpus. Only the selection you confirm will be analyzed.</p>
-      <h3>Revisit the paper</h3>
-      <p>Open the saved results or fit a new model on the selected sample. Each language has its own topics.</p>
+      <p>Choose a document collection or connected corpus. Only the selection you confirm will be analyzed.</p>
       <h3>Explore your sources</h3>
       <p>Preview the text, then run the model. UMAP and HDBSCAN discover clusters. BM25-weighted class TF-IDF identifies words and phrases that distinguish them.</p>
       <p class="muted">Topics describe shared subject matter. They do not measure political stance.</p></div>`;

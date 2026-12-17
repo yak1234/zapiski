@@ -394,3 +394,16 @@ def test_library_models_validate_before_persisting(client, monkeypatch):
     assert client.post(url, json=patch).json()['job'] == 'test'
     assert load_config().embed_model == str(model)
     assert load_config().collections == cfg.collections
+
+
+def test_archive_requires_explicit_configuration(monkeypatch, tmp_path):
+    from zapiski import newspapers, corpora
+    monkeypatch.delenv("ZAPISKI_PRESS_PATH", raising=False)
+    monkeypatch.setenv("ZAPISKI_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    archive = tmp_path / "Documents/corpus-presse-nlp/corpus.lancedb"
+    (archive / "articles.lance").mkdir(parents=True)
+    assert newspapers.press_path() is None
+    assert corpora.sources() == []
+    (tmp_path / "press-path.txt").write_text(str(archive))
+    assert newspapers.press_path() == archive

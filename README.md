@@ -73,8 +73,8 @@ disconnect a table. These sources are read in place with the DuckDB CLI and Lanc
 Automatic IDs use a hash of the title and text. Choose a unique ID column for stable citations across edits.
 **Search** defaults to keyword results grouped by source. Choose **Literature** for semantic and hybrid search.
 
-**Corpus Presse** is detected automatically. The default location is `~/Documents/corpus-presse-nlp/corpus.lancedb`. Set
-`ZAPISKI_PRESS_PATH` to use another Lance directory with the same schema. Filter by paper, language,
+**Corpus Presse** is optional. Set `ZAPISKI_PRESS_PATH` or put its LanceDB folder path
+in `~/.config/zapiski/press-path.txt`. Other LanceDB sources can be connected in Reader. Filter by paper, language,
 year or keyword, then use **Browse issue** to see neighboring records. Mixed-text rejections are
 hidden by default. **Original OCR and source ID** preserves the stored line breaks for comparison.
 
@@ -270,8 +270,8 @@ Changing filters clears the selection. **Select all** includes every matching re
 **Preview text** shows a sample before language normalization. New fits run locally without writing
 to the source. **Export JSON** includes the selection, model output and example excerpts.
 
-The two paper presets use the Corpus Presse analysis environment at
-`~/Documents/corpus-presse-nlp/.venv/bin/python`. To supply another worker, point
+Topic modeling defaults to the app’s Python interpreter. To supply another worker, point
+`~/.config/zapiski/topic-python.txt` (one executable path) or
 `ZAPISKI_TOPIC_PYTHON` to a Python 3.10 environment with `requirements-topics.txt` installed.
 Saved results come from the original `outputs/stance/decision-models/topic_exploration_*` JSON files
 beside the LanceDB directory. They are labeled separately from new fits.

@@ -161,7 +161,10 @@ def prepare(body, store):
 
 def saved_results(source):
     name = "topic_exploration_" + ("full" if source == "table1" else "vichy")
-    path = newspapers.press_path().parent / "outputs/stance/decision-models" / name / (name + ".json")
+    archive = newspapers.press_path()
+    if not archive:
+        raise ValueError("Connect the press archive first.")
+    path = archive.parent / "outputs/stance/decision-models" / name / (name + ".json")
     if not path.is_file():
         raise ValueError("The saved paper results are unavailable. Run a new model instead.")
     data = json.loads(path.read_text())
@@ -177,8 +180,12 @@ async def run(request, plan):
     """Keep large fits out of the UI server, and stop the worker if the tab cancels."""
     if plan.get("saved"):
         return saved_results(plan["source"])
-    # Reuse the paper's package versions in isolation from the desktop server.
-    runtime = Path(os.getenv("ZAPISKI_TOPIC_PYTHON", Path.home() / "Documents/corpus-presse-nlp/.venv/bin/python"))
+    from .config import config_dir
+    worker_path = config_dir() / "topic-python.txt"
+    python = os.getenv("ZAPISKI_TOPIC_PYTHON")
+    if not python and worker_path.is_file():
+        python = worker_path.read_text(encoding="utf8").strip()
+    runtime = Path(python or sys.executable).expanduser()
     env = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1",
                PYTHONPATH=str(Path(__file__).resolve().parents[1]))
     worker = await asyncio.create_subprocess_exec(
