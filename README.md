@@ -40,12 +40,30 @@ zapiski daemon status
 zapiski daemon stop
 ```
 
+## Navigating Write
+
+Open a folder from Reader or choose a recent project. Write remembers open tabs and line positions for each folder.
+
+| Action | Control |
+| --- | --- |
+| Open recent files or filter by name | ⌘P |
+| Search project text | ⌘⇧F |
+| Find a command | ⌘⇧P |
+| Jump to a heading or LaTeX caption in the active file | Outline |
+| Search project bibliographies by title, year or key | Cite |
+| Reveal generated and hidden files | Files → Hidden & build files |
+| Hide the preview and sidebars | Focus, then Escape to restore |
+
+The word count estimates prose in the active file or selection. It does not expand TeX macros.
+Live compilation follows edits from the agent and other apps. In manual mode, click **Preview outdated** to compile.
+
 ## Development
 
-Source lives in `~/Documents/zapiski` (git). `zapiski` on PATH is an editable `uv tool` install of this folder, so code edits take effect immediately.
+Run these commands from the root of your checkout. The desktop app needs the Python CLI installed separately.
+Set `ZAPISKI_BIN` to its executable path if it is outside the usual installation directories.
 
 ```bash
-cd ~/Documents/zapiski
+uv tool install --editable .
 uv run --with pytest pytest -q        # test suite (no models needed)
 uv add <package>                      # new dependency, then:
 uv tool install --editable . --force  # refresh the installed `zapiski` tool env

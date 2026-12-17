@@ -439,7 +439,7 @@ app.whenReady().then(async () => {
   try {
     serverUrl = await startServer();
   } catch (err) {
-    dialog.showErrorBox("Zapiski could not start", `${err.message}\n\nCheck that zapiski is installed (uv tool install --editable ~/Documents/zapiski).`);
+    dialog.showErrorBox("Zapiski could not start", `${err.message}\n\nTo install the Zapiski command-line tool, run “uv tool install --editable .” from the repository root. If already installed, set ZAPISKI_BIN to its executable path and retry.`);
     app.quit();
     return;
   }
