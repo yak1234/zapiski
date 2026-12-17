@@ -49,3 +49,18 @@ ${word}
     await expect(text).toContainText('After',{timeout:15000});
   } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('search bibliography and insert a citation at the cursor',async()=>{
+  const root=tmpDir('cite-'),folder=root+'/paper';
+  fs.mkdirSync(folder);
+  fs.writeFileSync(folder+'/paper.tex',String.raw`\addbibresource{refs.bib}`);
+  fs.writeFileSync(folder+'/refs.bib','@book{example, title={History},year={2001}}');
+  const {app,win}=await launch({folder,profile:root+'/profile',executablePath:process.env.ZAPISKI_APP_EXECUTABLE});
+  try {
+    await win.click('[data-path="paper.tex"]');
+    await win.click('[data-side=references]');
+    await win.fill('#ref-filter','history');
+    await win.click('#ref-list button:text("Insert")');
+    await expect(win.locator('.cm-content').first()).toContainText('\\parencite{example}');
+  } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
+});

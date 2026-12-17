@@ -430,3 +430,7 @@ pre.diff { padding: 4px 0 !important; }
 #quick input {flex:1;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);font:inherit}
 #quick-list {max-height:52vh;margin:12px 0}
 #quick-list .on {background:var(--sel);color:var(--accent)}
+#ref-filter { width:100%; position:sticky; top:0; background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:6px; border-radius:6px; }
+#ref-list article { border-bottom:1px solid var(--line); padding:9px 3px; overflow-wrap:anywhere; font-size:12px; }
+#ref-list strong { color:var(--accent); }
+#ref-list button { display:inline-block; width:auto; margin-top:4px; border:1px solid var(--line); margin-right:4px; }

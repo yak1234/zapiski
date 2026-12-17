@@ -84,7 +84,12 @@ function buildLayout(folderName) {
         <nav class="side-nav" aria-label="Project navigation">
           <button data-side="tree" aria-pressed="true">Files</button>
           <button data-side="outline" aria-pressed="false">Outline</button>
+          <button data-side="references" aria-pressed="false">Cite</button>
         </nav>
+        <div id="references" class="side-list" hidden>
+          <input id="ref-filter" type="search" aria-label="Search references" placeholder="Title, key or year">
+          <div id="ref-list"></div>
+        </div>
         <div id="outline" class="side-list" aria-label="Document outline" hidden></div>
         <div id="file-controls"><button id="quick-open" class="btn small">Open recent or find…　⌘P</button>
           <label><input type="checkbox" id="show-build"> Hidden &amp; build files</label></div>
@@ -289,7 +294,39 @@ function markHeading(line) {
   const current=rows.filter(b=>Number(b.dataset.line)<=line).at(-1);
   for (const b of rows) b.setAttribute('aria-current',String(b===current));
 }
+function openReferences() {
+  if ($('#side').hidden) $('#toggle-files').click();
+  choosePanel('references');
+  $('#ref-filter').focus();
+}
+
+function renderReferences() {
+  const q = $('#ref-filter').value.trim().toLowerCase();
+  const list = $('#ref-list');
+  const writable = active && tabs.has(active) && (isMarkdown(active) || LATEX_EXT.includes(extOf(active)));
+  list.replaceChildren();
+  for (const {key,title,year,file} of bibKeys) {
+    if (![key,title,year,file].join(' ').toLowerCase().includes(q)) continue;
+    const insert = el('button', {textContent: 'Insert', disabled: !writable, onclick: () => {
+      const view = editor.view;
+      const cmd = /\\(?:parencite|textcite|addbibresource)\b|\{biblatex\}/.test(tabs.text(active)) ? 'parencite' : 'cite';
+      const cite = isMarkdown(active) ? '[@'+key+']' : '\\'+cmd+'{'+key+'}';
+      view.dispatch(view.state.replaceSelection(cite));
+      editor.focus();
+    }});
+    const open = el('button', {textContent: 'Open', title: file, onclick: async () => {
+      try {
+        const lines = (await sourceText(file)).split('\n');
+        const idx = lines.findIndex(line => line.match(/@\w+\s*[{(]\s*([^,]+)/)?.[1].trim() === key);
+        await jumpTo(file, Math.max(idx+1,1));
+      } catch (err) { showError('Could not open bibliography',err); }
+    }});
+    list.append(el('article',{},el('strong',{textContent:key}),el('div',{textContent:[title,year].filter(Boolean).join(' · ')}),insert,open));
+  }
+  if (!list.children.length) list.textContent = bibError ? 'Check the BibTeX error below.' : bibKeys.length ? 'No matching references.' : 'Add a .bib file to this project.';
+}
 function refreshSidebar(){
+  if (panel==='references') return renderReferences();
   if (panel!=='outline') return;
   const file=active;
   const rows=file && tabs.has(file) ? outline(tabs.text(file),isMarkdown(file)) : [];
@@ -1216,7 +1253,7 @@ async function loadBib() {
     b.className = 'bib-status';
     b.textContent = `${bibKeys.length} cite key${bibKeys.length === 1 ? '' : 's'}`;
     b.title = 'Keys from the folder\'s .bib files, offered after \\cite{';
-    b.onclick = null;
+    b.onclick = openReferences;
   } catch (e) {
     // A malformed .bib: no keys for completion, and the error stays visible in the status bar.
     bibKeys = [];
@@ -1229,6 +1266,7 @@ async function loadBib() {
     b.onclick = () => notice({ title: 'The .bib files could not be read', body: text, kind: 'bad' });
     notice({ title: 'The .bib files could not be read', body: text, kind: 'bad' });
   }
+  if (panel === "references") renderReferences();
   review(active, true);
 }
 
@@ -1287,6 +1325,7 @@ async function start() {
   }
   const folderName = api.folder.split('/').filter(Boolean).pop() || api.folder;
   buildLayout(folderName);
+  $('#ref-filter').oninput = renderReferences;
   for(const b of document.querySelectorAll('[data-side]')) b.onclick=()=>choosePanel(b.dataset.side);
   const dialog = $('#create-dialog');
   for (const button of document.querySelectorAll('.views [data-view]')) {
@@ -1359,6 +1398,7 @@ async function start() {
     folder:api.folder, open:openFileShowingErrors, jump:jumpTo, read:sourceText, refresh:refreshTree,
     files:()=>treeEntries.filter(e=>!e.dir && !e.symlink && nav.visible(e.path) && (extOf(e.path)==='docx'||!BINARY_EXT.has(extOf(e.path)))).map(e=>e.path),
     actions:{
+      'Insert citation':openReferences,
       'Show outline':()=>{if($('#side').hidden) $('#toggle-files').click(); choosePanel('outline');},
       'Find in project  ⌘⇧F':()=>nav.show('? '),
       'New document':()=>startDocument('tex'),
