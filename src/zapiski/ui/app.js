@@ -35,7 +35,30 @@ function show(view) {
 $$(".views [data-view]").forEach(b => b.onclick = () => show(b.dataset.view));
 $("#find-doc").onclick = () => { $("#scope").value = "all"; updateScope(); show("search"); };
 if (desktop?.openEditor) {
-  desktop.onTab?.(show);
+  async function recentProjects() {
+    const host = $("#recent-projects");
+    if (!host || !desktop.recentProjects) return;
+    try {
+      const folders = await desktop.recentProjects();
+      const title = document.createElement("h3");
+      title.textContent = "Recent projects";
+      host.replaceChildren(title);
+      host.hidden = !folders.length;
+      for (const folder of folders) {
+        const button = document.createElement("button");
+        button.className = "btn";
+        button.title = folder;
+        button.textContent = folder.split(/[\\/]/).slice(-2).join(" / ");
+        button.onclick = async () => {
+          try { await desktop.openRecent(folder); }
+          catch (err) { alert(err.message); }
+        };
+        host.append(button);
+      }
+    } catch { host.hidden = true; }
+  }
+  recentProjects();
+  desktop.onTab?.(tab => { show(tab); recentProjects(); });
   $$("[data-desktop], [data-write]").forEach(el => el.hidden = false);
   $$("[data-write]").forEach(b => b.onclick = async () => {
     try { await desktop.openEditor(!b.closest("nav")); }

@@ -288,3 +288,4 @@ textarea.field { resize: vertical; }
 :is(#con-results, #rw-results) label:has([data-blocked="true"]) { cursor: default; }
 
 @media (max-width:1050px) { .top .health { display:none; } }
+#recent-projects button { display:block; max-width:100%; margin:4px 0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

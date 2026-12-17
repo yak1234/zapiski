@@ -43,7 +43,8 @@ test('library → Write → new documents → library', async () => {
     await expect(reader.locator('#view-collections')).toBeVisible();
     await expect(editor.locator('html')).toHaveJSProperty('inert',true);
     await expect(reader.locator('html')).toHaveJSProperty('inert',false);
-    await reader.locator('nav [data-write]').click();
+    await reader.locator('[data-view=reader]').click();
+    await reader.locator('#recent-projects button').filter({ hasText: 'Manuscript' }).click();
     await expect(editor.locator('html')).toHaveJSProperty('inert',false);
     await expect(reader.locator('html')).toHaveJSProperty('inert',true);
     await expect(editor.locator('.tab.on .tab-name')).toHaveText('Draft.docx');

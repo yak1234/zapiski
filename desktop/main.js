@@ -311,10 +311,16 @@ ipcMain.handle("library-settings", (event, patch) => {
   return saved;
 });
 
-ipcMain.handle("open-editor", (event, choose) => {
+ipcMain.handle("open-editor", (event, choose, recent) => {
   if (!library || event.sender !== library.webContents ||
       event.senderFrame !== library.webContents.mainFrame || new URL(event.senderFrame.url).origin !== serverUrl)
     throw new Error("Only the library can open the folder picker");
+  if (choose === "recent") {
+    const paths = recentMod.readRecent();
+    if (recent === undefined) return paths.slice(0, 5);
+    if (!paths.includes(recent)) throw new Error("This project is no longer in Open Recent.");
+    return openEditor(recent).then(() => undefined);
+  }
   if (!choose && lastEditor) return display(lastEditor);
   return pickAndOpenFolder();
 });

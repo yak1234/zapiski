@@ -38,6 +38,8 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
       get: () => ipcRenderer.invoke("library-settings"),
       set: patch => ipcRenderer.invoke("library-settings", patch),
     },
+    recentProjects: () => ipcRenderer.invoke("open-editor", "recent"),
+    openRecent: folder => ipcRenderer.invoke("open-editor", "recent", folder),
     openEditor: (choose = false) => ipcRenderer.invoke("open-editor", choose),
     onTab: cb => ipcRenderer.on("library-tab", (_event, tab) => cb(tab)),
     pickFolder: () => ipcRenderer.invoke("pick-folder"),
