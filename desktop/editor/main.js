@@ -1,3 +1,4 @@
+import { outline } from './outline.js';
 // Editor window renderer. Sandboxed (no Node): every file, setting and agent call goes through
 // window.zapiskiEditor (preload.js). This file wires the file tree, the tabs (TabState + CodeMirror), saving,
 // the disk watcher, the agent's buffer edits, crash recovery, and the live LaTeX compile (PDF pane, Problems,
@@ -79,7 +80,11 @@ function buildLayout(folderName) {
     </dialog>
     <div class="body">
       <aside class="side" id="side">
-        <div class="label">FILES</div>
+        <nav class="side-nav" aria-label="Project navigation">
+          <button data-side="tree" aria-pressed="true">Files</button>
+          <button data-side="outline" aria-pressed="false">Outline</button>
+        </nav>
+        <div id="outline" class="side-list" aria-label="Document outline" hidden></div>
         <div class="tree" id="tree" role="tree"></div>
         <div class="label">PROBLEMS</div>
         <div class="problems" id="problems-pane" data-empty="Problems from the last compile appear here."></div>
@@ -262,7 +267,42 @@ function forgetBuffer(p) {
 
 // ---- rendering ------------------------------------------------------------------------------------------------
 
+let panel='tree', outlineTimer;
+function choosePanel(name) {
+  panel=name;
+  for (const button of document.querySelectorAll('[data-side]')) {
+    const show=button.dataset.side===name;
+    button.setAttribute('aria-pressed', String(show));
+    $('#'+button.dataset.side).hidden=!show;
+  }
+  refreshSidebar();
+}
+function markHeading(line) {
+  if (panel!=='outline') return;
+  const rows=[...$('#outline').children];
+  const current=rows.filter(b=>Number(b.dataset.line)<=line).at(-1);
+  for (const b of rows) b.setAttribute('aria-current',String(b===current));
+}
+function refreshSidebar(){
+  if (panel!=='outline') return;
+  const file=active;
+  const rows=file && tabs.has(file) ? outline(tabs.text(file),isMarkdown(file)) : [];
+  const min=Math.min(...rows.map(r=>r.level));
+  const list=$('#outline');
+  list.replaceChildren(...rows.map(({title,level,line})=>{
+    const b=el('button',{textContent:title,title:'Line '+line,onclick:async()=>{
+      await jumpTo(file,line);
+      if(active===file && pdfView?.hasPdf && !isMarkdown(file)) await showInPdf();
+    }});
+    b.dataset.line=line;
+    b.style.paddingLeft=(9+Math.min(4,level-min)*12)+'px';
+    return b;
+  }));
+  if(!rows.length) list.append(el('p',{textContent:'Open a document with LaTeX sections or Markdown headings.'}));
+  else markHeading(editor.cursorLine());
+}
 function renderTabs() {
+  refreshSidebar();
   const bar = $('#tabbar');
   bar.replaceChildren(...order.map((p) => {
     const dirty = tabDirty(p);
@@ -1222,6 +1262,7 @@ async function start() {
   }
   const folderName = api.folder.split('/').filter(Boolean).pop() || api.folder;
   buildLayout(folderName);
+  for(const b of document.querySelectorAll('[data-side]')) b.onclick=()=>choosePanel(b.dataset.side);
   const dialog = $('#create-dialog');
   for (const button of document.querySelectorAll('.views [data-view]')) {
     button.onclick = () => api.showLibrary(button.dataset.view).catch(e => showError('Could not switch tab', e));
@@ -1261,6 +1302,7 @@ async function start() {
     onSave: () => save(active),
     onCursor: ({ line, col }) => {
       pdfSelection = null;
+      markHeading(line);
       followCursor(line);
       const sel = editor.selection();
       const count = sel.empty ? '' : ' · ' + (sel.to - sel.from).toLocaleString() + ' selected';
@@ -1276,6 +1318,7 @@ async function start() {
     },
     onDocUpdate: (path) => {
       if (path === active) {
+        clearTimeout(outlineTimer); outlineTimer=setTimeout(refreshSidebar,180);
         review(path);
         if (isMarkdown(path)) schedulePreview();
       }
