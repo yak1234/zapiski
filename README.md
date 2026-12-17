@@ -159,6 +159,29 @@ Enter a name such as `review-methods`, a description and instructions. Save and 
 instructions and Markdown files directly inside the skill’s `references/` folder
 when invoked. Skills live in `~/.config/zapiski/skills/<name>/SKILL.md` across projects.
 
+**Assistant → Plugins** shows the built-in link reader, writing skills and MCP connections.
+Paste a public HTTP or HTTPS link in the current message to read a static page, README,
+text file or PDF in Ask, Agent or Auto. Links use standard ports, no browser cookies,
+and an 8 MiB download limit. PDF text extraction needs `pdftotext`. Paste the link again
+to fetch it in a later turn. Pages that need JavaScript or a login may be unreadable.
+
+To have Pi draft a skill, switch to Agent and ask “Create a skill called review-methods
+that checks each method against its stated research question.” Review the instructions
+before saving. Type `/review-methods` to run it. Existing skills can be edited in Skills.
+
+For MCP, choose **Review** beside a project server from `.mcp.json`, or enter a server
+name and a local executable with one argument per line, or a Streamable HTTP endpoint.
+**Connect & enable** starts the program or contacts the endpoint to discover its tools.
+Only connect trusted servers. Local commands run in your project with your account’s
+permissions. Connection details and tool schemas are saved per folder under the user
+configuration directory. Do not put credentials in these fields. OAuth, custom headers
+and environment mappings are unsupported. Edit and reconnect to refresh tool discovery.
+
+Ask can list cached tools. Agent and Auto request approval for each MCP call, showing
+the server and arguments. A new connection is made per call. External actions are outside
+the editor’s Undo history. Disconnect removes the saved connection and leaves the project
+configuration file unchanged.
+
 With the local Vale CLI and a `vale` skill containing a `.vale.ini` and styles,
 `/vale` checks selected source text or the active draft locally. Click a finding
 to go to its line. Personal skills and rules are separate from the app bundle.

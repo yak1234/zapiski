@@ -987,3 +987,31 @@ test('shell permissions follow project settings in an existing chat and keep Ask
     assert.match(await run('auto','pwd'),/access is off/);
   } finally { await h.dispose(); }
 });
+
+test('Pi exposes skills and link reading in Ask and always reviews skill creation', async()=>{
+  const folder=makeFolder();
+  const prev=process.env.ZAPISKI_CONFIG_DIR;
+  process.env.ZAPISKI_CONFIG_DIR=fs.mkdtempSync(path.join(os.tmpdir(),'pi-test-skills-'));
+  const reviews=[];
+  const {h,events,faux}=await host(folder,{reviewEdit:async proposal=>{reviews.push(proposal);return true;}});
+  try {
+    const send=async(agentMode,name,args)=>{
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name,args)],{stopReason:'toolUse'}),fauxAssistantMessage('Done.')]);
+      await h.send('test',{text:'Create a skill',context:ctx({agentMode})});
+      return events.filter(e=>e.type==='tool_end').at(-1).output;
+    };
+    assert.match(await send('ask','read_url',{url:'https://example.org'}),/paste this exact/);
+    const args={name:'check-work',description:'Check work',instructions:'List the claims.'};
+    assert.match(await send('ask','create_skill',args),/read-only/);
+    assert.equal(reviews.length,0);
+    assert.match(await send('agent','create_skill',args),/Created/);
+    assert.match(await send('auto','create_skill',{...args,name:'check-all'}),/Created/);
+    assert.equal(reviews.length,2);
+    assert.equal(reviews[0].target,'skill');
+    assert.match(await send('ask','list_skills',{}),/check-work/);
+    assert.match(await send('ask','mcp_call',{server:'test',tool:'test',argumentsJson:'{}'}),/read-only/);
+  } finally {
+    await h.dispose();
+    if (prev===undefined) delete process.env.ZAPISKI_CONFIG_DIR; else process.env.ZAPISKI_CONFIG_DIR=prev;
+  }
+});

@@ -4,6 +4,7 @@
 // sends is checked to resolve inside that folder (symlinks followed).
 import fs from 'node:fs';
 import path from 'node:path';
+import { plugins, configurePlugin } from './agent/mcp.mjs';
 import { listSkills, readSkill, saveSkill, withSkill, checkVale } from './skills.mjs';
 import { bibKeys } from './bib.mjs';
 import * as gitsync from './gitsync.mjs';
@@ -340,6 +341,8 @@ export function createEditorSession({
     agentBusy: async () => (host ? host.turnActive() : false),
     defaultCommitMessage: () => gitsync.DEFAULT_COMMIT_MESSAGE,
 
+    plugins: () => plugins(root),
+    configurePlugin: (action,config) => configurePlugin(root,action,config),
     listSkills, readSkill, saveSkill, checkVale,
     pdfAction: action => {
       if (!lastGoodPdf) throw Error('Compile a PDF first.');
@@ -424,6 +427,6 @@ export const BRIDGE_METHODS = [
   'listTree', 'createDocument', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'citationSources', 'citationText', 'watch',
   'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
   'defaultCommitMessage', 'agentBusy', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn', 'agentUndoUndo',
-  'listSkills', 'readSkill', 'saveSkill', 'checkVale', 'pdfAction',
+  'plugins', 'configurePlugin', 'listSkills', 'readSkill', 'saveSkill', 'checkVale', 'pdfAction',
   'literatureDocuments', 'corpora', 'chats', 'loadChat', 'convert', 'retrievalModels', 'retrievalJob', 'setRetrievalModels', 'piOptions', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
 ];

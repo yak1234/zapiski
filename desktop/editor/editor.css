@@ -439,3 +439,17 @@ pre.diff { padding: 4px 0 !important; }
 #writing-tools button:hover,#writing-tools button[aria-pressed=true] { background:var(--sel); color:var(--accent); }
 #writing-focus { margin-left:auto; }
 .writing-focus :is(#agent-panel,#side,#pdf-pane,#md-preview,#splitter,#citation-review,#toggle-agent,#toggle-files) { display:none!important; }
+.agent-head { flex-wrap:wrap; padding-block:3px; gap:3px; }
+.agent-head .btn.small { padding-inline:5px; }
+#plugins { width:min(560px,92vw); max-height:85vh; padding:20px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--ink); overflow-wrap:anywhere; }
+#plugins::backdrop { background:#0007; }
+#plugins :is(header,footer) { display:flex; justify-content:space-between; align-items:center; }
+#plugins h2 { margin:0; font-size:18px; }
+#plugins h3 { margin:18px 0 8px; font-size:14px; color:var(--accent); }
+#plugins p,#plugins small,#plugin-list { font-size:13px; line-height:1.5; }
+#plugins form { display:grid; gap:10px; margin-top:12px; }
+#plugins :is(input,select,textarea) { display:block; width:100%; margin-top:4px; padding:7px; background:var(--ground); color:var(--ink); border:1px solid var(--line2); border-radius:6px; }
+#plugin-list section { padding:8px 0; border-bottom:1px solid var(--line); }
+#plugin-list button { margin-left:6px; }
+#plugin-list summary { cursor:pointer; margin-top:5px; }
+#plugins [role=status] { color:var(--accent); }

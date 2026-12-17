@@ -1,3 +1,4 @@
+import { mcpTools } from './mcp.mjs';
 import { linkTool } from './web.mjs';
 import { skillTools } from './tools-skills.mjs';
 import { sqliteTool } from './sqlite-query.mjs';
@@ -22,7 +23,7 @@ export const MODES = {
 export function buildModeTools(mode, deps) {
   const m = MODES[mode];
   if (!m) throw new Error(`unknown agent mode: ${mode} (known: ${Object.keys(MODES).join(', ')})`);
-  const tools = [linkTool(deps), ...skillTools(deps, mode === 'editor')];
+  const tools = [...mcpTools(deps,mode==='editor'),linkTool(deps), ...skillTools(deps, mode === 'editor')];
   let applyEdit;
   if (m.folderTools) {
     const f = m.folderTools(deps);
