@@ -46,6 +46,7 @@ export function createCompileLoop({ target = null, compile, buffers, idleMs = ID
     },
 
     async run() {
+      loop.cancelIdle();
       if (disposed) return null;
       const mine = ++seq;
       pending = mine;

@@ -618,7 +618,7 @@ function onEditorChange(p, text) {
   // later keystrokes are debounced.
   if (dirty && !wasDirty) sendBuffer(p); else scheduleBuffer(p);
   if (!dirty) clearRecoveryFor(p);
-  if (isLatexSource(p) && (!settings.compileMode || settings.compileMode === 'live')) compileLoop.edited();
+  sourceChanged(p);
   if (settings.autosave) {
     clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(autosaveAll, AUTOSAVE_DELAY_MS);
@@ -720,6 +720,7 @@ async function recheck(p) {
   const r = tabs.diskChanged(p, text);
   if (r === 'reloaded') {
     editor.setText(p, tabs.text(p));
+    sourceChanged(p, true);
     forgetBuffer(p);
     status(`Reloaded ${p} (changed on disk)`);
   }
@@ -742,6 +743,7 @@ function onWatch(ev) {
     return;
   }
   if (tabs.has(p)) scheduleRecheck(p);
+  else if (pdfView?.hasPdf) sourceChanged(p, true);
   if (docxTabs.has(p)) scheduleRecheck(p);
   if (BIB_EXT.includes(extOf(p))) scheduleBib();
   if (ev.event === 'rename') scheduleTree();
@@ -763,6 +765,7 @@ function onBufferSet({ path: p, text }) {
     clearTimeout(bufferTimers.get(p));
     bufferTimers.delete(p);
     editor.setText(p, tabs.text(p));
+    sourceChanged(p);
     if (tabs.isDirty(p)) writeRecovery(p); else forgetBuffer(p);
   }
   renderTabs();
@@ -836,6 +839,18 @@ function showLog(r) {
   notice({ title: r.error ? 'The compile could not run' : `Compile failed (${r.engine ?? 'latexmk'}, ${r.main ?? ''})`, body: r.error ?? r.log ?? '', kind: 'bad' });
 }
 
+let outdated = false;
+function markOutdated() {
+  pdfView.setStatus({ kind: 'busy', text: 'Preview outdated', title: 'Compile latest changes', onClick: () => compileLoop.run() });
+}
+function sourceChanged(p, saved = false) {
+  if (!isLatexSource(p) || !compileLoop) return;
+  outdated = true;
+  if (pdfView.hasPdf) markOutdated();
+  const mode = settings.compileMode || 'live';
+  if (mode === 'live' || (saved && mode === 'save')) compileLoop.edited();
+}
+
 function badgeFor(r) {
   if (r.ok) pdfView.setStatus({ kind: 'ok', text: `Compiled in ${(r.ms / 1000).toFixed(1)} s`, title: 'Click to see the latexmk output', onClick: () => notice({ title: 'latexmk output', body: r.log ?? '' }) });
   else pdfView.setStatus({ kind: 'bad', text: 'Compile failed', title: 'The last good PDF stays. Click to see the whole log.', onClick: () => showLog(r) });
@@ -845,11 +860,11 @@ function badgeFor(r) {
 function onCompileChange(r, { restored = false } = {}) {
   cancelSync();
   if (restored) { if (r) badgeFor(r); else pdfView.setStatus(null); return; }
-  if (!r) { pdfView.setStatus({ kind: 'busy', text: 'Compiling…' }); return; }
+  if (!r) { outdated = false; pdfView.setStatus({ kind: 'busy', text: 'Compiling…' }); return; }
   const problems = [...(r.problems ?? [])];
   if (r.error) problems.unshift({ severity: 'error', file: '', line: null, message: r.error });
   setProblems(problems);
-  badgeFor(r);
+  if (outdated && r.ok) markOutdated(); else badgeFor(r);
   if (r.ok) {
     if (r.pdf) showPdf(r.pdf);
     else pdfView.setEmptyText('The compile succeeded but made no PDF.');

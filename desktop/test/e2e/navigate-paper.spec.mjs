@@ -30,3 +30,22 @@ test('navigate outline, quick open, search project text, restore tabs',async()=>
     await expect(win.locator('#cursor-pos')).toContainText('Ln 2');
   } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('disk edits refresh the live PDF without a manual build',async()=>{
+  const root=tmpDir('refresh-'),folder=root+'/paper';
+  fs.mkdirSync(folder);
+  const write=word=>fs.writeFileSync(folder+'/paper.tex',String.raw`\documentclass{article}
+\begin{document}
+${word}
+\end{document}`);
+  write('Before');
+  const {app,win}=await launch({folder,profile:root+'/profile',executablePath:process.env.ZAPISKI_APP_EXECUTABLE});
+  try {
+    await win.click('[data-path="paper.tex"]');
+    await win.click('#pdf-compile');
+    const text=win.locator('.pdf-page .textLayer').first();
+    await expect(text).toContainText('Before',{timeout:15000});
+    write('After');
+    await expect(text).toContainText('After',{timeout:15000});
+  } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
+});
