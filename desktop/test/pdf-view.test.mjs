@@ -44,10 +44,9 @@ function fakePdfjs() {
               streamTextContent: () => ({ doc: n, page: i }),
             };
           },
-          destroy() { log.destroyed.push(n); return Promise.resolve(); },
         };
       })();
-      return { promise, destroy() {} };
+      return { promise, async destroy() { log.destroyed.push(n); } };
     },
     TextLayer: class {
       constructor({ textContentSource, container }) { this.src = textContentSource; this.container = container; }
@@ -102,6 +101,9 @@ test('pdf view: scroll position is kept across recompiles; the old document is d
   assert.equal(scroller.scrollTop, 500);
   assert.equal(scroller.scrollLeft, 20);
   assert.deepEqual(t.log.destroyed, [4]);
+  await t.view.relayout();
+  t.view.destroy();
+  assert.deepEqual(t.log.destroyed, [4, 5]);
 });
 
 test('pdf view: when two PDFs load at once only the newest is shown', async () => {

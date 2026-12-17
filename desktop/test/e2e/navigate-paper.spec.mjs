@@ -45,8 +45,11 @@ ${word}
     await win.click('#pdf-compile');
     const text=win.locator('.pdf-page .textLayer').first();
     await expect(text).toContainText('Before',{timeout:15000});
-    write('After');
-    await expect(text).toContainText('After',{timeout:15000});
+    for (const word of ['After', 'Again']) {
+      write(word);
+      await expect(text).toContainText(word,{timeout:15000});
+      await expect(win.locator('#notices')).not.toContainText('The PDF could not be shown');
+    }
   } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
 });
 

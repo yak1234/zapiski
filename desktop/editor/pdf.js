@@ -185,7 +185,7 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
   });
 
   let token = 0; // newest show()
-  let current = null; // { pdf, pages: [{div, page, viewport, rendered}], scale, width }
+  let current = null; // { loadingTask, pages: [{div, page, viewport, rendered}], scale, width }
   let observer = null;
 
   function fitScale(viewport1) {
@@ -276,6 +276,17 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
     if (p) onBrowse(p.n, p.viewport.width / (2 * current.scale), Math.max(0, y - p.div.offsetTop) / current.scale);
   });
 
+  // PDF.js 6 owns the worker on the loading task, not the document proxy.
+  // Cleanup must never turn a successful preview swap into a display error.
+  async function release(loadingTask, state) {
+    if (state) {
+      state.dead = true;
+      for (const task of state.tasks) task.cancel?.();
+    }
+    try { await loadingTask.destroy(); }
+    catch (err) { console.warn('Could not release PDF resources', err); }
+  }
+
   const view = {
     toolbar: tools,
     get hasPdf() { return !!current; },
@@ -291,25 +302,25 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
       try {
         pdf = await task.promise;
       } catch (e) {
+        void release(task);
         if (mine !== token) return false;
         throw e;
       }
-      if (mine !== token) { pdf.destroy(); return false; }
+      if (mine !== token) { void release(task); return false; }
       let state;
       try {
         const first = await pdf.getPage(1);
         const scale = fitScale(first.getViewport({ scale: 1 }));
-        state = { pdf, pages: [], scale, width: scroller.clientWidth, height: scroller.clientHeight, tasks: new Set() };
+        state = { loadingTask: task, pages: [], scale, width: scroller.clientWidth, height: scroller.clientHeight, tasks: new Set() };
         for (let n = 1; n <= pdf.numPages; n++) {
           const page = n === 1 ? first : await pdf.getPage(n);
-          if (mine !== token) { state.dead = true; pdf.destroy(); return false; }
+          if (mine !== token) { void release(task, state); return false; }
           const viewport = page.getViewport({ scale });
           state.pages.push({ n, page, viewport, div: pageDiv(n, viewport, scale), rendered: null });
         }
       } catch (e) {
         // A page pdf.js cannot read: close this document, keep what is shown.
-        if (state) state.dead = true;
-        pdf.destroy();
+        void release(task, state);
         if (mine !== token) return false;
         throw e;
       }
@@ -318,7 +329,7 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
       const host = el('div', 'pdf-pages');
       host.append(...state.pages.map((p) => p.div));
       await Promise.all(wanted.map((n) => renderPage(state, state.pages[n - 1])));
-      if (mine !== token) { state.dead = true; pdf.destroy(); return false; }
+      if (mine !== token) { void release(task, state); return false; }
 
       browsing = false;
       const { scrollTop, scrollLeft } = scroller;
@@ -331,7 +342,7 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
       observe(state);
       refresh();
       find();
-      if (old) { old.dead = true; for (const t of old.tasks) t.cancel?.(); old.pdf.destroy(); }
+      if (old) void release(old.loadingTask, old);
       // The pane width changed while this PDF loaded (its refit ran on the old one): fit this one now.
       if (scroller.clientWidth && Math.abs(scroller.clientWidth - state.width) >= 24) view.relayout();
       return true;
@@ -381,7 +392,7 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
       token++;
       clearFind();
       observer?.disconnect();
-      if (current) current.pdf.destroy();
+      if (current) void release(current.loadingTask, current);
       current = null;
     },
   };
@@ -426,7 +437,7 @@ export function createPdfView({ container, pdfjs, onInverse = () => {}, onBrowse
     const x = (scroller.scrollLeft + scroller.clientWidth / 2 - anchor.div.offsetLeft) / anchor.viewport.width;
     const first = state.pages[0].page;
     const scale = fitScale(first.getViewport({ scale: 1 }));
-    const next = { pdf: state.pdf, pages: [], scale, width: scroller.clientWidth, height: scroller.clientHeight, tasks: new Set() };
+    const next = { loadingTask: state.loadingTask, pages: [], scale, width: scroller.clientWidth, height: scroller.clientHeight, tasks: new Set() };
     for (const p of state.pages) {
       const viewport = p.page.getViewport({ scale });
       next.pages.push({ n: p.n, page: p.page, searchText: p.searchText, viewport, div: pageDiv(p.n, viewport, scale), rendered: null });
