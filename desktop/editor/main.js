@@ -1,3 +1,4 @@
+import {countWords, format} from './writing.js';
 import { navigation } from './navigation.js';
 import { outline } from './outline.js';
 // Editor window renderer. Sandboxed (no Node): every file, setting and agent call goes through
@@ -102,6 +103,15 @@ function buildLayout(folderName) {
       <section class="middle" id="middle" data-split="horizontal">
         <div class="editor-col" id="editor-col">
           <div class="tabbar" id="tabbar" role="tablist"></div>
+          <div id="writing-tools" role="toolbar" aria-label="Writing tools" hidden>
+            <button data-format="bold" title="Bold"><b>B</b></button>
+            <button data-format="italic" title="Emphasis"><i>I</i></button>
+            <button data-format="section">Heading</button>
+            <button data-format="math" title="Inline math">∑</button>
+            <button data-format="table">Table</button>
+            <button id="insert-cite">Cite</button>
+            <button id="writing-focus" aria-pressed="false" title="Hide other panes until Escape">Focus</button>
+          </div>
           <div class="tab-notice" id="tab-notice" hidden></div>
           <section id="citation-review" aria-label="Citation checks" hidden>
             <div class="cite-row"><strong>Citations</strong><span class="cite-summary" role="status"></span>
@@ -133,6 +143,7 @@ function buildLayout(folderName) {
       <span class="grow"></span>
       <button type="button" class="bib-status" id="bib-status" hidden></button>
       <label class="autosave"><input type="checkbox" id="autosave"> Autosave</label>
+      <span id="words" title="Approximate prose count in this file or selection"></span>
       <span class="cursor-pos mono" id="cursor-pos"></span>
     </footer>
     <div class="notices" id="notices" aria-live="polite"></div>`;
@@ -296,6 +307,7 @@ function markHeading(line) {
 }
 function openReferences() {
   if ($('#side').hidden) $('#toggle-files').click();
+  setFocusMode(false);
   choosePanel('references');
   $('#ref-filter').focus();
 }
@@ -344,7 +356,27 @@ function refreshSidebar(){
   if(!rows.length) list.append(el('p',{textContent:'Open a document with LaTeX sections or Markdown headings.'}));
   else markHeading(editor.cursorLine());
 }
+let countTimer;
+function updateWords() {
+  clearTimeout(countTimer);
+  countTimer = setTimeout(() => {
+    if (!active || !tabs.has(active) || $('#writing-tools').hidden) return;
+    const sel = editor.selection();
+    const text = sel.empty ? tabs.text(active) : editor.view.state.sliceDoc(sel.from,sel.to);
+    const n = countWords(text,isMarkdown(active));
+    $('#words').textContent = n.toLocaleString() + (n===1 ? ' word':' words') + (sel.empty ? '' : ' selected');
+  }, 160);
+}
+function setFocusMode(enabled) {
+  document.body.classList.toggle('writing-focus', enabled);
+  $('#writing-focus').setAttribute('aria-pressed',String(enabled));
+  $('#writing-focus').textContent = enabled ? 'Exit focus' : 'Focus';
+}
 function renderTabs() {
+  const writing = active && tabs.has(active) && (isMarkdown(active) || LATEX_EXT.includes(extOf(active)));
+  $('#writing-tools').hidden = !writing;
+  if (writing) updateWords();
+  else { setFocusMode(false); $('#words').textContent = ''; }
   nav?.remember(order,active);
   refreshSidebar();
   const bar = $('#tabbar');
@@ -1325,6 +1357,16 @@ async function start() {
   }
   const folderName = api.folder.split('/').filter(Boolean).pop() || api.folder;
   buildLayout(folderName);
+  // Quick Open must stay accessible when the sidebar is hidden.
+  document.body.append($('#quick'));
+  for (const button of document.querySelectorAll('[data-format]')) {
+    button.onclick = () => format(editor.view,button.dataset.format,isMarkdown(active));
+  }
+  $('#insert-cite').onclick = openReferences;
+  $('#writing-focus').onclick = () => setFocusMode(!document.body.classList.contains('writing-focus'));
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !document.querySelector('dialog[open]')) setFocusMode(false);
+  });
   $('#ref-filter').oninput = renderReferences;
   for(const b of document.querySelectorAll('[data-side]')) b.onclick=()=>choosePanel(b.dataset.side);
   const dialog = $('#create-dialog');
@@ -1366,6 +1408,7 @@ async function start() {
     onSave: () => save(active),
     onCursor: ({ line, col }) => {
       pdfSelection = null;
+      updateWords();
       nav?.line(active,line);
       markHeading(line);
       followCursor(line);
@@ -1399,7 +1442,7 @@ async function start() {
     files:()=>treeEntries.filter(e=>!e.dir && !e.symlink && nav.visible(e.path) && (extOf(e.path)==='docx'||!BINARY_EXT.has(extOf(e.path)))).map(e=>e.path),
     actions:{
       'Insert citation':openReferences,
-      'Show outline':()=>{if($('#side').hidden) $('#toggle-files').click(); choosePanel('outline');},
+      'Show outline':()=>{setFocusMode(false); if($('#side').hidden) $('#toggle-files').click(); choosePanel('outline');},
       'Find in project  ⌘⇧F':()=>nav.show('? '),
       'New document':()=>startDocument('tex'),
       'Settings  ⌘,':()=>$('#pi-settings').click(),

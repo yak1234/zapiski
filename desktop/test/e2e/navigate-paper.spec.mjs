@@ -64,3 +64,23 @@ test('search bibliography and insert a citation at the cursor',async()=>{
     await expect(win.locator('.cm-content').first()).toContainText('\\parencite{example}');
   } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('format text, count words and exit focus mode',async()=>{
+  const root=tmpDir('write-'),folder=root+'/paper';
+  fs.mkdirSync(folder);
+  fs.writeFileSync(folder+'/notes.md','Two words');
+  const {app,win}=await launch({folder,profile:root+'/profile',executablePath:process.env.ZAPISKI_APP_EXECUTABLE});
+  try {
+    await win.click('[data-path="notes.md"]');
+    await expect(win.locator('#words')).toContainText('2 words');
+    await win.locator('.cm-content').first().focus();
+    await win.keyboard.press('Meta+a');
+    await win.click('[data-format=bold]');
+    await expect(win.locator('.cm-content').first()).toContainText('**Two words**');
+    await win.click('#writing-focus');
+    await expect(win.locator('#side')).toBeHidden();
+    await win.keyboard.press('Escape');
+    await expect(win.locator('#side')).toBeVisible();
+    await win.keyboard.press('Meta+s');
+  } finally {await app.close();fs.rmSync(root,{recursive:true,force:true});}
+});
