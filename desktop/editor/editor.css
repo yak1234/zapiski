@@ -421,3 +421,12 @@ pre.diff { padding: 4px 0 !important; }
 .side-list button:hover { background:var(--panel); }
 .side-list button[aria-current=true] { background:var(--sel); color:var(--accent); box-shadow:inset 2px 0 var(--accent); }
 .side-list p {color:var(--muted); padding:0 7px;}
+#file-controls {display:grid;gap:6px;margin:2px 0 6px}
+#file-controls label,#quick small {font-size:12px;color:var(--muted)}
+#file-controls label {display:flex;align-items:center;gap:4px}
+#quick {background:var(--ground);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(620px,85vw);margin:12vh auto;box-shadow:0 16px 60px #0004}
+#quick::backdrop {background:#090d1944}
+#quick>div:first-child {display:flex;gap:10px;align-items:center}
+#quick input {flex:1;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);font:inherit}
+#quick-list {max-height:52vh;margin:12px 0}
+#quick-list .on {background:var(--sel);color:var(--accent)}

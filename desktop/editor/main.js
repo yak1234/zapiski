@@ -1,3 +1,4 @@
+import { navigation } from './navigation.js';
 import { outline } from './outline.js';
 // Editor window renderer. Sandboxed (no Node): every file, setting and agent call goes through
 // window.zapiskiEditor (preload.js). This file wires the file tree, the tabs (TabState + CodeMirror), saving,
@@ -85,6 +86,10 @@ function buildLayout(folderName) {
           <button data-side="outline" aria-pressed="false">Outline</button>
         </nav>
         <div id="outline" class="side-list" aria-label="Document outline" hidden></div>
+        <div id="file-controls"><button id="quick-open" class="btn small">Open recent or find…　⌘P</button>
+          <label><input type="checkbox" id="show-build"> Hidden &amp; build files</label></div>
+        <dialog id="quick"><div><input id="quick-query" aria-label="Find file or command" placeholder="Find files · > commands · ? project text"><button class="btn small" id="quick-close">Close</button></div>
+          <div id="quick-list" class="side-list"></div><small>↑ ↓ Select　 Enter Open　 Esc Close</small></dialog>
         <div class="tree" id="tree" role="tree"></div>
         <div class="label">PROBLEMS</div>
         <div class="problems" id="problems-pane" data-empty="Problems from the last compile appear here."></div>
@@ -185,7 +190,7 @@ let bibKeys = [];
 let bibError = false;
 let review;
 let tree;
-let editor;
+let editor, nav;
 let pdfView;
 let compileLoop;
 let fileProblems = new Map(); // file → problems of the last compile shown
@@ -270,6 +275,7 @@ function forgetBuffer(p) {
 let panel='tree', outlineTimer;
 function choosePanel(name) {
   panel=name;
+  $('#file-controls').hidden=name!=='tree';
   for (const button of document.querySelectorAll('[data-side]')) {
     const show=button.dataset.side===name;
     button.setAttribute('aria-pressed', String(show));
@@ -302,6 +308,7 @@ function refreshSidebar(){
   else markHeading(editor.cursorLine());
 }
 function renderTabs() {
+  nav?.remember(order,active);
   refreshSidebar();
   const bar = $('#tabbar');
   bar.replaceChildren(...order.map((p) => {
@@ -1145,10 +1152,13 @@ function setupAgent() {
 
 // ---- tree, main file, bib keys --------------------------------------------------------------------------------
 
+function refreshTree(){
+  tree.setEntries(treeEntries.filter(e=>nav.visible(e.path)));
+}
 async function loadTree() {
   try {
     treeEntries = await api.listTree();
-    tree.setEntries(treeEntries);
+    refreshTree();
   } catch (e) {
     showError('Could not list the folder', e);
   }
@@ -1302,6 +1312,7 @@ async function start() {
     onSave: () => save(active),
     onCursor: ({ line, col }) => {
       pdfSelection = null;
+      nav?.line(active,line);
       markHeading(line);
       followCursor(line);
       const sel = editor.selection();
@@ -1328,6 +1339,20 @@ async function start() {
   mdPreview = createMdPreview({
     container: $('#md-preview'),
     onScrollLine: (line) => { if (isMarkdown(active)) editor.scrollToLine(active, line); },
+  });
+  nav=navigation({
+    folder:api.folder, open:openFileShowingErrors, jump:jumpTo, read:sourceText, refresh:refreshTree,
+    files:()=>treeEntries.filter(e=>!e.dir && !e.symlink && nav.visible(e.path) && (extOf(e.path)==='docx'||!BINARY_EXT.has(extOf(e.path)))).map(e=>e.path),
+    actions:{
+      'Show outline':()=>{if($('#side').hidden) $('#toggle-files').click(); choosePanel('outline');},
+      'Find in project  ⌘⇧F':()=>nav.show('? '),
+      'New document':()=>startDocument('tex'),
+      'Settings  ⌘,':()=>$('#pi-settings').click(),
+      'Compile PDF':()=>compileLoop.run(),
+      'Show in PDF  ⌘J':showInPdf,
+      'Toggle agent':()=>$('#toggle-agent').click(),
+      'Toggle files':()=>$('#toggle-files').click(),
+    },
   });
   setupCompile();
   setupGit();
@@ -1364,6 +1389,7 @@ async function start() {
   });
   // Closing the window keeps unsaved changes as recovery copies, offered back on the next open.
   window.addEventListener('beforeunload', () => {
+    nav.persist();
     flushBuffers();
     for (const p of tabs.paths()) if (tabs.isDirty(p)) writeRecovery(p);
   });
@@ -1376,6 +1402,8 @@ async function start() {
 
   await Promise.all([loadTree(), loadMainFile(), loadBib()]);
   await offerRecovery();
+  await nav.restore(order);
+  nav.remember(order,active);
 }
 
 start().catch((e) => showError('The editor window could not start', e));
