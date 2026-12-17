@@ -49,11 +49,11 @@ export function createSkills({api, input, head, runVale, showError, closeMenu}) 
       name.readOnly = !!id;
       desc.value = skill.description || '';
       body.value = skill.instructions || '';
-      desc.readOnly = body.readOnly = field('save').hidden = id === 'vale';
+      desc.readOnly = body.readOnly = field('save').hidden = id === 'vale' || !!skill.source;
       field('use').hidden = !id;
       field('use').disabled = false;
       field('use').textContent = id === 'vale' ? 'Run Vale' : 'Use in chat';
-      field('info').textContent = id === 'vale' ? 'Runs the local CLI on the selection or active document. No model request.' :
+      field('info').textContent = skill.source ? 'From '+skill.source+' v'+skill.version+' · Manage in Plugins → Installed.' : id === 'vale' ? 'Runs the local CLI on the selection or active document. No model request.' :
         'Type / in chat to use a skill. Its instructions and Markdown references go to the selected model only when invoked.';
       dirty = false;
       alert.textContent = '';

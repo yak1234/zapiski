@@ -1,8 +1,16 @@
-export function createPlugins({api,head,input,showError}) {
+import {createMarket} from './market.js';
+export function createPlugins({api,head,input,showError,skills}) {
   const dialog=document.createElement('dialog');
   dialog.id='plugins';
   dialog.setAttribute('aria-label','Agent plugins');
   dialog.innerHTML=`<header><h2>Agent plugins</h2><button class="btn" id="plugin-close">Close</button></header>
+    <nav aria-label="Plugin categories">
+      <button class="btn small" data-plugin-tab="browse">Marketplace</button>
+      <button class="btn small" data-plugin-tab="installed">Installed</button>
+      <button class="btn small" data-plugin-tab="connections">Built-in &amp; MCP</button>
+    </nav>
+    <div id="market"></div>
+    <div id="connections">
     <h3>Built in</h3>
     <p><strong>Read links</strong> · Paste a public page, README or PDF in your message. Works in Ask without shell access.</p>
     <p><strong>Writing skills</strong> · Use / to choose a skill. In Agent mode, describe a new one and review it before saving.</p>
@@ -17,7 +25,7 @@ export function createPlugins({api,head,input,showError}) {
       <label id="plugin-url" hidden>Server URL<input name="endpoint" type="url" placeholder="https://example.org/mcp"></label>
       <small>Connecting starts the command with your account permissions or contacts the server. Review it first. Settings are stored locally. Do not enter secrets. Only servers without sign-in are supported.</small>
       <footer><button class="btn" type="reset">Clear</button><button class="btn dark" type="submit">Connect &amp; enable</button></footer>
-    </form><p role="status"></p>`;
+    </form><p role="status"></p></div>`;
   document.body.append(dialog);
   const $=s=>dialog.querySelector(s);
   const status=$('[role=status]'), form=$('form'), fields=form.elements;
@@ -96,8 +104,10 @@ export function createPlugins({api,head,input,showError}) {
     input.dispatchEvent(new Event('input'));
     input.focus();
   };
+  const openMarket=createMarket(dialog,api,skills);
   const launch=button('Plugins',async()=>{
-    try { draw(await api.plugins());toggle();dialog.showModal(); }
+    toggle();dialog.showModal();openMarket();
+    try { draw(await api.plugins()); }
     catch(e) {showError('Could not open plugins',e);}
   });
   launch.id='agent-plugins';

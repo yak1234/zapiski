@@ -100,6 +100,7 @@ if (!process.argv.includes("--zapiski-editor") || !editorArg) {
     defaultCommitMessage: () => call("defaultCommitMessage"),
     agentBusy: () => call("agentBusy"),
 
+    market: (action,args) => call("market",action,args),
     plugins: () => call("plugins"),
     configurePlugin: (action,config) => call("configurePlugin",action,config),
     listSkills: () => call("listSkills"),

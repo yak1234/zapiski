@@ -1,4 +1,5 @@
 // Private, user-created Markdown skills shared across writing folders.
+import {installedCommands,expandPrompt} from './pi-market.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -19,7 +20,11 @@ function read(file) {
   if (!fs.lstatSync(file).isFile()) throw Error('Expected a local Markdown file.');
   return fs.readFileSync(file,'utf8');
 }
-export function readSkill(name) {
+export function readSkill(name,rootFolder) {
+  if (rootFolder && name!=='cite' && !fs.existsSync(path.join(folder(name),'SKILL.md'))) {
+    const item=installedCommands(rootFolder).find(c=>c.name===name);
+    if(item) return item;
+  }
   const file = path.join(folder(name), 'SKILL.md');
   const content = read(name === 'cite' && !fs.existsSync(file)
     ? path.join(import.meta.dirname, '..', 'skills', 'cite', 'SKILL.md') : file);
@@ -29,7 +34,7 @@ export function readSkill(name) {
   if (meta.name !== name || typeof meta.description !== 'string') throw Error('Invalid skill metadata.');
   return { name, description: meta.description, instructions:match[2].trim(), header:match[1] };
 }
-export function listSkills() {
+export function listSkills(rootFolder) {
 
   const rows = [];
   for (const entry of fs.existsSync(root()) ? fs.readdirSync(root(), {withFileTypes:true}) : []) {
@@ -42,6 +47,10 @@ export function listSkills() {
   if (!fs.existsSync(path.join(root(), 'cite'))) {
     const {name,description} = readSkill('cite');
     rows.push({name,description});
+  }
+  const used = new Set(rows.map(row=>row.name));
+  for (const {name,description,source} of installedCommands(rootFolder)) {
+    if (!used.has(name)) rows.push({name,description,source});
   }
   return rows.sort((a,b) => a.name.localeCompare(b.name));
 }
@@ -67,11 +76,22 @@ export function saveSkill({ name, description, instructions, create }) {
   return listSkills();
 }
 
-export function withSkill(context) {
+export function withSkill(context,rootFolder,message="") {
   const name = context?.skillName;
   if (!name) return context;
   if (name === 'vale') throw Error('Use the local Vale command.');
-  const skill = readSkill(name);
+  const skill = readSkill(name,rootFolder);
+  if (skill.source) {
+    let instructions=skill.instructions;
+    if (skill.kind==='prompt') {
+      instructions=expandPrompt(instructions,message);
+      for (const dep of installedCommands(rootFolder)) {
+        if (dep.source===skill.source && dep.kind==='skill' && skill.instructions.includes(dep.name+' skill'))
+          instructions+='\n\n'+dep.instructions;
+      }
+    }
+    return {...context,skillInstructions:instructions};
+  }
   const refs = path.join(folder(name),'references');
   const parts = [skill.instructions];
   if (fs.existsSync(refs) && fs.lstatSync(refs).isDirectory()) {

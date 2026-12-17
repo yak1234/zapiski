@@ -187,7 +187,7 @@ export function createAgentPanel({ container, api, openSettings, getContext, cle
   const menuBox = el('div', { className: 'agent-menu', id: 'agent-menu', hidden: true, role: 'listbox' });
   const input = el('textarea', { id: 'agent-input', className: 'agent-input', rows: 3, placeholder: 'Message the agent' });
   const skills = api.listSkills ? createSkills({api, input, head, runVale, showError, closeMenu}) : null;
-  if (api.plugins) createPlugins({api,head,input,showError});
+  if (api.plugins) createPlugins({api,head,input,showError,skills});
   const stopBtn = el('button', { type: 'button', className: 'btn small', id: 'agent-stop', textContent: 'Stop', hidden: true });
   const sendBtn = el('button', { type: 'button', className: 'btn small dark', id: 'agent-send', textContent: 'Send' });
   const hint = el('span', { className: 'agent-hint' });

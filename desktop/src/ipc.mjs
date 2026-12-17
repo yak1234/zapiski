@@ -4,6 +4,7 @@
 // sends is checked to resolve inside that folder (symlinks followed).
 import fs from 'node:fs';
 import path from 'node:path';
+import { marketplace } from './pi-market.mjs';
 import { plugins, configurePlugin } from './agent/mcp.mjs';
 import { listSkills, readSkill, saveSkill, withSkill, checkVale } from './skills.mjs';
 import { bibKeys } from './bib.mjs';
@@ -343,14 +344,21 @@ export function createEditorSession({
 
     plugins: () => plugins(root),
     configurePlugin: (action,config) => configurePlugin(root,action,config),
-    listSkills, readSkill, saveSkill, checkVale,
+    market: marketplace(root,()=>listSkills().map(c=>c.name)),
+    listSkills: ()=>listSkills(root),
+    readSkill: name=>readSkill(name,root),
+    saveSkill: data=>{
+      if (listSkills(root).some(c=>c.source&&c.name===data.name)) throw Error('This command belongs to a Pi package.');
+      saveSkill(data);
+      return listSkills(root);
+    }, checkVale,
     pdfAction: action => {
       if (!lastGoodPdf) throw Error('Compile a PDF first.');
       return pdfAction(action, lastGoodPdf);
     },
-    agentSend: async (chatId, msg) => (await agent()).send(chatId, {...msg, context:withSkill(msg.context)}),
+    agentSend: async (chatId, msg) => (await agent()).send(chatId, {...msg, context:withSkill(msg.context,root,msg.text)}),
     agentSteer: async (chatId, text) => (await agent()).steer(chatId, text),
-    agentFollowUp: async (chatId, text, context) => (await agent()).followUp(chatId, text, withSkill(context)),
+    agentFollowUp: async (chatId, text, context) => (await agent()).followUp(chatId, text, withSkill(context,root,text)),
     agentStop: async (chatId) => (await agent()).stop(chatId),
     agentUndoEdit: async (chatId, editId) => (await agent()).undoEdit(chatId, editId),
     agentUndoTurn: async (chatId, turnId) => (await agent()).undoTurn(chatId, turnId),
@@ -427,6 +435,6 @@ export const BRIDGE_METHODS = [
   'listTree', 'createDocument', 'readFile', 'writeFile', 'readFileBytes', 'writeFileBytes', 'mainFiles', 'bibKeys', 'citationSources', 'citationText', 'watch',
   'compile', 'forward', 'inverse', 'gitStatus', 'gitFetch', 'commitAndPull', 'abortPull', 'commitAndPush',
   'defaultCommitMessage', 'agentBusy', 'agentSend', 'agentSteer', 'agentFollowUp', 'agentStop', 'agentUndoEdit', 'agentUndoTurn', 'agentUndoUndo',
-  'plugins', 'configurePlugin', 'listSkills', 'readSkill', 'saveSkill', 'checkVale', 'pdfAction',
+  'market', 'plugins', 'configurePlugin', 'listSkills', 'readSkill', 'saveSkill', 'checkVale', 'pdfAction',
   'literatureDocuments', 'corpora', 'chats', 'loadChat', 'convert', 'retrievalModels', 'retrievalJob', 'setRetrievalModels', 'piOptions', 'settingsGet', 'settingsSet', 'bufferUpdate', 'recoverySave', 'recoveryList', 'recoveryClear', 'reply',
 ];

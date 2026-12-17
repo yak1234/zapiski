@@ -159,7 +159,32 @@ Enter a name such as `review-methods`, a description and instructions. Save and 
 instructions and Markdown files directly inside the skill’s `references/` folder
 when invoked. Skills live in `~/.config/zapiski/skills/<name>/SKILL.md` across projects.
 
-**Assistant → Plugins** shows the built-in link reader, writing skills and MCP connections.
+### Pi marketplace
+
+Open **Write → Assistant → Plugins → Marketplace** to browse npm releases tagged
+`pi-package`, the discovery keyword used by the [Pi gallery](https://docs.pi.dev/latest/packages).
+Search terms and requests for package information go to npm. The resource labels
+come from package manifests. **Review** checks the release archive against its
+registry SHA-512 digest and shows the available commands. Expand descriptions to
+read the instructions. Review third-party text carefully, especially in Auto mode.
+
+Select commands and choose **This project** (default) or **All projects**. Installed
+commands appear in Skills and the chat’s `/` menu. **Plugins → Installed** lets you
+insert a command, disable a package, review the latest release or remove a package.
+Replacing a release installs only the checked commands. Versions stay pinned until
+you explicitly replace them. Settings and imported text live in the local configuration
+directory’s `pi-market.json`. A project installation is tied to the folder path on this computer.
+
+Zapiski imports Markdown `SKILL.md` instructions, Markdown references in the skill's
+`references/` folder and Markdown prompt templates. Commands with the same name
+cannot be enabled together in one project. Executable extensions, terminal themes,
+dependency installation, binaries and lifecycle scripts are skipped. Packages that
+rely on those features may only work in part. Archive limits are 10 MiB compressed,
+32 MiB expanded and 256 KiB per imported file.
+
+### Built-in tools and MCP
+
+**Assistant → Plugins → Built-in & MCP** shows the link reader, writing skills and MCP connections.
 Paste a public HTTP or HTTPS link in the current message to read a static page, README,
 text file or PDF in Ask, Agent or Auto. Links use standard ports, no browser cookies,
 and an 8 MiB download limit. PDF text extraction needs `pdftotext`. Paste the link again
