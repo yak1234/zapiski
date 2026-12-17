@@ -1,3 +1,5 @@
+import { linkTool } from './web.mjs';
+import { skillTools } from './tools-skills.mjs';
 import { sqliteTool } from './sqlite-query.mjs';
 // A mode fixes the agent's tool set: editor = folder + Zapiski + editor + Word (.docx) tools + pandoc tools; ask = Zapiski tools only.
 import { corpusTools } from './tools-corpus.mjs';
@@ -20,7 +22,7 @@ export const MODES = {
 export function buildModeTools(mode, deps) {
   const m = MODES[mode];
   if (!m) throw new Error(`unknown agent mode: ${mode} (known: ${Object.keys(MODES).join(', ')})`);
-  const tools = [];
+  const tools = [linkTool(deps), ...skillTools(deps, mode === 'editor')];
   let applyEdit;
   if (m.folderTools) {
     const f = m.folderTools(deps);

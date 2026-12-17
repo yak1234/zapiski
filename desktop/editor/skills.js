@@ -90,7 +90,7 @@ export function createSkills({api, input, head, runVale, showError, closeMenu}) 
   head.insertBefore(button, head.querySelector('#agent-sessions'));
   refresh();
   window.addEventListener('focus', refresh);
-  return { commands, invoke };
+  return { commands, invoke, refresh };
 }
 
 export async function valeReport(api, file, text, start, jump) {

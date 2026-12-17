@@ -36,7 +36,7 @@ export const GUARD_MODEL = DEFAULT_MODEL;
 const OVERFLOW = /context|too long|too many tokens|maximum.*tokens|token limit|exceed/i;
 
 const ctx = BACKGROUND_CONTEXT;
-const READ_TOOLS = new Set(['sqlite_query', 'read', 'ls', 'grep', 'bib_keys', 'search', 'get', 'multi_get', 'list_documents',
+const READ_TOOLS = new Set(['read_url', 'list_skills', 'sqlite_query', 'read', 'ls', 'grep', 'bib_keys', 'search', 'get', 'multi_get', 'list_documents',
   'list_collections', 'bibtex_for', 'format_citation', 'corpus_summary', 'corpus_search', 'corpus_get']);
 const EDIT_TOOLS = new Set(['edit', 'write', 'insert_quote']);
 
@@ -160,6 +160,12 @@ export async function createAgentHost({
     onEdit: (e, before) => chat.pendingEdits.push({ ...e, before }),
     getPreferences,
     reviewEdit: change => reviewEdit(chat, change),
+    async approveAction(target, path, body) {
+      const turn = chat.turn;
+      if (!turn || disposed || chat.stopRequested || !ui.reviewEdit || interaction(chat)==='ask') return false;
+      const approved = await ui.reviewEdit({chatId:chat.chatId,target,path,patch:textPatch(path,'',body),...countPatch(textPatch(path,'',body))});
+      return approved === true && chat.turn===turn && !disposed && !chat.stopRequested;
+    },
     getDocument: () => chat.turn?.context?.literatureDocument,
     getCorpus: () => chat.turn?.context?.corpus,
     getLock: () => chat.lock,
@@ -355,7 +361,7 @@ export async function createAgentHost({
           throw Error('Shell settings changed. Start a new turn to use them.');
         plan = shellPlan(policy, args.command);
       }
-      if (!plan && access !== 'auto' && !READ_TOOLS.has(name) && !(access === 'agent' && EDIT_TOOLS.has(name))) {
+      if (!plan && access !== 'auto' && !READ_TOOLS.has(name) && !(access === 'agent' && (EDIT_TOOLS.has(name) || name === 'create_skill'))) {
         throw Error(access === 'ask' ? 'Ask is read-only. Answer without changing files.' :
           'Agent review supports text edits only. Do not bypass review. Other actions require Auto mode.');
       }

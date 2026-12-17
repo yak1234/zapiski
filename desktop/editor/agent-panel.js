@@ -95,18 +95,22 @@ function installReview(api) {
   api.onReviewCancel?.(id => { if (pending?.chatId === id) finish(false); });
   api.onReviewEdit?.(({ chatId, path, create, target, added, removed, patch }) => {
     if (pending) return false;
+    const action = {
+      skill: ['Review new skill', 'Create skill', 'Shared across projects. Run with /name.'],
+      mcp: ['Review MCP request', 'Allow once', 'This sends the displayed arguments to the server. External changes cannot be undone here.'],
+    }[target];
     const reject = el('button', { type: 'button', className: 'btn', id: 'review-reject', textContent: 'Reject', onclick: () => finish(false) });
-    const accept = el('button', { type: 'button', className: 'btn', id: 'review-accept', textContent: create ? 'Create file' : 'Accept change', onclick: () => finish(true) });
+    const accept = el('button', { type: 'button', className: 'btn', id: 'review-accept', textContent: action?.[1] ?? (create ? 'Create file' : 'Accept change'), onclick: () => finish(true) });
     const diff = diffView(patch);
     diff.tabIndex = 0;
     dialog.replaceChildren(
       el('div', { className: 'review-head' },
-        el('h2', { id: 'review-title', textContent: create ? 'Review new file' : 'Review proposed change' }),
+        el('h2', { id: 'review-title', textContent: action?.[0] ?? (create ? 'Review new file' : 'Review proposed change') }),
         el('span', { className: 'grow' }), ...counts(added, removed)),
       el('div', { className: 'review-path mono', textContent: path }),
       diff,
       el('div', { className: 'review-actions' },
-        el('small', { className: 'grow', textContent: target === 'buffer' ? 'Applies to your open draft. Esc rejects.' : 'Accepting writes to disk. Esc rejects.' }),
+        el('small', { className: 'grow', textContent: action?.[2] ?? (target === 'buffer' ? 'Applies to your open draft. Esc rejects.' : 'Accepting writes to disk. Esc rejects.') }),
         reject, accept));
     dialog.showModal();
     diff.focus();
@@ -454,6 +458,7 @@ export function createAgentPanel({ container, api, openSettings, getContext, cle
 
   function onEvent(ev) {
     if (!ev || typeof ev !== 'object') return;
+    if (ev.type === 'tool_end' && ev.name === 'create_skill') skills?.refresh();
     apply(ev.chatId ?? chatId, ev);
   }
 
